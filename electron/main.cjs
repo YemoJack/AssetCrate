@@ -3,15 +3,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const initSqlJs = require('sql.js');
-
-const supportedExtensions = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
-const mimeTypes = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-};
+const {
+  getMimeType,
+  isSupportedImage,
+  normalizeAssetPatch,
+  parseTagsJson,
+} = require('./asset-utils.cjs');
 
 let databasePromise;
 let mainWindow;
@@ -60,7 +57,15 @@ async function getDatabase() {
 
 function saveDatabase(database) {
   fs.mkdirSync(app.getPath('userData'), { recursive: true });
-  fs.writeFileSync(getDatabasePath(), Buffer.from(database.export()));
+  const databasePath = getDatabasePath();
+  const temporaryPath = `${databasePath}.tmp`;
+  try {
+    fs.writeFileSync(temporaryPath, Buffer.from(database.export()));
+    fs.renameSync(temporaryPath, databasePath);
+  } catch (error) {
+    if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath);
+    throw error;
+  }
 }
 
 function getRows(database) {
@@ -78,6 +83,25 @@ function getRow(database, id) {
   return row;
 }
 
+function getRowByFilePath(database, filePath) {
+  const statement = database.prepare('SELECT * FROM assets WHERE file_path = ?');
+  statement.bind([filePath]);
+  const row = statement.step() ? statement.getAsObject() : null;
+  statement.free();
+  return row;
+}
+
+function writeAssetRow(database, row) {
+  database.run(`INSERT OR REPLACE INTO assets (
+    id, name, file_path, mime_type, size, width, height, thumbnail_path,
+    review_status, rating, favorite, notes, tags_json, imported_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+    row.id, row.name, row.file_path, row.mime_type, row.size, row.width, row.height,
+    row.thumbnail_path, row.review_status, row.rating, row.favorite, row.notes,
+    row.tags_json, row.imported_at,
+  ]);
+}
+
 function getPreviewUrl(thumbnailPath) {
   if (!thumbnailPath || !fs.existsSync(thumbnailPath)) return '';
   return `data:image/png;base64,${fs.readFileSync(thumbnailPath).toString('base64')}`;
@@ -85,12 +109,6 @@ function getPreviewUrl(thumbnailPath) {
 
 function toAsset(row) {
   if (!row) return null;
-  let tags = [];
-  try {
-    tags = JSON.parse(row.tags_json || '[]');
-  } catch {
-    tags = [];
-  }
   return {
     id: row.id,
     name: row.name,
@@ -105,7 +123,7 @@ function toAsset(row) {
     rating: Number(row.rating),
     favorite: Boolean(row.favorite),
     notes: row.notes,
-    tags,
+    tags: parseTagsJson(row.tags_json),
     importedAt: Number(row.imported_at),
   };
 }
@@ -126,33 +144,64 @@ async function importImages() {
     properties: ['openFile', 'multiSelections'],
     filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
   });
-  if (result.canceled) return [];
+  if (result.canceled) return { assets: [], skipped: 0, failed: 0 };
 
   const database = await getDatabase();
   const thumbnailDirectory = path.join(app.getPath('userData'), 'thumbnails');
   fs.mkdirSync(thumbnailDirectory, { recursive: true });
   const imported = [];
+  const createdThumbnailPaths = [];
+  const insertedIds = [];
+  let skipped = 0;
+  let failed = 0;
 
   for (const filePath of result.filePaths) {
-    const extension = path.extname(filePath).toLowerCase();
-    if (!supportedExtensions.has(extension)) continue;
-    const fileStats = fs.statSync(filePath);
-    const id = randomUUID();
-    const thumbnailPath = path.join(thumbnailDirectory, `${id}.png`);
-    const dimensions = createThumbnail(filePath, thumbnailPath);
-    if (!dimensions) continue;
-    const importedAt = Date.now();
-    database.run(`INSERT INTO assets (
-      id, name, file_path, mime_type, size, width, height, thumbnail_path,
-      review_status, rating, favorite, notes, tags_json, imported_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
-      id, path.basename(filePath), filePath, mimeTypes[extension], fileStats.size,
-      dimensions.width, dimensions.height, thumbnailPath, 'inbox', 0, 0, '', '[]', importedAt,
-    ]);
-    imported.push(toAsset(getRow(database, id)));
+    const normalizedPath = path.resolve(filePath);
+    if (!isSupportedImage(normalizedPath) || getRowByFilePath(database, normalizedPath)) {
+      skipped += 1;
+      continue;
+    }
+
+    let thumbnailPath = '';
+    let insertedId = '';
+    try {
+      const fileStats = fs.statSync(normalizedPath);
+      const id = randomUUID();
+      insertedId = id;
+      thumbnailPath = path.join(thumbnailDirectory, `${id}.png`);
+      const dimensions = createThumbnail(normalizedPath, thumbnailPath);
+      if (!dimensions) {
+        failed += 1;
+        continue;
+      }
+      const importedAt = Date.now();
+      database.run(`INSERT INTO assets (
+        id, name, file_path, mime_type, size, width, height, thumbnail_path,
+        review_status, rating, favorite, notes, tags_json, imported_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+        id, path.basename(normalizedPath), normalizedPath, getMimeType(normalizedPath), fileStats.size,
+        dimensions.width, dimensions.height, thumbnailPath, 'inbox', 0, 0, '', '[]', importedAt,
+      ]);
+      insertedIds.push(id);
+      createdThumbnailPaths.push(thumbnailPath);
+      imported.push(toAsset(getRow(database, id)));
+    } catch {
+      failed += 1;
+      if (insertedId) database.run('DELETE FROM assets WHERE id = ?', [insertedId]);
+      if (thumbnailPath && fs.existsSync(thumbnailPath)) fs.unlinkSync(thumbnailPath);
+    }
   }
-  saveDatabase(database);
-  return imported;
+
+  try {
+    saveDatabase(database);
+  } catch (error) {
+    for (const id of insertedIds) database.run('DELETE FROM assets WHERE id = ?', [id]);
+    for (const thumbnailPath of createdThumbnailPaths) {
+      if (fs.existsSync(thumbnailPath)) fs.unlinkSync(thumbnailPath);
+    }
+    throw error;
+  }
+  return { assets: imported, skipped, failed };
 }
 
 function registerIpcHandlers() {
@@ -167,28 +216,47 @@ function registerIpcHandlers() {
     const database = await getDatabase();
     const current = getRow(database, id);
     if (!current) return null;
-    const reviewStatus = ['inbox', 'approved', 'archived'].includes(changes.reviewStatus) ? changes.reviewStatus : current.review_status;
-    const rating = Number.isInteger(changes.rating) ? Math.max(0, Math.min(5, changes.rating)) : Number(current.rating);
-    const favorite = changes.favorite === undefined ? Number(current.favorite) : (changes.favorite ? 1 : 0);
-    const notes = typeof changes.notes === 'string' ? changes.notes : current.notes;
-    const tags = Array.isArray(changes.tags) ? [...new Set(changes.tags.filter((tag) => typeof tag === 'string' && tag.trim()).map((tag) => tag.trim()))] : JSON.parse(current.tags_json || '[]');
+    const { reviewStatus, rating, favorite, notes, tags } = normalizeAssetPatch(changes, current);
     database.run(`UPDATE assets SET review_status = ?, rating = ?, favorite = ?, notes = ?, tags_json = ? WHERE id = ?`, [reviewStatus, rating, favorite, notes, JSON.stringify(tags), id]);
-    saveDatabase(database);
+    try {
+      saveDatabase(database);
+    } catch (error) {
+      writeAssetRow(database, current);
+      throw error;
+    }
     return toAsset(getRow(database, id));
   });
 
   ipcMain.handle('assets:delete', async (_event, ids) => {
     const database = await getDatabase();
-    for (const id of ids) {
-      const row = getRow(database, id);
-      if (row?.thumbnail_path && fs.existsSync(row.thumbnail_path)) fs.unlinkSync(row.thumbnail_path);
-      database.run('DELETE FROM assets WHERE id = ?', [id]);
+    const validIds = Array.isArray(ids) ? [...new Set(ids.filter((id) => typeof id === 'string' && id))] : [];
+    const rows = validIds.map((id) => getRow(database, id)).filter(Boolean);
+    for (const row of rows) {
+      database.run('DELETE FROM assets WHERE id = ?', [row.id]);
     }
-    saveDatabase(database);
+    try {
+      saveDatabase(database);
+    } catch (error) {
+      rows.forEach((row) => writeAssetRow(database, row));
+      throw error;
+    }
+    for (const row of rows) {
+      if (row.thumbnail_path && fs.existsSync(row.thumbnail_path)) fs.unlinkSync(row.thumbnail_path);
+    }
   });
 
   ipcMain.handle('system:reveal', async (_event, filePath) => {
-    if (typeof filePath === 'string' && filePath) shell.showItemInFolder(filePath);
+    if (typeof filePath !== 'string' || !filePath || !fs.existsSync(filePath)) {
+      await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        title: '无法定位原始文件',
+        message: '原始图片文件不存在，可能已经被移动或删除。',
+        detail: typeof filePath === 'string' ? filePath : '',
+      });
+      return false;
+    }
+    shell.showItemInFolder(filePath);
+    return true;
   });
 }
 

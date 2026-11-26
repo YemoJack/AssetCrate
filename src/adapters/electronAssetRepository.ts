@@ -1,4 +1,4 @@
-import type { Asset, AssetPatch, AssetRepository } from '../domain/assets';
+import type { AssetPatch, AssetRepository, ImportResult } from '../domain/assets';
 
 function getApi() {
   if (!window.devAssetVault) throw new Error('Electron 主进程接口不可用');
@@ -10,7 +10,7 @@ export class ElectronAssetRepository implements AssetRepository {
     return getApi().loadAssets();
   }
 
-  importImages(_files: File[] = []) {
+  importImages(): Promise<ImportResult> {
     return getApi().importImages();
   }
 

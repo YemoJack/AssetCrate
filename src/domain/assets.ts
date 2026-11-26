@@ -21,19 +21,19 @@ export interface Asset {
 
 export type AssetPatch = Partial<Pick<Asset, 'reviewStatus' | 'rating' | 'favorite' | 'notes' | 'tags'>>;
 
+export interface ImportResult {
+  assets: Asset[];
+  skipped: number;
+  failed: number;
+}
+
 export interface AssetRepository {
   loadAssets(): Promise<Asset[]>;
-  importImages(files?: File[]): Promise<Asset[]>;
+  importImages(): Promise<ImportResult>;
   updateAsset(id: string, changes: AssetPatch): Promise<Asset | null>;
   deleteAssets(ids: string[]): Promise<void>;
 }
 
 export interface SystemAdapter {
-  revealInFileManager(path: string): Promise<void>;
-}
-
-export interface MediaService {
-  readDimensions(file: File): Promise<{ width: number; height: number }>;
-  createPreviewUrl(file: Blob): string;
-  revokePreviewUrl(url: string): void;
+  revealInFileManager(path: string): Promise<boolean>;
 }
