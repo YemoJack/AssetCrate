@@ -4,6 +4,7 @@ node_modules/
 # Build output and Vite cache
 dist/
 .vite/
+*.tsbuildinfo
 
 # Package manager caches
 .pnpm-store/
