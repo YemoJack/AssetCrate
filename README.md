@@ -24,6 +24,20 @@ npm run electron:run
 - 缩略图位于 Electron 的 `userData/thumbnails/`。
 - 原始图片不会复制到应用数据目录。
 
+## 本地素材 API
+
+Electron 启动后会在 `127.0.0.1:4317` 启动 Hono API。可以通过 `DEV_ASSET_VAULT_API_PORT` 修改端口。当前 API 提供健康检查、素材搜索、详情读取、标注更新和删除，后续 MCP 工具可以直接复用这些接口。
+
+```text
+GET    /api/health
+GET    /api/assets?q=森林&status=approved&favorite=true&minRating=4
+GET    /api/assets/:id
+PATCH  /api/assets/:id
+DELETE /api/assets/:id
+```
+
+服务只监听本机回环地址，避免把素材路径和管理接口暴露到局域网。
+
 ## 质量检查
 
 ```bash
@@ -32,4 +46,4 @@ npm run build
 npm test
 ```
 
-当前测试覆盖图片扩展名、标签规范化、评分边界和资产更新输入校验。完整的桌面交互验收需要在 macOS Electron 窗口中执行。
+当前测试覆盖图片扩展名、标签规范化、评分边界、资产更新输入校验和 Hono API 路由。完整的桌面交互验收需要在 macOS Electron 窗口中执行。

@@ -9,9 +9,11 @@ const {
   normalizeAssetPatch,
   parseTagsJson,
 } = require('./asset-utils.cjs');
+const { startAssetApi } = require('./api.cjs');
 
 let databasePromise;
 let mainWindow;
+let apiServer;
 
 function getDatabasePath() {
   return path.join(app.getPath('userData'), 'dev-asset-vault.sqlite');
@@ -204,45 +206,81 @@ async function importImages() {
   return { assets: imported, skipped, failed };
 }
 
+async function loadAssets() {
+  const database = await getDatabase();
+  return getRows(database).map(toAsset);
+}
+
+async function getAsset(id) {
+  const database = await getDatabase();
+  return toAsset(getRow(database, id));
+}
+
+async function queryAssets({ query = '', reviewStatus, favorite, minRating = 0, limit = 100, offset = 0 }) {
+  const normalizedQuery = query.toLowerCase();
+  const assets = (await loadAssets()).filter((asset) => {
+    const searchable = [asset.name, asset.notes, ...asset.tags].join(' ').toLowerCase();
+    const matchesQuery = !normalizedQuery || searchable.includes(normalizedQuery);
+    const matchesStatus = !reviewStatus || asset.reviewStatus === reviewStatus;
+    const matchesFavorite = favorite === undefined || asset.favorite === favorite;
+    return matchesQuery && matchesStatus && matchesFavorite && asset.rating >= minRating;
+  });
+  return {
+    assets: assets.slice(offset, offset + limit),
+    total: assets.length,
+    limit,
+    offset,
+  };
+}
+
+async function updateAsset(id, changes) {
+  const database = await getDatabase();
+  const current = getRow(database, id);
+  if (!current) return null;
+  const { reviewStatus, rating, favorite, notes, tags } = normalizeAssetPatch(changes, current);
+  database.run(`UPDATE assets SET review_status = ?, rating = ?, favorite = ?, notes = ?, tags_json = ? WHERE id = ?`, [reviewStatus, rating, favorite, notes, JSON.stringify(tags), id]);
+  try {
+    saveDatabase(database);
+  } catch (error) {
+    writeAssetRow(database, current);
+    throw error;
+  }
+  return toAsset(getRow(database, id));
+}
+
+async function deleteAssets(ids) {
+  const database = await getDatabase();
+  const validIds = Array.isArray(ids) ? [...new Set(ids.filter((id) => typeof id === 'string' && id))] : [];
+  const rows = validIds.map((id) => getRow(database, id)).filter(Boolean);
+  for (const row of rows) {
+    database.run('DELETE FROM assets WHERE id = ?', [row.id]);
+  }
+  try {
+    saveDatabase(database);
+  } catch (error) {
+    rows.forEach((row) => writeAssetRow(database, row));
+    throw error;
+  }
+  for (const row of rows) {
+    if (row.thumbnail_path && fs.existsSync(row.thumbnail_path)) fs.unlinkSync(row.thumbnail_path);
+  }
+}
+
+const assetService = { deleteAssets, getAsset, loadAssets, queryAssets, updateAsset };
+
 function registerIpcHandlers() {
   ipcMain.handle('assets:load', async () => {
-    const database = await getDatabase();
-    return getRows(database).map(toAsset);
+    return loadAssets();
   });
 
   ipcMain.handle('assets:import', () => importImages());
 
   ipcMain.handle('assets:update', async (_event, id, changes) => {
-    const database = await getDatabase();
-    const current = getRow(database, id);
-    if (!current) return null;
-    const { reviewStatus, rating, favorite, notes, tags } = normalizeAssetPatch(changes, current);
-    database.run(`UPDATE assets SET review_status = ?, rating = ?, favorite = ?, notes = ?, tags_json = ? WHERE id = ?`, [reviewStatus, rating, favorite, notes, JSON.stringify(tags), id]);
-    try {
-      saveDatabase(database);
-    } catch (error) {
-      writeAssetRow(database, current);
-      throw error;
-    }
-    return toAsset(getRow(database, id));
+    return updateAsset(id, changes);
   });
 
   ipcMain.handle('assets:delete', async (_event, ids) => {
-    const database = await getDatabase();
-    const validIds = Array.isArray(ids) ? [...new Set(ids.filter((id) => typeof id === 'string' && id))] : [];
-    const rows = validIds.map((id) => getRow(database, id)).filter(Boolean);
-    for (const row of rows) {
-      database.run('DELETE FROM assets WHERE id = ?', [row.id]);
-    }
-    try {
-      saveDatabase(database);
-    } catch (error) {
-      rows.forEach((row) => writeAssetRow(database, row));
-      throw error;
-    }
-    for (const row of rows) {
-      if (row.thumbnail_path && fs.existsSync(row.thumbnail_path)) fs.unlinkSync(row.thumbnail_path);
-    }
+    return deleteAssets(ids);
   });
 
   ipcMain.handle('system:reveal', async (_event, filePath) => {
@@ -285,6 +323,13 @@ app.whenReady().then(async () => {
   await getDatabase();
   registerIpcHandlers();
   createWindow();
+  const port = Number.parseInt(process.env.DEV_ASSET_VAULT_API_PORT ?? '4317', 10);
+  try {
+    ({ server: apiServer } = startAssetApi(assetService, Number.isFinite(port) ? port : 4317));
+    console.log(`DevAsset Vault API listening on http://127.0.0.1:${Number.isFinite(port) ? port : 4317}`);
+  } catch (error) {
+    console.error('Unable to start local asset API', error);
+  }
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -292,4 +337,8 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('before-quit', () => {
+  apiServer?.close();
 });

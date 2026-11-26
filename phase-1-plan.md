@@ -28,3 +28,4 @@
 - `src/domain/assets.ts` 定义跨端资产 DTO 和 Repository 接口。
 - `electron/main.cjs` 和 `electron/preload.cjs` 负责文件选择、缩略图、SQLite 和安全 IPC。
 - `electron/asset-utils.cjs` 负责图片类型、标签和资产更新输入的纯函数校验。
+- `electron/api.cjs` 提供本机 Hono API，供后续 MCP 素材工具复用。
