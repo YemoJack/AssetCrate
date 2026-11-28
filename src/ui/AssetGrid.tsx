@@ -1,4 +1,5 @@
-import type { CSSProperties, MouseEvent } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import type { KeyboardEvent, MouseEvent } from 'react';
 import { GripVertical, Image, Plus, Search, Share2, Star } from 'lucide-react';
 import type { Asset } from '../domain/assets';
 import { MoreButton } from './ActionMenu';
@@ -7,9 +8,14 @@ import { formatDimensions, formatSize, formatType, statusLabels } from './asset-
 import type { ViewMode } from './asset-view';
 import { assetDragType } from './project-view';
 import { useMarquee } from './useMarquee';
+import { useVirtualAssetGrid } from './useVirtualAssetGrid';
+
+function cardControls(card: HTMLElement) {
+  return Array.from(card.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)'));
+}
 
 export function AssetImage({ asset, lazy = false }: { asset: Asset; lazy?: boolean }) {
-  return asset.previewUrl ? <img src={asset.previewUrl} alt="" draggable={false} loading={lazy ? 'lazy' : undefined} />
+  return asset.previewUrl ? <img src={asset.previewUrl} alt="" draggable={false} decoding="async" loading={lazy ? 'lazy' : undefined} />
     : <Image className="image-placeholder" size={29} aria-hidden="true" />;
 }
 
@@ -24,15 +30,59 @@ export function AssetGrid({ assets, total, selectedId, checkedIds, viewMode, loa
   onClearSelection(): void;
   menuItems(asset: Asset): MenuItem[]; openMenu: OpenMenu;
 }) {
-  const marquee = useMarquee(checkedIds, onMarquee, onClearSelection);
-  return <div className={`results-scroll ${checkedIds.size ? 'has-bulk' : ''}`} aria-label="素材列表" aria-busy={loading}
+  const grid = useVirtualAssetGrid(assets.length, viewMode === 'list', gridSize);
+  const marquee = useMarquee(checkedIds, (area) => grid.intersectingIndices(area).map((index) => assets[index].id),
+    onMarquee, onClearSelection);
+  const [focusedId, setFocusedId] = useState<string>();
+  const [draggedId, setDraggedId] = useState<string>();
+  const pendingFocus = useRef<{ id: string; reverse: boolean } | null>(null);
+  const pinnedIndices = new Set([focusedId, draggedId].flatMap((id) => {
+    if (!id) return [];
+    const index = assets.findIndex((asset) => asset.id === id);
+    return index >= 0 && (index < grid.firstIndex || index >= grid.endIndex) ? [index] : [];
+  }));
+  const mountedIndices = [
+    ...Array.from({ length: Math.max(0, grid.endIndex - grid.firstIndex) }, (_, index) => index + grid.firstIndex),
+    ...pinnedIndices,
+  ].sort((a, b) => a - b);
+
+  function continueTabbing(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key !== 'Tab' || event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey
+        || !(event.target instanceof HTMLElement)) return;
+    const card = event.target.closest<HTMLElement>('article[data-asset-id]');
+    if (!card) return;
+    const controls = cardControls(card);
+    if (event.target !== controls.at(event.shiftKey ? 0 : -1)) return;
+    const index = assets.findIndex((asset) => asset.id === card.dataset.assetId) + (event.shiftKey ? -1 : 1);
+    if (!assets[index] || mountedIndices.includes(index)) return;
+    event.preventDefault();
+    pendingFocus.current = { id: assets[index].id, reverse: event.shiftKey };
+    grid.reveal(index);
+  }
+
+  useLayoutEffect(() => {
+    const target = pendingFocus.current;
+    if (!target) return;
+    const card = grid.gridRef.current?.querySelector<HTMLElement>(`[data-asset-id="${CSS.escape(target.id)}"]`);
+    if (!card) return;
+    pendingFocus.current = null;
+    cardControls(card).at(target.reverse ? -1 : 0)?.focus();
+  });
+
+  return <div ref={grid.viewportRef} className={`results-scroll ${checkedIds.size ? 'has-bulk' : ''}`} aria-label="素材列表" aria-busy={loading}
+    onScroll={(event) => { grid.scroll(); marquee.scroll(event.currentTarget); }}
+    onKeyDown={continueTabbing}
     onPointerDown={marquee.start} onPointerMove={marquee.move} onPointerUp={marquee.end} onPointerCancel={marquee.end} onLostPointerCapture={marquee.end}>
-    {assets.length > 0 ? <div className={`asset-grid ${viewMode === 'list' ? 'list-view' : ''}`} style={{ '--tile-size': `${gridSize}px` } as CSSProperties}>
-      {assets.map((asset) => {
+    {assets.length > 0 ? <div ref={grid.gridRef} className={`asset-grid ${viewMode === 'list' ? 'list-view' : ''}`} style={{ height: grid.height }}>
+      {mountedIndices.map((index) => {
+        const asset = assets[index];
         const count = memberships.get(asset.id) ?? 0;
         const menu = disabled ? [] : menuItems(asset);
         const details = [asset.name, formatDimensions(asset), formatSize(asset.size), formatType(asset)].join(' · ');
-        return <article key={asset.id} data-asset-id={asset.id}
+        return <article key={asset.id} data-asset-id={asset.id} style={grid.cardStyle(index)}
+          onFocus={() => setFocusedId(asset.id)}
+          onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setFocusedId(undefined); }}
+          onDragEnd={() => setDraggedId(undefined)}
           onContextMenu={(event) => openMenu(event, menu)}
           className={`asset-card ${asset.id === selectedId ? 'selected' : ''} ${checkedIds.has(asset.id) ? 'checked' : ''}`}>
           <label className={`selection-checkbox ${checkedIds.size ? 'is-visible' : ''}`}>
@@ -48,6 +98,7 @@ export function AssetGrid({ assets, total, selectedId, checkedIds, viewMode, loa
                 onDrag(asset.id);
                 return;
               }
+              setDraggedId(asset.id);
               const ids = checkedIds.has(asset.id) ? [...checkedIds] : [asset.id];
               event.dataTransfer.setData(assetDragType, JSON.stringify(ids));
               event.dataTransfer.effectAllowed = 'copy';

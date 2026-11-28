@@ -4,11 +4,17 @@ const { createRequire } = require('node:module');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { fileURLToPath } = require('node:url');
 const { compileFunction } = require('node:vm');
+const { createImageDecoder } = require('../electron/image-decoder.cjs');
 
 const mainPath = require.resolve('../electron/main.cjs');
 const runMain = compileFunction(fs.readFileSync(mainPath, 'utf8'), ['require', '__dirname', 'process'], { filename: mainPath });
 const requireFromMain = createRequire(mainPath);
+
+function withoutToken(asset) {
+  return { ...asset, previewUrl: asset.previewUrl.replace(/([?&])token=[^&]+/, '$1token=TOKEN') };
+}
 
 async function openLibrary(userData, appData = path.dirname(userData)) {
   const handlers = new Map();
@@ -22,10 +28,12 @@ async function openLibrary(userData, appData = path.dirname(userData)) {
     isEmpty: () => !fs.existsSync(filename),
     getSize: () => ({ width: 32, height: 16 }),
     toPNG: () => fs.readFileSync(filename),
+    toJPEG: () => fs.readFileSync(filename),
     resize: () => image(filename),
   });
   let startup;
   let appName;
+  let protocolHandler;
   const electron = {
     app: {
       getPath: (name) => name === 'appData' ? appData : userData,
@@ -45,7 +53,15 @@ async function openLibrary(userData, appData = path.dirname(userData)) {
       on: (channel, handler) => listeners.set(channel, handler),
     },
     nativeImage: { createFromPath: image, createEmpty: () => ({ isEmpty: () => true }) },
-    protocol: { registerSchemesAsPrivileged() {}, handle() {} },
+    net: {
+      fetch: async (url) => new Response(fs.readFileSync(fileURLToPath(url)), { status: 200 }),
+    },
+    protocol: {
+      registerSchemesAsPrivileged() {},
+      handle(scheme, handler) {
+        if (scheme === 'devasset') protocolHandler = handler;
+      },
+    },
     shell: {
       showItemInFolder: (filename) => revealed.push(filename),
       trashItem: async (filename) => fs.promises.unlink(filename),
@@ -62,6 +78,7 @@ async function openLibrary(userData, appData = path.dirname(userData)) {
   return {
     appName, clipboard, dialog, revealed,
     invoke: (channel, ...args) => handlers.get(channel)(event, ...args),
+    fetchProtocol: (url) => protocolHandler({ method: 'GET', url }),
     drag: (id) => {
       let file;
       sender.startDrag = (item) => { file = item.file; };
@@ -71,7 +88,7 @@ async function openLibrary(userData, appData = path.dirname(userData)) {
   };
 }
 
-test('Electron routes export and reveal through the managed library and drags an expendable copy', async (t) => {
+test('Electron routes export, thumbnails and reveal through the managed library and drags an expendable copy', async (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'devasset-ipc-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const userData = path.join(root, 'user-data');
@@ -83,6 +100,12 @@ test('Electron routes export and reveal through the managed library and drags an
   assert.equal(imported.error, null);
   const [asset] = imported.data.assets;
   assert.equal(asset.storageMode, 'managed');
+  assert.match(asset.previewUrl, new RegExp('^devasset://thumb/' + asset.id + '\\?v=.*&token='));
+  const thumbResponse = await library.fetchProtocol(asset.previewUrl);
+  assert.equal(thumbResponse.status, 200);
+  assert.equal(await thumbResponse.text(), 'image fixture');
+  const forbidden = await library.fetchProtocol(`devasset://thumb/${asset.id}?token=wrong`);
+  assert.equal(forbidden.status, 403);
   assert.ok(fs.existsSync(external));
   fs.unlinkSync(external);
 
@@ -109,7 +132,7 @@ test('Electron routes export and reveal through the managed library and drags an
   const unavailable = await library.invoke('assets:export', [asset.id]);
   assert.equal(unavailable.data.errors[0].code, 'FILE_NOT_FOUND');
   const restarted = await openLibrary(userData);
-  assert.deepEqual(await restarted.invoke('assets:load'), [asset]);
+  assert.deepEqual((await restarted.invoke('assets:load')).map(withoutToken), [withoutToken(asset)]);
 });
 
 test('AssetCrate keeps opening the previous profile and prefers a populated current profile', async (t) => {
@@ -125,11 +148,50 @@ test('AssetCrate keeps opening the previous profile and prefers a populated curr
 
   const renamed = await openLibrary(currentPath);
   assert.equal(renamed.appName, 'AssetCrate');
-  assert.deepEqual(await renamed.invoke('assets:load'), data.assets);
+  assert.deepEqual((await renamed.invoke('assets:load')).map(withoutToken), data.assets.map(withoutToken));
   assert.equal(fs.existsSync(currentPath), false);
 
   const separate = await openLibrary(currentPath, path.join(root, 'other-app-data'));
   assert.deepEqual(await separate.invoke('assets:load'), []);
   const current = await openLibrary(currentPath);
   assert.deepEqual(await current.invoke('assets:load'), []);
+});
+
+test('Image decoder destroys its hidden window after idle timeout', async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'assetcrate-decoder-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const webp = path.join(root, 'sample.webp');
+  fs.writeFileSync(webp, 'webp bytes');
+  let created = 0;
+  let destroyed = 0;
+  class FakeBrowserWindow {
+    constructor() {
+      created += 1;
+      this._destroyed = false;
+      this.webContents = {
+        executeJavaScript: async () => ({ width: 800, height: 600, png: 'data:image/png;base64,abc' }),
+      };
+    }
+    loadURL() { return Promise.resolve(); }
+    isDestroyed() { return this._destroyed; }
+    destroy() {
+      this._destroyed = true;
+      destroyed += 1;
+    }
+  }
+  const decoder = createImageDecoder({
+    BrowserWindow: FakeBrowserWindow,
+    nativeImage: {
+      createFromPath: () => ({ isEmpty: () => true }),
+      createFromDataURL: () => ({ isEmpty: () => false, toPNG: () => Buffer.from('png') }),
+    },
+    idleMs: 25,
+  });
+  const thumb = path.join(root, 'thumb.png');
+  const size = await decoder.createThumbnail(webp, thumb);
+  assert.deepEqual(size, { width: 800, height: 600 });
+  assert.equal(created, 1);
+  assert.equal(destroyed, 0);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(destroyed, 1);
 });

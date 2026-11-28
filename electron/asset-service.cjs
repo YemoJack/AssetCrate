@@ -67,7 +67,7 @@ function configureVault(userData, configPath) {
   return { vaultPath: resolvedVaultPath, assetsPath };
 }
 
-async function createAssetService({ userData, locateFile, createThumbnail, trashItem }) {
+async function createAssetService({ userData, locateFile, createThumbnail, trashItem, thumbnailUrl }) {
   const configPath = path.join(userData, 'config.json');
   const databasePath = path.join(userData, DB_NAME);
   const thumbnailsPath = path.join(userData, 'thumbnails');
@@ -193,13 +193,21 @@ async function createAssetService({ userData, locateFile, createThumbnail, trash
     }
   }
 
+  function thumbnailExtension(filename) {
+    return getMimeType(filename) === 'image/jpeg' ? '.jpg' : '.png';
+  }
+
   function previewUrl(row) {
-    if (!within(thumbnailsPath, row.thumbnail_path)) return '';
-    try {
-      return `data:image/png;base64,${fs.readFileSync(row.thumbnail_path).toString('base64')}`;
-    } catch {
-      return '';
+    if (typeof thumbnailUrl !== 'function' || !within(thumbnailsPath, row.thumbnail_path)) return '';
+    return fs.existsSync(row.thumbnail_path) ? thumbnailUrl(row) : '';
+  }
+
+  function getThumbnailFile(id) {
+    const row = getRow(id);
+    if (!row || !within(thumbnailsPath, row.thumbnail_path) || !fs.existsSync(row.thumbnail_path)) {
+      throw Object.assign(new Error('Thumbnail not found'), { code: 'ENOENT' });
     }
+    return row.thumbnail_path;
   }
 
   function toAsset(row) {
@@ -312,7 +320,7 @@ async function createAssetService({ userData, locateFile, createThumbnail, trash
       for (const source of paths) {
         for await (const { filePath, stats } of collectImages(source, result, seen)) {
           const id = randomUUID();
-          const thumbnailPath = path.join(thumbnailsPath, `${id}.png`);
+          const thumbnailPath = path.join(thumbnailsPath, `${id}${thumbnailExtension(filePath)}`);
           let copy;
           try {
             const sha256 = await computeFileSha256(filePath);
@@ -406,7 +414,7 @@ async function createAssetService({ userData, locateFile, createThumbnail, trash
           if (!isSupportedImage(source)) throw Object.assign(new Error('Unsupported format'), { code: 'UNSUPPORTED_FORMAT' });
           const sha256 = await computeFileSha256(source);
           copy = await makeManagedCopy(row.id, source, sha256, stats.size);
-          thumbnailPath = path.join(thumbnailsPath, `${randomUUID()}.png`);
+          thumbnailPath = path.join(thumbnailsPath, `${randomUUID()}${thumbnailExtension(source)}`);
           const dimensions = await createThumbnail(copy.destination, thumbnailPath);
           if (!dimensions) throw Object.assign(new Error('Unable to decode image'), { code: 'UNSUPPORTED_FORMAT' });
           persist(() => database.run(`UPDATE assets SET name = ?, file_path = ?, mime_type = ?, size = ?,
@@ -439,7 +447,7 @@ async function createAssetService({ userData, locateFile, createThumbnail, trash
       if (rows('SELECT id FROM assets WHERE file_path = ? AND id != ?', [source, id]).length) {
         throw Object.assign(new Error('Image already indexed'), { code: 'EEXIST' });
       }
-      const thumbnailPath = path.join(thumbnailsPath, `${randomUUID()}.png`);
+      const thumbnailPath = path.join(thumbnailsPath, `${randomUUID()}${thumbnailExtension(source)}`);
       try {
         const dimensions = await createThumbnail(source, thumbnailPath);
         if (!dimensions) throw Object.assign(new Error('Unable to decode image'), { code: 'UNSUPPORTED_FORMAT' });
@@ -687,7 +695,7 @@ async function createAssetService({ userData, locateFile, createThumbnail, trash
 
   return {
     loadAssets, getAsset, queryAssets, updateAsset, importPaths, migrateLegacyAssets, exportAssets,
-    deleteAssets, getAssetFile, locateAsset, relinkLegacyAsset, getVaultInfo, changeVaultLocation,
+    deleteAssets, getAssetFile, getThumbnailFile, locateAsset, relinkLegacyAsset, getVaultInfo, changeVaultLocation,
     listProjects: projectStore.listProjects, mutateProject: projectStore.mutateProject, exportProject,
   };
 }

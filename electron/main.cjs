@@ -232,7 +232,14 @@ function getLibraryProfile() {
 app.whenReady().then(async () => {
   const userData = getLibraryProfile();
   app.setName(productName);
-  const service = await createAssetService({ userData, locateFile: getWasmPath, createThumbnail: imageDecoder.createThumbnail, trashItem: (file) => shell.trashItem(file) });
+  const previewToken = randomUUID();
+  const service = await createAssetService({
+    userData,
+    locateFile: getWasmPath,
+    createThumbnail: imageDecoder.createThumbnail,
+    trashItem: (file) => shell.trashItem(file),
+    thumbnailUrl: (row) => `devasset://thumb/${encodeURIComponent(row.id)}?v=${encodeURIComponent(path.basename(row.thumbnail_path))}&token=${previewToken}`,
+  });
   const cacheRoot = path.join(userData, 'drag-cache');
   fs.mkdirSync(cacheRoot, { recursive: true });
   dragCache = fs.mkdtempSync(path.join(cacheRoot, 'session-'));
@@ -242,15 +249,15 @@ app.whenReady().then(async () => {
       fs.rmSync(directory, { recursive: true, force: true });
     }
   }
-  const previewToken = randomUUID();
   protocol.handle('devasset', (request) => {
     const { host, pathname, searchParams } = new URL(request.url);
-    if (request.method !== 'GET' || host !== 'preview' || searchParams.get('token') !== previewToken) {
+    if (request.method !== 'GET' || (host !== 'preview' && host !== 'thumb') || searchParams.get('token') !== previewToken) {
       return new Response(null, { status: 403 });
     }
     try {
       const id = decodeURIComponent(pathname.slice(1));
-      return net.fetch(pathToFileURL(service.getAssetFile(id).filePath).href);
+      const targetPath = host === 'thumb' ? service.getThumbnailFile(id) : service.getAssetFile(id).filePath;
+      return net.fetch(pathToFileURL(targetPath).href);
     } catch {
       return new Response(null, { status: 404 });
     }
