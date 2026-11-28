@@ -1,4 +1,5 @@
-import type { AssetPatch, AssetRepository, ImportResult } from '../domain/assets';
+import type { AssetPatch, AssetRepository, ImportOptions } from '../domain/assets';
+import type { ProjectCommand, ProjectTarget } from '../domain/projects';
 
 function getApi() {
   if (!window.devAssetVault) throw new Error('Electron 主进程接口不可用');
@@ -10,8 +11,28 @@ export class ElectronAssetRepository implements AssetRepository {
     return getApi().loadAssets();
   }
 
-  importImages(): Promise<ImportResult> {
-    return getApi().importImages();
+  importImages(options?: ImportOptions) {
+    return getApi().importImages(options);
+  }
+
+  importPaths(files: File[], target?: ProjectTarget | null, shared?: boolean) {
+    return getApi().importPaths(files, target, shared);
+  }
+
+  listProjects() { return getApi().listProjects(); }
+
+  mutateProject(command: ProjectCommand) { return getApi().mutateProject(command); }
+
+  migrateLegacyAssets() {
+    return getApi().migrateLegacyAssets();
+  }
+
+  getVaultInfo() {
+    return getApi().getVaultInfo();
+  }
+
+  changeVaultLocation() {
+    return getApi().changeVaultLocation();
   }
 
   updateAsset(id: string, changes: AssetPatch) {

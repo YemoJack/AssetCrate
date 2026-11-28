@@ -1,21 +1,23 @@
 {
-  "name": "dev-asset-vault",
+  "name": "assetcrate",
+  "productName": "AssetCrate",
   "private": true,
   "version": "0.1.0",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "npm run electron:dev",
-    "electron:dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && ELECTRON_RENDERER_URL=http://127.0.0.1:5173 electron electron/main.cjs\"",
+    "electron:dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && node scripts/electron-dev.cjs\"",
     "electron:run": "npm run build && electron electron/main.cjs",
     "build": "tsc -b && vite build",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit -p tsconfig.app.json",
     "test": "node --test test",
     "preview": "vite preview"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
     "hono": "^4.13.22",
+    "lucide-react": "^1.82.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "sql.js": "^1.17.0"

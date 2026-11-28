@@ -1,247 +1,576 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Asset, AssetPatch, ReviewStatus } from '../domain/assets';
+import { useEffect, useRef, useState } from 'react';
+import { Archive, Copy, Download, FolderOpen, FolderPlus, Image, Library, Pencil, Plus, Share2, Trash2, Unlink } from 'lucide-react';
+import type { AppError, Asset, AssetPatch, ImportOptions, ImportResult, VaultInfo } from '../domain/assets';
+import type { Project, ProjectCategory, ProjectCommand, ProjectExportScope, ProjectLibrary, ProjectTarget } from '../domain/projects';
 import { ElectronAssetRepository } from '../adapters/electronAssetRepository';
 import { ElectronSystemAdapter } from '../adapters/electronSystemAdapter';
+import { AssetGrid } from './AssetGrid';
+import { Inspector } from './Inspector';
+import type { FileAction } from './Inspector';
+import { Lightbox } from './Lightbox';
+import { ProjectDialog } from './ProjectDialog';
+import type { ProjectDialogState } from './ProjectDialog';
+import { ActionMenu, useActionMenu } from './ActionMenu';
+import type { MenuItem } from './ActionMenu';
+import { useAssetSelection } from './useAssetSelection';
+import { useLibraryView } from './useLibraryView';
+import { ProjectNavigator } from './Projects';
+import { categoryPath, descendants } from './project-view';
+import type { LibraryScope } from './project-view';
+import { VaultSettings } from './VaultSettings';
+import { BulkToolbar, Sidebar, ToastBanner, Toolbar, TopBar } from './WorkspaceControls';
+import { statusLabels } from './asset-view';
+import type { Notice } from './asset-view';
 
-type Filter = 'all' | 'image' | 'favorite' | ReviewStatus;
-type SortOption = 'recent' | 'oldest' | 'name-asc' | 'name-desc' | 'rating' | 'size';
-type ViewMode = 'grid' | 'list';
+const repository = new ElectronAssetRepository();
+const system = new ElectronSystemAdapter();
 
-const reviewStatuses: ReviewStatus[] = ['inbox', 'approved', 'archived'];
-const statusLabels: Record<ReviewStatus, string> = {
-  inbox: '待筛选',
-  approved: '已采纳',
-  archived: '已归档',
-};
-const sortLabels: Record<SortOption, string> = {
-  recent: '最近导入',
-  oldest: '最早导入',
-  'name-asc': '名称 A-Z',
-  'name-desc': '名称 Z-A',
-  rating: '评分最高',
-  size: '文件最大',
-};
-
-function formatSize(bytes: number) {
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
-function formatDimensions(asset: Asset) {
-  return asset.width && asset.height ? `${asset.width} × ${asset.height}` : '规格读取中';
-}
-
-function parseTags(value: string) {
-  return [...new Set(value.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean))];
+function errorNotice(error: AppError, text = error.message): Notice {
+  return { tone: 'error', text, error };
 }
 
 export function App() {
   const [assets, setAssets] = useState<Asset[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [filter, setFilter] = useState<Filter>('all');
-  const [query, setQuery] = useState('');
-  const [minRating, setMinRating] = useState(0);
-  const [sort, setSort] = useState<SortOption>('recent');
-  const [viewMode, setViewMode] = useState<ViewMode>('grid');
-  const [notice, setNotice] = useState('');
-  const [isImporting, setIsImporting] = useState(false);
-  const [isRestoring, setIsRestoring] = useState(true);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const noticeTimerRef = useRef<number | null>(null);
+  const [selectedId, setSelected] = useState<string | null>(null);
+  const [projectLibrary, setProjectLibrary] = useState<ProjectLibrary>({ projects: [], categories: [], memberships: [] });
+  const [projectDialog, setProjectDialog] = useState<ProjectDialogState | null>(null);
+  const [projectNotice, setProjectNotice] = useState<Notice | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [isLoading, setLoading] = useState(Boolean(window.devAssetVault));
+  const [busy, setBusy] = useState(false);
+  const [isDropActive, setDropActive] = useState(false);
+  const [vault, setVault] = useState<VaultInfo | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsNotice, setSettingsNotice] = useState<Notice | null>(null);
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [fullPreview, setFullPreview] = useState<{ id: string; url: string } | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const operation = useRef(false);
+  const dragDepth = useRef(0);
   const isElectron = Boolean(window.devAssetVault);
-  const repository = useMemo(() => new ElectronAssetRepository(), []);
-  const systemAdapter = useMemo(() => new ElectronSystemAdapter(), []);
-
-  const visibleAssets = useMemo(() => {
-    const normalizedQuery = query.trim().toLowerCase();
-    const filtered = assets.filter((asset) => {
-      const searchable = [asset.name, asset.notes, ...asset.tags].join(' ').toLowerCase();
-      const matchesQuery = !normalizedQuery || searchable.includes(normalizedQuery);
-      const matchesFilter = filter === 'all'
-        || (filter === 'image' && asset.type === 'image')
-        || (filter === 'favorite' && asset.favorite)
-        || asset.reviewStatus === filter;
-      return matchesQuery && matchesFilter && asset.rating >= minRating;
-    });
-
-    return [...filtered].sort((a, b) => {
-      if (sort === 'oldest') return a.importedAt - b.importedAt;
-      if (sort === 'name-asc') return a.name.localeCompare(b.name);
-      if (sort === 'name-desc') return b.name.localeCompare(a.name);
-      if (sort === 'rating') return b.rating - a.rating || b.importedAt - a.importedAt;
-      if (sort === 'size') return b.size - a.size;
-      return b.importedAt - a.importedAt;
-    });
-  }, [assets, filter, minRating, query, sort]);
-
-  const selected = selectedId ? assets.find((asset) => asset.id === selectedId) : undefined;
-  const allVisibleSelected = visibleAssets.length > 0 && visibleAssets.every((asset) => selectedIds.includes(asset.id));
-  const selectedAssets = assets.filter((asset) => selectedIds.includes(asset.id));
-  const currentTitle = filter === 'all' ? '全部资产' : filter === 'image' ? '图片资产' : filter === 'favorite' ? '我的收藏' : statusLabels[filter];
-
-  function showNotice(message: string) {
-    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
-    setNotice(message);
-    noticeTimerRef.current = window.setTimeout(() => {
-      setNotice('');
-      noticeTimerRef.current = null;
-    }, 3200);
-  }
+  const canUseProjects = typeof window.devAssetVault?.listProjects === 'function';
+  const {
+    scope, setScope, filter, setFilter, onlyFavorites, setOnlyFavorites, query, setQuery, tag, setTag, format, setFormat, minRating, setMinRating, sort, setSort,
+    viewMode, setViewMode, gridSize, setGridSize, inspectorOpen, setInspectorOpen, resetFilters,
+    projectScope, activeProject, importTarget, assignedIds, scopedAssets, visibleAssets, tagCounts, legacyCount,
+    sharedCount, favoriteCount, selected, hasActiveProjects, currentTitle, selectedMemberships, membershipCounts,
+  } = useLibraryView(assets, projectLibrary, selectedId);
+  const selection = useAssetSelection(visibleAssets.map((asset) => asset.id));
+  const { checkedIds } = selection;
+  const actionMenu = useActionMenu();
+  const preview = assets.find((asset) => asset.id === previewId);
+  const previewList = preview && !visibleAssets.some((asset) => asset.id === previewId)
+    ? [preview, ...visibleAssets] : visibleAssets;
+  const checkedAssets = assets.filter((asset) => checkedIds.has(asset.id));
+  const allCheckedFavorite = checkedAssets.every((asset) => asset.favorite);
+  const allCheckedShared = checkedAssets.every((asset) => asset.shared);
 
   useEffect(() => {
-    function handleSearchShortcut(event: KeyboardEvent) {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault();
-        searchInputRef.current?.focus();
-      }
-    }
-    window.addEventListener('keydown', handleSearchShortcut);
-    return () => window.removeEventListener('keydown', handleSearchShortcut);
-  }, []);
-
-  useEffect(() => {
+    if (!isElectron) return;
     let active = true;
-    if (!isElectron) {
-      setIsRestoring(false);
-      showNotice('请通过 Electron 启动 DevAsset Vault');
-      return () => { active = false; };
-    }
-    void repository.loadAssets().then((restored) => {
+    void repository.loadAssets().then((stored) => {
       if (!active) return;
-      if (restored.length) {
-        const restoredIds = new Set(restored.map((asset) => asset.id));
-        setAssets((current) => [...restored, ...current.filter((asset) => !restoredIds.has(asset.id))]);
-        setSelectedId(restored[0].id);
-      }
-      setIsRestoring(false);
+      setAssets(stored);
+      setSelected(stored[0]?.id ?? null);
     }).catch(() => {
-      if (!active) return;
-      setIsRestoring(false);
-      showNotice('无法读取本地 SQLite 索引');
+      if (active) setNotice({ tone: 'error', text: '无法读取本地素材库' });
+    }).finally(() => { if (active) setLoading(false); });
+    const refreshStatus = () => void repository.getVaultInfo().then((info) => {
+      if (active) setVault(info);
+    }).catch(() => {});
+    refreshStatus();
+    const timer = window.setInterval(refreshStatus, 5000);
+    const unsubscribe = system.onAssetFileError((error) => setNotice(errorNotice(error)));
+    return () => { active = false; window.clearInterval(timer); unsubscribe(); };
+  }, [isElectron]);
+
+  useEffect(() => {
+    if (!canUseProjects) return;
+    let active = true;
+    void repository.listProjects().then((library) => { if (active) setProjectLibrary(library); }).catch(() => {
+      if (active) setNotice({ tone: 'error', text: '无法读取项目分类，请完全退出应用后重新启动。' });
     });
     return () => { active = false; };
-  }, [isElectron, repository]);
+  }, [canUseProjects]);
 
-  function updateAsset(id: string, changes: AssetPatch) {
-    setAssets((current) => current.map((asset) => asset.id === id ? { ...asset, ...changes } : asset));
-    void repository.updateAsset(id, changes).then((persisted) => {
-      if (!persisted) showNotice('资产已不存在，当前视图需要刷新');
-    }).catch(() => showNotice('保存资产标注失败，请重试'));
+  useEffect(() => {
+    if (!notice || notice.tone !== 'success' || notice.action) return;
+    const timer = window.setTimeout(() => setNotice(null), 4200);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    if (!previewId || !isElectron) return;
+    let active = true;
+    void system.getAssetPreview(previewId).then(({ data, error }) => {
+      if (!active) return;
+      if (data) setFullPreview({ id: previewId, url: data });
+      if (error) setNotice(errorNotice(error));
+    }).catch(() => {
+      if (active) setNotice({ tone: 'error', text: '无法读取原图' });
+    });
+    return () => { active = false; };
+  }, [previewId, isElectron]);
+
+  function applyAssets(items: Asset[]) {
+    if (!items.length) return;
+    const updatedIds = new Set(items.map((asset) => asset.id));
+    setAssets((current) => [...items, ...current.filter((asset) => !updatedIds.has(asset.id))]);
   }
 
-  function updateSelected(changes: AssetPatch) {
-    if (selected) updateAsset(selected.id, changes);
-  }
-
-  async function revealSelected() {
-    if (!selected || !isElectron) return;
+  async function runTask(task: () => Promise<void>) {
+    if (!isElectron || operation.current) return;
+    operation.current = true;
+    setBusy(true);
     try {
-      const revealed = await systemAdapter.revealInFileManager(selected.source);
-      if (!revealed) showNotice('原始图片已不存在，请检查文件路径');
+      await task();
     } catch {
-      showNotice('无法定位原始图片');
+      setNotice({ tone: 'error', text: '操作失败，请重试。' });
+    } finally {
+      operation.current = false;
+      setBusy(false);
     }
   }
 
-  async function importImages() {
-    if (!isElectron) {
-      showNotice('请通过 Electron 启动 DevAsset Vault');
+  function runSettingsTask(method: 'openVaultFolder' | 'changeVaultLocation', task: () => Promise<void>) {
+    const restartNotice: Notice = { tone: 'warning', text: '当前 Electron 进程还未加载托管库设置。请完全退出应用，再重新启动。' };
+    return runTask(async () => {
+      setSettingsNotice(null);
+      if (typeof window.devAssetVault?.[method] !== 'function') {
+        setSettingsNotice(restartNotice);
+        return;
+      }
+      try {
+        await task();
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : undefined;
+        setSettingsNotice(detail?.includes('No handler registered') ? restartNotice : errorNotice({
+          code: 'UNKNOWN_ERROR', message: '无法访问托管库设置，请重试。', detail,
+        }));
+      }
+    });
+  }
+
+  function openVaultFolder() {
+    return runSettingsTask('openVaultFolder', async () => {
+      const result = await system.openVaultFolder();
+      if (result.error) setSettingsNotice(errorNotice(result.error));
+    });
+  }
+
+  function changeVaultLocation() {
+    return runSettingsTask('changeVaultLocation', async () => {
+      const { data, error } = await repository.changeVaultLocation();
+      if (error) setSettingsNotice(errorNotice(error));
+      if (!data) return;
+      if (!data.changed) {
+        setSettingsNotice({ tone: 'warning', text: '所选文件夹是当前托管库位置。' });
+        return;
+      }
+      setVault((current) => current && { ...current, vaultPath: data.vaultPath });
+      const cleanupErrors = data.cleanupErrors ?? [];
+      const status = data.copiedCount ? `已迁移 ${data.copiedCount} 项素材。` : '已切换托管库位置。';
+      const cleanupNotice = cleanupErrors.length
+        ? `旧目录有 ${cleanupErrors.length} 项待清理。${cleanupErrors[0].message}` : '';
+      try {
+        const [stored, info] = await Promise.all([repository.loadAssets(), repository.getVaultInfo()]);
+        setAssets(stored);
+        setVault(info);
+        setSettingsNotice({ tone: cleanupNotice ? 'warning' : 'success', text: status + cleanupNotice, error: cleanupErrors[0] });
+      } catch {
+        setSettingsNotice({ tone: 'warning', text: status + cleanupNotice + '重新打开应用后可刷新素材列表。', error: cleanupErrors[0] });
+      }
+    });
+  }
+
+  function showImport(result: ImportResult, migration = false, missing = 0) {
+    applyAssets([...result.assets, ...(result.sharedAssets ?? [])]);
+    if (!migration && result.assets[0]) setSelected(result.assets[0].id);
+    const parts = [migration ? `已迁入 ${result.assets.length} 项` : `已导入 ${result.assets.length} 项`];
+    if (result.sharedAssets?.length) parts.push(`已共享 ${result.sharedAssets.length} 项已有素材`);
+    if (result.linked) parts.push(`已归类 ${result.linked} 项已有素材`);
+    if (result.skipped) parts.push(`跳过 ${result.skipped} 项`);
+    if (missing) parts.push(`${missing} 项原图缺失`);
+    if (result.failed) parts.push(`${result.failed} 项失败`);
+    const issue = result.errors[0] ?? result.warnings[0];
+    if (issue) parts.push(issue.message);
+    setNotice({
+      tone: result.errors.length ? 'error' : issue || missing || result.skipped ? 'warning' : 'success',
+      text: parts.join(' · '),
+      error: issue,
+    });
+  }
+
+  function importImages(options?: ImportOptions, files?: File[]) {
+    if (activeProject?.archived && options?.target === undefined) {
+      if (files) setNotice({ tone: 'warning', text: '此项目已归档，请选择其他项目或先恢复。' });
+      else openProjectDialog({ type: 'import', target: null });
       return;
     }
-    setIsImporting(true);
-    try {
-      const result = await repository.importImages();
-      const imported = result.assets;
-      setAssets((current) => [...imported, ...current]);
-      if (imported[0]) setSelectedId(imported[0].id);
-      if (imported.length) {
-        const skippedMessage = result.skipped ? `，跳过 ${result.skipped} 个重复或不支持的文件` : '';
-        const failedMessage = result.failed ? `，${result.failed} 个文件读取失败` : '';
-        showNotice(`已导入 ${imported.length} 个图片资产${skippedMessage}${failedMessage}`);
-      } else if (result.skipped || result.failed) {
-        showNotice(`没有新增图片${result.skipped ? `，跳过 ${result.skipped} 个重复或不支持的文件` : ''}${result.failed ? `，${result.failed} 个文件读取失败` : ''}`);
-      } else {
-        showNotice('没有选择图片文件');
+    return runTask(async () => {
+      const target = options?.target === undefined ? importTarget : options.target;
+      const result = files ? await repository.importPaths(files, target, scope === 'shared')
+        : await repository.importImages({ shared: scope === 'shared', ...options, target });
+      if (result.error) setNotice(errorNotice(result.error));
+      if (result.data) {
+        if (target) setProjectLibrary(await repository.listProjects());
+        if (options?.target !== undefined) selectScope(target ?? (scope === 'shared' ? 'shared' : 'unassigned'));
+        showImport(result.data);
       }
-    } catch {
-      showNotice('导入失败，请确认文件仍然可读');
-    } finally {
-      setIsImporting(false);
+    });
+  }
+
+  function selectScope(next: LibraryScope, focus: string | null = null) {
+    setScope(next);
+    setSelected(focus);
+    selection.clear();
+    resetFilters();
+  }
+
+  function openProjectDialog(dialog: ProjectDialogState) {
+    if (!canUseProjects) {
+      setNotice({ tone: 'warning', text: '请完全退出应用后重新启动，以加载项目管理。' });
+      return;
+    }
+    setProjectNotice(null);
+    setProjectDialog(dialog);
+  }
+
+  function saveProject(command: ProjectCommand) {
+    return runTask(async () => {
+      const showError = projectDialog ? setProjectNotice : setNotice;
+      try {
+        const { data, error } = await repository.mutateProject(command);
+        if (error) showError(errorNotice(error));
+        if (!data) return;
+        setProjectLibrary(data.library);
+        setProjectDialog(null);
+        if (command.type === 'createProject' && data.projectId) selectScope({ projectId: data.projectId });
+        else if (command.type === 'createCategory' && data.projectId && data.categoryId) {
+          selectScope({ projectId: data.projectId, categoryId: data.categoryId });
+        } else if (command.type === 'deleteCategory' && projectScope?.categoryId
+            && descendants(projectLibrary.categories, command.categoryId).has(projectScope.categoryId)) {
+          selectScope({ projectId: command.projectId, categoryId: null });
+        } else if (command.type === 'deleteProject' && projectScope?.projectId === command.projectId) {
+          selectScope(null);
+        }
+        const assigned = command.type === 'assignAssets' || command.type === 'assignMultipleAssets';
+        setNotice({ tone: 'success', text: command.type === 'removeAssets' ? '已解除项目归属。'
+          : assigned ? `已更新 ${command.assetIds.length} 项素材的项目归属。` : '项目分类已更新。' });
+      } catch {
+        showError({ tone: 'error', text: '无法更新项目，请重试。' });
+      }
+    });
+  }
+
+  function confirmProjectDeletion(project: Project, category?: ProjectCategory) {
+    const projectId = project.id;
+    const projectCategories = projectLibrary.categories.filter((category) => category.projectId === projectId);
+    const projectMembers = projectLibrary.memberships.filter((member) => member.projectId === projectId);
+    if (category) {
+      const branch = descendants(projectCategories, category.id);
+      const count = projectMembers.filter((member) => member.categoryId !== null && branch.has(member.categoryId)).length;
+      openProjectDialog({ type: 'confirm', title: '删除分类',
+        text: `删除「${category.name}」及其 ${branch.size - 1} 个子分类？其中 ${count} 项素材会移到项目内未分类。`,
+        command: { type: 'deleteCategory', projectId, categoryId: category.id } });
+    } else {
+      openProjectDialog({ type: 'confirm', title: '删除项目',
+        text: `删除「${project.name}」及其 ${projectCategories.length} 个分类和 ${projectMembers.length} 项素材归属？原图仍可在素材库中访问。`,
+        command: { type: 'deleteProject', projectId } });
     }
   }
 
-  function startImport() {
-    void importImages();
+  function migrate() {
+    return runTask(async () => {
+      const result = await repository.migrateLegacyAssets();
+      if (result.error) setNotice(errorNotice(result.error));
+      if (result.data) {
+        showImport(result.data, true, result.data.missing);
+        if (result.data.missing) {
+          const refreshed = await repository.loadAssets();
+          setAssets(refreshed);
+        }
+      }
+    });
   }
 
-  function toggleSelected(id: string) {
-    setSelectedIds((current) => current.includes(id) ? current.filter((item) => item !== id) : [...current, id]);
-  }
-
-  function toggleAllVisible() {
-    setSelectedIds((current) => allVisibleSelected
-      ? current.filter((id) => !visibleAssets.some((asset) => asset.id === id))
-      : [...new Set([...current, ...visibleAssets.map((asset) => asset.id)])]);
-  }
-
-  function applyBulkStatus(status: ReviewStatus) {
-    selectedAssets.forEach((asset) => updateAsset(asset.id, { reviewStatus: status }));
-    showNotice(`已将 ${selectedAssets.length} 个资产标记为${statusLabels[status]}`);
-  }
-
-  function toggleBulkFavorite() {
-    const shouldFavorite = selectedAssets.some((asset) => !asset.favorite);
-    selectedAssets.forEach((asset) => updateAsset(asset.id, { favorite: shouldFavorite }));
-    showNotice(shouldFavorite ? '已收藏所选资产' : '已取消所选资产收藏');
-  }
-
-  async function deleteSelected() {
-    if (!selectedIds.length) return;
-    const ids = new Set(selectedIds);
-    const previousAssets = assets;
-    const previousSelectedId = selectedId;
-    setAssets((current) => current.filter((asset) => !ids.has(asset.id)));
-    if (selectedId && ids.has(selectedId)) setSelectedId(null);
-    setSelectedIds([]);
+  async function updateAssets(ids: string[], changes: AssetPatch, success?: string) {
     try {
-      await repository.deleteAssets([...ids]);
-      showNotice(`已移除 ${ids.size} 个资产，原始图片仍保留在文件系统`);
+      const results = await Promise.all(ids.map((id) => repository.updateAsset(id, changes)));
+      applyAssets(results.flatMap(({ data }) => data ? [data] : []));
+      const failure = results.find(({ error }) => error)?.error;
+      if (failure) setNotice(errorNotice(failure));
+      else if (results.some(({ data }) => !data)) setNotice({ tone: 'error', text: '部分素材已不存在' });
+      else if (success) setNotice({ tone: 'success', text: success });
     } catch {
-      setAssets(previousAssets);
-      setSelectedId(previousSelectedId);
-      setSelectedIds([...ids]);
-      showNotice('移除资产失败，已恢复当前视图');
+      setNotice({ tone: 'error', text: '无法保存素材标注' });
     }
   }
 
-  function resetFilters() {
-    setFilter('all');
-    setQuery('');
-    setMinRating(0);
+  function exportAssets(ids?: string[], fromScope: ProjectExportScope | null =
+    ids?.every((id) => scopedAssets.some((asset) => asset.id === id)) ? projectScope : null) {
+    return runTask(async () => {
+      const { data, error } = fromScope
+        ? await system.exportProject({ ...fromScope, assetIds: ids })
+        : await system.exportAssets(ids ?? []);
+      if (error) setNotice(errorNotice(error));
+      if (!data) return;
+      const failure = data.errors[0];
+      const result = `已导出 ${data.paths.length} 项`;
+      const completion = failure ? errorNotice(failure, `${result} · ${data.errors.length} 项失败 · ${failure.message}`) : { tone: 'success' as const, text: result };
+      setNotice({ ...completion, action: data.paths.length ? {
+        label: '打开导出文件夹',
+        onClick: () => void runTask(async () => {
+          const opened = await system.openExportFolder();
+          if (opened.error) setNotice(errorNotice(opened.error));
+        }),
+      } : undefined });
+    });
   }
 
-  return <div className="app-shell">
-    <header className="topbar">
-      <div className="brand"><div className="brand-mark">DV</div><div><strong>DevAsset Vault</strong><span>本地素材工作台</span></div></div>
-      <div className="search" role="search"><span aria-hidden="true">⌕</span><input ref={searchInputRef} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索文件名、备注或标签" aria-label="搜索资产" />{query && <button type="button" className="clear-search" onClick={() => setQuery('')} aria-label="清除搜索">×</button>}<kbd>⌘ K</kbd></div>
-      <button type="button" className="import-button" onClick={startImport} disabled={isImporting || isRestoring}>{isRestoring ? '恢复中…' : isImporting ? '导入中…' : '＋ 导入图片'}</button>
-    </header>
-    <div className="workspace">
-      <aside className="sidebar">
-        <div className="side-section"><p className="eyebrow">WORKSPACE</p><button type="button" className={`nav-item ${filter === 'all' ? 'active' : ''}`} onClick={() => setFilter('all')}><span>▦</span> 全部资产 <b>{assets.length}</b></button><button type="button" className={`nav-item ${filter === 'image' ? 'active' : ''}`} onClick={() => setFilter('image')}><span>IMG</span> 图片资产 <b>{assets.filter((asset) => asset.type === 'image').length}</b></button><button type="button" className={`nav-item ${filter === 'favorite' ? 'active' : ''}`} onClick={() => setFilter('favorite')}><span>☆</span> 我的收藏 <b>{assets.filter((asset) => asset.favorite).length}</b></button></div>
-        <div className="side-section"><p className="eyebrow">REVIEW</p>{reviewStatuses.map((status) => <button type="button" key={status} className={`nav-item ${filter === status ? 'selected' : ''}`} onClick={() => setFilter(status)}><span className={`status-dot ${status}`} />{statusLabels[status]}<b>{assets.filter((asset) => asset.reviewStatus === status).length}</b></button>)}</div>
-        <div className="side-section"><p className="eyebrow">LIBRARY</p><div className="library-label"><span>⌂</span> 本地素材库</div><div className="library-label muted"><span>＋</span> 素材目录管理（即将支持）</div></div>
-        <div className="storage-card"><div className="storage-title"><span>本地素材库</span><span>{assets.length} 项</span></div><div className="storage-bar"><i style={{ width: `${Math.min(100, Math.max(12, assets.length * 4))}%` }} /></div><small>SQLite 索引 · 原图保留在文件系统</small></div>
-      </aside>
+  function fileAction(action: FileAction, id: string) {
+    return runTask(async () => {
+      if (action === 'revealInFileManager') {
+        const { data, error } = await system.revealInFileManager(id);
+        if (error) setNotice(errorNotice(error));
+        if (data) applyAssets([data]);
+        return;
+      }
+      const { data, error } = await system[action](id);
+      if (error) setNotice(errorNotice(error));
+      if (data) setNotice({ tone: 'success', text: action === 'copyAssetPath' ? '已复制绝对路径' : '已复制图片' });
+    });
+  }
+
+  function confirmAssetDeletion(ids: string[]) {
+    if (!ids.length) return;
+    const idsToDelete = new Set(ids);
+    const projectIds = new Set(projectLibrary.memberships.filter((member) => idsToDelete.has(member.assetId)).map((member) => member.projectId));
+    const projectNames = projectLibrary.projects.filter((project) => projectIds.has(project.id)).map((project) => project.name);
+    const related = projectNames.length ? `受影响的项目：${projectNames.join('、')}。\n` : '';
+    setProjectNotice(null);
+    setProjectDialog({ type: 'deleteAssets', ids, title: `从素材库删除 ${ids.length} 项素材`,
+      text: `${related}托管文件将移到废纸篓，旧外链的原文件会保留。` });
+  }
+
+  function deleteAssets(ids: string[]) {
+    return runTask(async () => {
+      const { data, error } = await repository.deleteAssets(ids);
+      if (error) setProjectNotice(errorNotice(error));
+      if (!data) return;
+      const deleted = new Set(data.deletedIds);
+      setAssets((current) => current.filter((asset) => !deleted.has(asset.id)));
+      setProjectLibrary((current) => ({ ...current, memberships: current.memberships.filter((member) => !deleted.has(member.assetId)) }));
+      selection.remove(deleted);
+      if (selectedId && deleted.has(selectedId)) setSelected(null);
+      setProjectDialog(null);
+      const failure = data.errors[0];
+      const label = `已删除 ${deleted.size} 项素材`;
+      setNotice(failure ? errorNotice(failure, `${label} · ${failure.message}`) : { tone: 'success', text: label });
+    });
+  }
+
+  function stepPreview(direction: -1 | 1) {
+    const index = previewList.findIndex((asset) => asset.id === previewId);
+    const next = previewList[(index + direction + previewList.length) % previewList.length];
+    if (next) {
+      setPreviewId(next.id);
+      setSelected(next.id);
+      setNotice(null);
+    }
+  }
+
+  const disabled = busy || isLoading || !isElectron;
+  const addFromLibrary = importTarget ? () => openProjectDialog({ type: 'library', target: importTarget }) : undefined;
+  const projectExport = projectScope ? () => openProjectDialog({ type: 'export', scope: projectScope }) : undefined;
+  const checkedArray = [...checkedIds];
+  const currentProjectChecked = projectLibrary.memberships
+    .filter((member) => member.projectId === activeProject?.id && checkedIds.has(member.assetId)).map((member) => member.assetId);
+
+  function assign(ids: string[], target: ProjectTarget) {
+    void saveProject({ type: 'assignAssets', assetIds: ids, ...target });
+  }
+
+  function projectMenu(project: Project, category?: ProjectCategory): MenuItem[] {
+    if (disabled) return [];
+    const target = { projectId: project.id, categoryId: category?.id ?? null };
+    const manageItems: MenuItem[] = project.archived ? [] : [
+      { label: '从素材库添加', icon: <Library size={15} />, run: () => openProjectDialog({ type: 'library', target }) },
+      { label: category ? '新建子分类…' : '新建分类…', icon: <FolderPlus size={15} />,
+        run: () => openProjectDialog({ type: 'category', project, parentId: target.categoryId }) },
+      { label: category ? '编辑分类…' : '重命名项目…', icon: <Pencil size={15} />,
+        run: () => openProjectDialog(category ? { type: 'category', project, category, parentId: category.parentId } : { type: 'project', project }) },
+    ];
+    return [
+      ...manageItems,
+      { label: category ? '导出分类…' : '导出项目…', icon: <Download size={15} />,
+        run: () => openProjectDialog({ type: 'export', scope: { projectId: project.id, categoryId: category?.id } }) },
+      ...(!category ? [
+        { label: project.archived ? '恢复项目' : '归档项目', icon: <Archive size={15} />,
+          run: () => void saveProject({ type: 'archiveProject', projectId: project.id, archived: !project.archived }) },
+      ] : []),
+      ...(!category || !project.archived ? [
+        { label: category ? '删除分类…' : '删除项目…', icon: <Trash2 size={15} />, danger: true, run: () => confirmProjectDeletion(project, category) },
+      ] : []),
+    ];
+  }
+
+  function assetFileMenu(asset: Asset): MenuItem[] {
+    const entries: MenuItem[] = [
+      { label: '在 Finder 显示', icon: <FolderOpen size={15} />, run: () => void fileAction('revealInFileManager', asset.id) },
+    ];
+    if (asset.fileStatus === 'ok') entries.push(
+      { label: '复制路径', icon: <Copy size={15} />, run: () => void fileAction('copyAssetPath', asset.id) },
+    );
+    entries.push({ label: '从素材库删除…', icon: <Trash2 size={15} />, danger: true, run: () => confirmAssetDeletion([asset.id]) });
+    return entries;
+  }
+
+  function assetMenu(asset: Asset): MenuItem[] {
+    return [
+      { label: '快速预览', icon: <Image size={15} />, run: () => setPreviewId(asset.id) },
+      ...(hasActiveProjects ? [{ label: '归类到项目…', icon: <Plus size={15} />,
+        run: () => openProjectDialog({ type: 'assign', ids: [asset.id], target: importTarget }) }] : []),
+      { label: asset.shared ? '移出共享素材' : '加入共享素材', icon: <Share2 size={15} />,
+        run: () => void updateAssets([asset.id], { shared: !asset.shared }) },
+      ...(asset.fileStatus === 'ok' ? [{ label: '导出素材…', icon: <Download size={15} />, run: () => void exportAssets([asset.id]) }] : []),
+      ...assetFileMenu(asset),
+    ];
+  }
+
+  const bulkMenu: MenuItem[] = [
+    { label: selection.allVisibleChecked ? '取消选择当前结果' : '选择当前结果', run: () => selection.selectVisible(true) },
+    { label: allCheckedShared ? '移出共享素材' : '加入共享素材', icon: <Share2 size={15} />,
+      run: () => void updateAssets(checkedArray, { shared: !allCheckedShared }, allCheckedShared ? '已移出共享素材' : '已加入共享素材') },
+    ...(activeProject && !activeProject.archived && currentProjectChecked.length ? [
+      { label: '从当前项目移除', icon: <Unlink size={15} />,
+        run: () => void saveProject({ type: 'removeAssets', projectId: activeProject.id, assetIds: currentProjectChecked }) },
+    ] : []),
+    { label: '从素材库删除…', icon: <Trash2 size={15} />, danger: true, run: () => confirmAssetDeletion(checkedArray) },
+  ];
+
+  const shortcutHandler = useRef<(event: KeyboardEvent) => void>(null);
+  shortcutHandler.current = (event: KeyboardEvent) => {
+    if (previewId || settingsOpen || projectDialog || event.defaultPrevented || event.isComposing
+        || document.querySelector(':popover-open')) return;
+    const command = event.metaKey || event.ctrlKey;
+    if (command && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      searchRef.current?.focus();
+      return;
+    }
+    const target = event.target;
+    if (target instanceof HTMLElement && (target.isContentEditable || target.matches('input:not([type="checkbox"]), textarea, select'))) return;
+    const ids = checkedArray.length ? checkedArray : selected ? [selected.id] : [];
+    if (command && event.key.toLowerCase() === 'a') {
+      event.preventDefault();
+      selection.selectVisible();
+    } else if (!command && !event.altKey && !event.repeat) {
+      if (event.key === 'Escape' && checkedArray.length) selection.clear();
+      else if (!disabled && ids.length && ['Backspace', 'Delete'].includes(event.key)) {
+        event.preventDefault();
+        confirmAssetDeletion(ids);
+      } else if (!disabled && ids.length && /^[1-5]$/.test(event.key)) {
+        event.preventDefault();
+        void updateAssets(ids, { rating: Number(event.key) });
+      } else if (selected && event.code === 'Space'
+          && !(target instanceof HTMLElement && target.matches('button:not(.asset-card-main), input'))) {
+        event.preventDefault();
+        setPreviewId(selected.id);
+      }
+    }
+  };
+
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => shortcutHandler.current?.(event);
+    window.addEventListener('keydown', listener);
+    return () => window.removeEventListener('keydown', listener);
+  }, []);
+
+  return <div className="app-shell"
+    onDragEnter={(event) => {
+      if (!event.dataTransfer.types.includes('Files')) return;
+      event.preventDefault();
+      dragDepth.current += 1;
+      setDropActive(isElectron);
+    }}
+    onDragOver={(event) => {
+      if (!event.dataTransfer.types.includes('Files')) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = disabled ? 'none' : 'copy';
+    }}
+    onDragLeave={(event) => {
+      if (!event.dataTransfer.types.includes('Files')) return;
+      dragDepth.current = Math.max(0, dragDepth.current - 1);
+      if (!dragDepth.current) setDropActive(false);
+    }}
+    onDrop={(event) => {
+      event.preventDefault();
+      dragDepth.current = 0;
+      setDropActive(false);
+      const files = Array.from(event.dataTransfer.files);
+      if (!disabled && files.length) void importImages(undefined, files);
+    }}>
+    <TopBar query={query} onQuery={setQuery} searchRef={searchRef} busy={disabled}
+      onSettings={() => { setSettingsNotice(null); setSettingsOpen(true); }}
+      onImportTarget={() => openProjectDialog({ type: 'import', target: importTarget })}
+      onImport={(options) => void importImages(options)} />
+    <div className={`workspace ${inspectorOpen ? '' : 'inspector-hidden'}`}>
+      <Sidebar scope={scope} total={assets.length} vault={vault ? { ...vault, legacyCount } : null}
+        onNavigate={selectScope} sharedCount={sharedCount} favoriteCount={favoriteCount}
+        unassignedCount={assets.filter((asset) => !assignedIds.has(asset.id)).length}
+        projects={<ProjectNavigator library={projectLibrary} scope={scope} onCreate={() => openProjectDialog({ type: 'project' })}
+          actions={{ select: selectScope, openMenu: actionMenu.open, items: projectMenu, assign, busy: disabled }} />}
+        busy={disabled} onMigrate={() => void migrate()} />
       <main className="main-content">
-        <div className="content-head"><div><p className="eyebrow">ASSET LIBRARY</p><h1>{currentTitle}</h1><p className="subtle">{visibleAssets.length} / {assets.length} 个资产</p></div><div className="view-actions"><button type="button" className={`icon-button ${viewMode === 'grid' ? 'active' : ''}`} onClick={() => setViewMode('grid')} aria-label="网格视图">▦</button><button type="button" className={`icon-button ${viewMode === 'list' ? 'active' : ''}`} onClick={() => setViewMode('list')} aria-label="列表视图">☷</button><label className="select-control"><span>排序</span><select value={sort} onChange={(event) => setSort(event.target.value as SortOption)} aria-label="排序方式">{Object.entries(sortLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></div></div>
-        <div className="filter-row"><span className="filter-caption">筛选</span><label className="select-control compact"><span>最低评分</span><select value={minRating} onChange={(event) => setMinRating(Number(event.target.value))} aria-label="最低评分"><option value={0}>全部</option><option value={3}>3 星以上</option><option value={4}>4 星以上</option><option value={5}>5 星</option></select></label>{(query || filter !== 'all' || minRating > 0) && <button type="button" className="reset-button" onClick={resetFilters}>清除筛选</button>}</div>
-        {notice && <div className="notice" role="status">{notice}</div>}
-        {selectedIds.length > 0 && <div className="bulk-toolbar"><strong>已选 {selectedIds.length} 项</strong><button type="button" onClick={toggleAllVisible}>{allVisibleSelected ? '取消全选' : '全选当前结果'}</button><span className="toolbar-divider" /><span className="toolbar-label">审核</span>{reviewStatuses.map((status) => <button type="button" key={status} onClick={() => applyBulkStatus(status)}>{statusLabels[status]}</button>)}<button type="button" onClick={toggleBulkFavorite}>★ 收藏</button><button type="button" className="danger-button" onClick={deleteSelected}>移除</button><button type="button" className="toolbar-close" onClick={() => setSelectedIds([])} aria-label="清除选择">×</button></div>}
-        {visibleAssets.length ? <div className={`asset-grid ${viewMode === 'list' ? 'list-view' : ''}`}>{visibleAssets.map((asset) => <article className={`asset-card ${asset.id === selected?.id ? 'selected' : ''} ${selectedIds.includes(asset.id) ? 'checked' : ''}`} key={asset.id}><label className="selection-checkbox"><input type="checkbox" checked={selectedIds.includes(asset.id)} onChange={() => toggleSelected(asset.id)} aria-label={`选择 ${asset.name}`} /><span /></label><button type="button" className="asset-card-main" onClick={() => setSelectedId(asset.id)}><div className="thumb"><img src={asset.previewUrl} alt="" loading="lazy" /><span className="type-chip">IMG</span>{asset.favorite && <span className="favorite-chip">★</span>}</div><div className="card-meta"><strong title={asset.name}>{asset.name}</strong><span>{formatDimensions(asset)} · {formatSize(asset.size)}</span></div><div className="card-footer"><span className={`review-label ${asset.reviewStatus}`}>{statusLabels[asset.reviewStatus]}</span><span>{asset.rating ? `${'★'.repeat(asset.rating)}` : '未评分'}</span></div></button></article>)}</div> : <div className="empty-state"><div className="empty-icon">{assets.length ? '⌕' : '＋'}</div><h2>{assets.length ? '没有匹配的资产' : '还没有图片资产'}</h2><p>{assets.length ? '调整搜索词或筛选条件后再试。' : '导入本地图片，开始建立你的素材库。'}</p>{assets.length ? <button type="button" className="secondary-button" onClick={resetFilters}>清除筛选</button> : <button type="button" className="import-button" onClick={startImport}>＋ 导入第一张图片</button>}</div>}
+        <Toolbar title={currentTitle} visible={visibleAssets.length} total={scopedAssets.length}
+          format={format} minRating={minRating} sort={sort} viewMode={viewMode}
+          onFormat={setFormat} onRating={setMinRating} onSort={setSort} onView={setViewMode}
+          filter={filter} onlyFavorites={onlyFavorites} showFavoriteFilter={scope !== 'favorites'}
+          tag={tag} tags={tagCounts} onFilter={setFilter} onOnlyFavorites={setOnlyFavorites} onTag={setTag} onReset={resetFilters}
+          gridSize={gridSize} onGridSize={setGridSize} inspectorOpen={inspectorOpen} onInspector={() => setInspectorOpen(!inspectorOpen)}
+          onAdd={addFromLibrary} onExport={projectExport} busy={disabled} />
+        {!isElectron && <p className="browser-note">请通过 Electron 启动 AssetCrate。</p>}
+        <AssetGrid assets={visibleAssets} total={scopedAssets.length} selectedId={selectedId} checkedIds={checkedIds}
+          projectScope={Boolean(activeProject)} gridSize={gridSize} memberships={membershipCounts}
+          viewMode={viewMode} loading={isLoading} disabled={disabled}
+          onSelect={(id, event) => {
+            setSelected(id);
+            if (event.shiftKey || event.metaKey || event.ctrlKey) selection.check(id, event);
+            else selection.setFocus(id);
+          }}
+          onCheck={selection.check} onMarquee={selection.marquee} onClearSelection={selection.clear} menuItems={assetMenu} openMenu={actionMenu.open}
+          onPreview={setPreviewId} onDrag={(id) => system.startAssetDrag(id)}
+          onReset={resetFilters} onImport={() => void importImages()} onAdd={addFromLibrary} />
+        {notice && !preview && <div className="canvas-toast"><ToastBanner notice={notice} onClose={() => setNotice(null)} /></div>}
+        {checkedIds.size > 0 && <BulkToolbar count={checkedIds.size} favorite={allCheckedFavorite} busy={disabled} onClear={selection.clear}
+          onReview={(status) => void updateAssets(checkedArray, { reviewStatus: status }, `已标记为${statusLabels[status]}`)}
+          onFavorite={() => void updateAssets(checkedArray, { favorite: !allCheckedFavorite }, allCheckedFavorite ? '已取消收藏' : '已收藏所选素材')}
+          onAssign={hasActiveProjects ? () => openProjectDialog({ type: 'assign', ids: checkedArray, target: importTarget }) : undefined}
+          onExport={() => void exportAssets(checkedArray)} more={bulkMenu} openMenu={actionMenu.open} />}
       </main>
-      <aside className="inspector">{selected ? <><div className="inspector-head"><div><p className="eyebrow">INSPECTOR</p><h2>资产详情</h2></div><button type="button" className="close-button" onClick={() => setSelectedId(null)} aria-label="关闭详情">×</button></div><div className="detail-preview"><img src={selected.previewUrl} alt={selected.name} /></div><div className="detail-title"><div><h3 title={selected.name}>{selected.name}</h3><p>{selected.source}</p></div><button type="button" className={`star-button ${selected.favorite ? 'on' : ''}`} onClick={() => updateSelected({ favorite: !selected.favorite })} aria-label={selected.favorite ? '取消收藏' : '收藏'}>★</button></div><div className="detail-section"><p className="eyebrow">REVIEW STATUS</p><div className="status-buttons">{reviewStatuses.map((status) => <button type="button" key={status} className={selected.reviewStatus === status ? 'chosen' : ''} onClick={() => updateSelected({ reviewStatus: status })}>{statusLabels[status]}</button>)}</div></div><div className="detail-section"><p className="eyebrow">RATING</p><div className="rating-picker">{[1, 2, 3, 4, 5].map((rating) => <button type="button" key={rating} className={rating <= selected.rating ? 'filled' : ''} onClick={() => updateSelected({ rating })} aria-label={`${rating} 星`}>★</button>)}</div></div><div className="detail-section specs"><p className="eyebrow">FILE INFO</p><div><span>尺寸</span><strong>{formatDimensions(selected)}</strong></div><div><span>大小</span><strong>{formatSize(selected.size)}</strong></div><div><span>类型</span><strong>{selected.mimeType.replace('image/', '').toUpperCase()}</strong></div></div><div className="detail-section"><p className="eyebrow">TAGS</p><input className="tag-input" value={selected.tags.join(', ')} onChange={(event) => updateSelected({ tags: parseTags(event.target.value) })} placeholder="输入标签，用逗号分隔" /></div><div className="detail-section"><p className="eyebrow">NOTES</p><textarea value={selected.notes} onChange={(event) => updateSelected({ notes: event.target.value })} placeholder="添加备注…" /></div><button type="button" className="reveal-button" disabled={!isElectron} onClick={() => void revealSelected()}>{isElectron ? '⌁ 在 Finder 中定位' : '⌁ Finder 定位仅限 Electron'}</button></> : <div className="inspector-empty"><div className="empty-icon">◌</div><strong>还没有选中的资产</strong><span>从左侧网格选择一张图片查看详情。</span>{!assets.length && <button type="button" className="secondary-button" onClick={startImport}>导入图片</button>}</div>}</aside>
+      {inspectorOpen && <Inspector asset={selected} busy={disabled} memberships={selectedMemberships}
+        onAssign={selected && hasActiveProjects ? () => openProjectDialog({ type: 'assign', ids: [selected.id], target: null }) : undefined}
+        onClose={() => setInspectorOpen(false)} onPreview={setPreviewId}
+        onNavigate={(target) => selectScope({ projectId: target.projectId, categoryId: target.categoryId }, selectedId)}
+        onDetach={(projectId, id) => void saveProject({ type: 'removeAssets', projectId, assetIds: [id] })}
+        onUpdate={(id, changes) => void updateAssets([id], changes)} onCopy={(id) => void fileAction('copyAssetImage', id)}
+        onExport={(ids) => void exportAssets(ids)} more={selected ? assetFileMenu(selected) : []} openMenu={actionMenu.open} />}
     </div>
+    {actionMenu.menu && <ActionMenu menu={actionMenu.menu} onClose={actionMenu.close} />}
+    {isDropActive && <div className="drop-overlay"><strong>{disabled ? '当前操作完成后可导入' : '松开鼠标以导入素材库'}</strong></div>}
+    {settingsOpen && <VaultSettings vault={vault} busy={busy} notice={settingsNotice}
+      onOpenFolder={() => void openVaultFolder()} onChangeLocation={() => void changeVaultLocation()}
+      onClose={() => setSettingsOpen(false)} onDismissNotice={() => setSettingsNotice(null)} />}
+    {projectDialog && <ProjectDialog state={projectDialog} library={projectLibrary} assets={assets} assigned={assignedIds} busy={busy} notice={projectNotice}
+      onClose={() => setProjectDialog(null)} onDismissNotice={() => setProjectNotice(null)}
+      onCommand={(command) => void saveProject(command)}
+      onDelete={(ids) => void deleteAssets(ids)}
+      onExport={(exportScope) => { setProjectDialog(null); void exportAssets(undefined, exportScope); }}
+      onImport={(options) => { setProjectDialog(null); void importImages(options); }} />}
+    {preview && <Lightbox asset={preview} previewUrl={fullPreview?.id === preview.id ? fullPreview.url : ''}
+      notice={notice} busy={disabled} canNavigate={previewList.length > 1} onStep={stepPreview} onClose={() => { setPreviewId(null); setFullPreview(null); }}
+      onExport={() => void exportAssets([preview.id])} onCopy={() => void fileAction('copyAssetImage', preview.id)}
+      onDismissNotice={() => setNotice(null)} />}
   </div>;
 }

@@ -1,344 +1,278 @@
-const { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, net, protocol, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { randomUUID } = require('node:crypto');
-const initSqlJs = require('sql.js');
-const {
-  getMimeType,
-  isSupportedImage,
-  normalizeAssetPatch,
-  parseTagsJson,
-} = require('./asset-utils.cjs');
 const { startAssetApi } = require('./api.cjs');
+const { createAssetService, DB_NAME } = require('./asset-service.cjs');
+const { productName } = require('../package.json');
+const { createImageDecoder } = require('./image-decoder.cjs');
+const { appError, mapFsError, sanitizeFilename } = require('./fs-utils.cjs');
 
-let databasePromise;
+const rendererHtml = path.join(__dirname, '..', 'dist', 'index.html');
+const imageFilters = [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }];
 let mainWindow;
 let apiServer;
+let apiPort = null;
+let dragCache;
+let lastExportDirectory;
 
-function getDatabasePath() {
-  return path.join(app.getPath('userData'), 'dev-asset-vault.sqlite');
+protocol.registerSchemesAsPrivileged([{ scheme: 'devasset', privileges: { standard: true, secure: true, stream: true } }]);
+
+function getWasmPath(filename) {
+  return require.resolve(`sql.js/dist/${filename}`);
 }
 
-function getWasmPath(fileName) {
-  const candidates = [
-    path.join(__dirname, '..', 'node_modules', 'sql.js', 'dist', fileName),
-    path.join(process.resourcesPath, 'node_modules', 'sql.js', 'dist', fileName),
-  ];
-  return candidates.find((candidate) => fs.existsSync(candidate)) ?? candidates[0];
+const imageDecoder = createImageDecoder({ BrowserWindow, nativeImage });
+
+function isMainFrame(event) {
+  return event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame;
 }
 
-async function getDatabase() {
-  if (!databasePromise) {
-    databasePromise = initSqlJs({ locateFile: getWasmPath }).then((SQL) => {
-      const databasePath = getDatabasePath();
-      const database = fs.existsSync(databasePath)
-        ? new SQL.Database(fs.readFileSync(databasePath))
-        : new SQL.Database();
-      database.run(`CREATE TABLE IF NOT EXISTS assets (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        file_path TEXT NOT NULL,
-        mime_type TEXT NOT NULL,
-        size INTEGER NOT NULL,
-        width INTEGER NOT NULL,
-        height INTEGER NOT NULL,
-        thumbnail_path TEXT NOT NULL,
-        review_status TEXT NOT NULL,
-        rating INTEGER NOT NULL DEFAULT 0,
-        favorite INTEGER NOT NULL DEFAULT 0,
-        notes TEXT NOT NULL DEFAULT '',
-        tags_json TEXT NOT NULL DEFAULT '[]',
-        imported_at INTEGER NOT NULL
-      )`);
-      saveDatabase(database);
-      return database;
-    });
-  }
-  return databasePromise;
-}
-
-function saveDatabase(database) {
-  fs.mkdirSync(app.getPath('userData'), { recursive: true });
-  const databasePath = getDatabasePath();
-  const temporaryPath = `${databasePath}.tmp`;
-  try {
-    fs.writeFileSync(temporaryPath, Buffer.from(database.export()));
-    fs.renameSync(temporaryPath, databasePath);
-  } catch (error) {
-    if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath);
-    throw error;
-  }
-}
-
-function getRows(database) {
-  const result = database.exec('SELECT * FROM assets ORDER BY imported_at DESC');
-  if (!result.length) return [];
-  const { columns, values } = result[0];
-  return values.map((value) => Object.fromEntries(columns.map((column, index) => [column, value[index]])));
-}
-
-function getRow(database, id) {
-  const statement = database.prepare('SELECT * FROM assets WHERE id = ?');
-  statement.bind([id]);
-  const row = statement.step() ? statement.getAsObject() : null;
-  statement.free();
-  return row;
-}
-
-function getRowByFilePath(database, filePath) {
-  const statement = database.prepare('SELECT * FROM assets WHERE file_path = ?');
-  statement.bind([filePath]);
-  const row = statement.step() ? statement.getAsObject() : null;
-  statement.free();
-  return row;
-}
-
-function writeAssetRow(database, row) {
-  database.run(`INSERT OR REPLACE INTO assets (
-    id, name, file_path, mime_type, size, width, height, thumbnail_path,
-    review_status, rating, favorite, notes, tags_json, imported_at
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
-    row.id, row.name, row.file_path, row.mime_type, row.size, row.width, row.height,
-    row.thumbnail_path, row.review_status, row.rating, row.favorite, row.notes,
-    row.tags_json, row.imported_at,
-  ]);
-}
-
-function getPreviewUrl(thumbnailPath) {
-  if (!thumbnailPath || !fs.existsSync(thumbnailPath)) return '';
-  return `data:image/png;base64,${fs.readFileSync(thumbnailPath).toString('base64')}`;
-}
-
-function toAsset(row) {
-  if (!row) return null;
-  return {
-    id: row.id,
-    name: row.name,
-    type: 'image',
-    mimeType: row.mime_type,
-    size: Number(row.size),
-    width: Number(row.width),
-    height: Number(row.height),
-    source: row.file_path,
-    previewUrl: getPreviewUrl(row.thumbnail_path),
-    reviewStatus: row.review_status,
-    rating: Number(row.rating),
-    favorite: Boolean(row.favorite),
-    notes: row.notes,
-    tags: parseTagsJson(row.tags_json),
-    importedAt: Number(row.imported_at),
-  };
-}
-
-function createThumbnail(filePath, thumbnailPath) {
-  const image = nativeImage.createFromPath(filePath);
-  if (image.isEmpty()) return null;
-  const size = image.getSize();
-  const thumbnailWidth = Math.min(640, Math.max(1, size.width));
-  const thumbnail = image.resize({ width: thumbnailWidth });
-  fs.writeFileSync(thumbnailPath, thumbnail.toPNG());
-  return size;
-}
-
-async function importImages() {
-  const result = await dialog.showOpenDialog(mainWindow, {
-    title: '导入图片资产',
-    properties: ['openFile', 'multiSelections'],
-    filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+function handle(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!isMainFrame(event)) throw new Error('Unexpected Electron IPC sender');
+    return handler(event, ...args);
   });
-  if (result.canceled) return { assets: [], skipped: 0, failed: 0 };
+}
 
-  const database = await getDatabase();
-  const thumbnailDirectory = path.join(app.getPath('userData'), 'thumbnails');
-  fs.mkdirSync(thumbnailDirectory, { recursive: true });
-  const imported = [];
-  const createdThumbnailPaths = [];
-  const insertedIds = [];
-  let skipped = 0;
-  let failed = 0;
-
-  for (const filePath of result.filePaths) {
-    const normalizedPath = path.resolve(filePath);
-    if (!isSupportedImage(normalizedPath) || getRowByFilePath(database, normalizedPath)) {
-      skipped += 1;
-      continue;
-    }
-
-    let thumbnailPath = '';
-    let insertedId = '';
+function handleAction(channel, handler) {
+  handle(channel, async (event, ...args) => {
     try {
-      const fileStats = fs.statSync(normalizedPath);
-      const id = randomUUID();
-      insertedId = id;
-      thumbnailPath = path.join(thumbnailDirectory, `${id}.png`);
-      const dimensions = createThumbnail(normalizedPath, thumbnailPath);
-      if (!dimensions) {
-        failed += 1;
-        continue;
-      }
-      const importedAt = Date.now();
-      database.run(`INSERT INTO assets (
-        id, name, file_path, mime_type, size, width, height, thumbnail_path,
-        review_status, rating, favorite, notes, tags_json, imported_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
-        id, path.basename(normalizedPath), normalizedPath, getMimeType(normalizedPath), fileStats.size,
-        dimensions.width, dimensions.height, thumbnailPath, 'inbox', 0, 0, '', '[]', importedAt,
-      ]);
-      insertedIds.push(id);
-      createdThumbnailPaths.push(thumbnailPath);
-      imported.push(toAsset(getRow(database, id)));
-    } catch {
-      failed += 1;
-      if (insertedId) database.run('DELETE FROM assets WHERE id = ?', [insertedId]);
-      if (thumbnailPath && fs.existsSync(thumbnailPath)) fs.unlinkSync(thumbnailPath);
+      return { data: await handler(event, ...args), error: null };
+    } catch (error) {
+      console.error(channel, error);
+      return { data: null, error: mapFsError(error, error.messageForUser ? error.message : undefined) };
     }
-  }
+  });
+}
 
-  try {
-    saveDatabase(database);
-  } catch (error) {
-    for (const id of insertedIds) database.run('DELETE FROM assets WHERE id = ?', [id]);
-    for (const thumbnailPath of createdThumbnailPaths) {
-      if (fs.existsSync(thumbnailPath)) fs.unlinkSync(thumbnailPath);
+async function revealInFinder(service, id) {
+  const located = await service.locateAsset(id);
+  if (located) {
+    shell.showItemInFolder(located.filePath);
+    return located.asset;
+  }
+  const original = service.getAsset(id);
+  if (original?.storageMode !== 'legacy_external') {
+    throw Object.assign(new Error('Managed image is missing'), { code: 'ENOENT' });
+  }
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    title: '找不到外链原图',
+    message: '可以选择图片的新位置，再把它迁入托管库。',
+    detail: original.source,
+    buttons: ['重新定位…', '取消'],
+    defaultId: 0,
+    cancelId: 1,
+  });
+  if (response !== 0) return null;
+  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+    title: '选择移动后的原始图片',
+    buttonLabel: '重新关联',
+    properties: ['openFile'],
+    filters: imageFilters,
+  });
+  if (canceled || !filePaths.length) return null;
+  const asset = await service.relinkLegacyAsset(id, filePaths[0]);
+  if (asset) shell.showItemInFolder(asset.source);
+  return asset;
+}
+
+function registerDragHandler(service) {
+  ipcMain.on('assets:startDrag', (event, id) => {
+    if (!isMainFrame(event)) return;
+    try {
+      const { filePath, name, thumbnailPath } = service.getAssetFile(id);
+      const directory = fs.mkdtempSync(path.join(dragCache, 'asset-'));
+      const copy = path.join(directory, sanitizeFilename(name));
+      // A Finder drop can move this copy. It must never move the vault's original.
+      fs.copyFileSync(filePath, copy, fs.constants.COPYFILE_EXCL);
+      const thumbnail = thumbnailPath ? nativeImage.createFromPath(thumbnailPath) : nativeImage.createEmpty();
+      const icon = thumbnail.isEmpty() ? nativeImage.createFromPath(filePath) : thumbnail;
+      if (icon.isEmpty()) throw Object.assign(new Error('Missing drag icon'), { code: 'UNSUPPORTED_FORMAT' });
+      event.sender.startDrag({ file: copy, icon: icon.resize({ width: 64 }) });
+    } catch (error) {
+      event.sender.send('assets:fileError', mapFsError(error));
     }
-    throw error;
-  }
-  return { assets: imported, skipped, failed };
-}
-
-async function loadAssets() {
-  const database = await getDatabase();
-  return getRows(database).map(toAsset);
-}
-
-async function getAsset(id) {
-  const database = await getDatabase();
-  return toAsset(getRow(database, id));
-}
-
-async function queryAssets({ query = '', reviewStatus, favorite, minRating = 0, limit = 100, offset = 0 }) {
-  const normalizedQuery = query.toLowerCase();
-  const assets = (await loadAssets()).filter((asset) => {
-    const searchable = [asset.name, asset.notes, ...asset.tags].join(' ').toLowerCase();
-    const matchesQuery = !normalizedQuery || searchable.includes(normalizedQuery);
-    const matchesStatus = !reviewStatus || asset.reviewStatus === reviewStatus;
-    const matchesFavorite = favorite === undefined || asset.favorite === favorite;
-    return matchesQuery && matchesStatus && matchesFavorite && asset.rating >= minRating;
   });
-  return {
-    assets: assets.slice(offset, offset + limit),
-    total: assets.length,
-    limit,
-    offset,
-  };
 }
 
-async function updateAsset(id, changes) {
-  const database = await getDatabase();
-  const current = getRow(database, id);
-  if (!current) return null;
-  const { reviewStatus, rating, favorite, notes, tags } = normalizeAssetPatch(changes, current);
-  database.run(`UPDATE assets SET review_status = ?, rating = ?, favorite = ?, notes = ?, tags_json = ? WHERE id = ?`, [reviewStatus, rating, favorite, notes, JSON.stringify(tags), id]);
-  try {
-    saveDatabase(database);
-  } catch (error) {
-    writeAssetRow(database, current);
-    throw error;
-  }
-  return toAsset(getRow(database, id));
-}
-
-async function deleteAssets(ids) {
-  const database = await getDatabase();
-  const validIds = Array.isArray(ids) ? [...new Set(ids.filter((id) => typeof id === 'string' && id))] : [];
-  const rows = validIds.map((id) => getRow(database, id)).filter(Boolean);
-  for (const row of rows) {
-    database.run('DELETE FROM assets WHERE id = ?', [row.id]);
-  }
-  try {
-    saveDatabase(database);
-  } catch (error) {
-    rows.forEach((row) => writeAssetRow(database, row));
-    throw error;
-  }
-  for (const row of rows) {
-    if (row.thumbnail_path && fs.existsSync(row.thumbnail_path)) fs.unlinkSync(row.thumbnail_path);
-  }
-}
-
-const assetService = { deleteAssets, getAsset, loadAssets, queryAssets, updateAsset };
-
-function registerIpcHandlers() {
-  ipcMain.handle('assets:load', async () => {
-    return loadAssets();
+function registerIpc(service) {
+  handle('assets:load', () => service.loadAssets());
+  handle('projects:list', () => service.listProjects());
+  handleAction('projects:mutate', (_event, command) => service.mutateProject(command));
+  handleAction('assets:update', (_event, id, changes) => service.updateAsset(id, changes));
+  handleAction('assets:delete', (_event, ids) => service.deleteAssets(Array.isArray(ids) ? ids : []));
+  handleAction('assets:import', async (_event, options = {}) => {
+    const mode = options.mode === 'move' ? 'move' : 'copy';
+    const folder = options.folder === true;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: mode === 'move' ? '移入托管库（成功后移除原文件）' : '复制到托管库',
+      buttonLabel: mode === 'move' ? '移入托管库' : '复制入库',
+      properties: [folder ? 'openDirectory' : 'openFile', 'multiSelections'],
+      ...(folder ? {} : { filters: imageFilters }),
+    });
+    return result.canceled ? null : service.importPaths(result.filePaths, mode, options.target, options.shared === true);
   });
-
-  ipcMain.handle('assets:import', () => importImages());
-
-  ipcMain.handle('assets:update', async (_event, id, changes) => {
-    return updateAsset(id, changes);
+  handleAction('assets:importPaths', (_event, paths, target, shared) =>
+    service.importPaths(Array.isArray(paths) ? paths.filter((filename) => typeof filename === 'string' && path.isAbsolute(filename)) : [], 'copy', target, shared === true));
+  handleAction('assets:migrateLegacy', () => service.migrateLegacyAssets());
+  handle('assets:vaultInfo', () => ({ ...service.getVaultInfo(), apiPort }));
+  handleAction('assets:changeVaultLocation', async () => {
+    const { vaultPath } = service.getVaultInfo();
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: '选择托管库位置',
+      buttonLabel: '使用此文件夹',
+      defaultPath: vaultPath,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (canceled || !filePaths.length) return null;
+    return service.changeVaultLocation(filePaths[0]);
   });
-
-  ipcMain.handle('assets:delete', async (_event, ids) => {
-    return deleteAssets(ids);
-  });
-
-  ipcMain.handle('system:reveal', async (_event, filePath) => {
-    if (typeof filePath !== 'string' || !filePath || !fs.existsSync(filePath)) {
-      await dialog.showMessageBox(mainWindow, {
-        type: 'warning',
-        title: '无法定位原始文件',
-        message: '原始图片文件不存在，可能已经被移动或删除。',
-        detail: typeof filePath === 'string' ? filePath : '',
-      });
-      return false;
-    }
-    shell.showItemInFolder(filePath);
+  handleAction('assets:openVaultFolder', async () => {
+    const { vaultPath } = service.getVaultInfo();
+    await fs.promises.access(vaultPath);
+    const failure = await shell.openPath(vaultPath);
+    if (failure) throw new Error(failure);
     return true;
   });
+  async function selectExportDirectory() {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: '导出到项目',
+      buttonLabel: '导出到这里',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    return canceled || !filePaths.length ? null : filePaths[0];
+  }
+  handleAction('assets:export', async (_event, ids) => {
+    if (!Array.isArray(ids) || !ids.length) return null;
+    const folder = await selectExportDirectory();
+    if (!folder) return null;
+    const result = await service.exportAssets(ids, folder);
+    if (result.paths.length) lastExportDirectory = folder;
+    return result;
+  });
+  handleAction('projects:export', async (_event, scope) => {
+    const folder = await selectExportDirectory();
+    if (!folder) return null;
+    const result = await service.exportProject(scope, folder);
+    if (result.paths.length) lastExportDirectory = result.directory;
+    return result;
+  });
+  handleAction('assets:openExportFolder', async () => {
+    if (!lastExportDirectory) return false;
+    const failure = await shell.openPath(lastExportDirectory);
+    if (failure) throw Object.assign(new Error(failure), { messageForUser: true });
+    return true;
+  });
+  handleAction('assets:copyImage', async (_event, id) => {
+    const decoded = await imageDecoder.readImage(service.getAssetFile(id).filePath);
+    if (!decoded) throw Object.assign(new Error('Unable to decode image'), { code: 'UNSUPPORTED_FORMAT' });
+    clipboard.writeImage(decoded.image);
+    return true;
+  });
+  handleAction('assets:copyPath', (_event, id) => {
+    clipboard.writeText(service.getAssetFile(id).filePath);
+    return true;
+  });
+  handleAction('assets:revealInFinder', (_event, id) => revealInFinder(service, id));
+  registerDragHandler(service);
 }
 
 function createWindow() {
   mainWindow = new BrowserWindow({
+    title: productName,
     width: 1440,
     height: 900,
     minWidth: 960,
     minHeight: 640,
-    backgroundColor: '#0c0d0f',
+    backgroundColor: '#111214',
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
       preload: path.join(__dirname, 'preload.cjs'),
     },
   });
-
-  if (process.env.ELECTRON_RENDERER_URL) {
-    mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
-  } else {
-    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
-  }
+  mainWindow.on('closed', () => imageDecoder.close());
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (url !== (process.env.ELECTRON_RENDERER_URL || pathToFileURL(rendererHtml).href)) event.preventDefault();
+  });
+  if (process.env.ELECTRON_RENDERER_URL) mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
+  else mainWindow.loadFile(rendererHtml);
 }
 
-app.whenReady().then(async () => {
-  await getDatabase();
-  registerIpcHandlers();
-  createWindow();
-  const port = Number.parseInt(process.env.DEV_ASSET_VAULT_API_PORT ?? '4317', 10);
+function startLocalApi(service) {
+  const configuredPort = Number(process.env.DEV_ASSET_VAULT_API_PORT ?? 4317);
+  const port = Number.isInteger(configuredPort) && configuredPort >= 0 && configuredPort <= 65535 ? configuredPort : 4317;
   try {
-    ({ server: apiServer } = startAssetApi(assetService, Number.isFinite(port) ? port : 4317));
-    console.log(`DevAsset Vault API listening on http://127.0.0.1:${Number.isFinite(port) ? port : 4317}`);
+    ({ server: apiServer } = startAssetApi(service, port));
+    apiServer.on('listening', () => { apiPort = apiServer.address().port; });
+    apiServer.on('close', () => { apiPort = null; });
+    apiServer.on('error', (error) => {
+      apiPort = null;
+      console.error('Unable to start local asset API', error);
+    });
   } catch (error) {
     console.error('Unable to start local asset API', error);
   }
+}
+
+function getLibraryProfile() {
+  const userData = app.getPath('userData');
+  const appData = app.getPath('appData');
+  if (userData !== path.join(appData, productName) || fs.existsSync(path.join(userData, DB_NAME))) return userData;
+
+  // Opening the project through package.json can change Electron's default profile name.
+  const legacyProfiles = ['dev-asset-vault', 'Electron'].map((name) => path.join(appData, name));
+  return legacyProfiles.find((profile) => fs.existsSync(path.join(profile, DB_NAME))) ?? userData;
+}
+
+app.whenReady().then(async () => {
+  const userData = getLibraryProfile();
+  app.setName(productName);
+  const service = await createAssetService({ userData, locateFile: getWasmPath, createThumbnail: imageDecoder.createThumbnail, trashItem: (file) => shell.trashItem(file) });
+  const cacheRoot = path.join(userData, 'drag-cache');
+  fs.mkdirSync(cacheRoot, { recursive: true });
+  dragCache = fs.mkdtempSync(path.join(cacheRoot, 'session-'));
+  for (const entry of fs.readdirSync(cacheRoot, { withFileTypes: true })) {
+    const directory = path.join(cacheRoot, entry.name);
+    if (entry.isDirectory() && entry.name.startsWith('session-') && Date.now() - fs.statSync(directory).mtimeMs > 86400000) {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+  const previewToken = randomUUID();
+  protocol.handle('devasset', (request) => {
+    const { host, pathname, searchParams } = new URL(request.url);
+    if (request.method !== 'GET' || host !== 'preview' || searchParams.get('token') !== previewToken) {
+      return new Response(null, { status: 403 });
+    }
+    try {
+      const id = decodeURIComponent(pathname.slice(1));
+      return net.fetch(pathToFileURL(service.getAssetFile(id).filePath).href);
+    } catch {
+      return new Response(null, { status: 404 });
+    }
+  });
+  handleAction('assets:preview', (_event, id) => {
+    service.getAssetFile(id);
+    return `devasset://preview/${encodeURIComponent(id)}?token=${previewToken}`;
+  });
+  registerIpc(service);
+  startLocalApi(service);
+  createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+}).catch((error) => {
+  console.error('Unable to open the asset vault', error);
+  dialog.showErrorBox('无法打开素材库', appError('DB_ERROR').message);
+  app.quit();
 });
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
-app.on('before-quit', () => {
-  apiServer?.close();
-});
+app.on('before-quit', () => apiServer?.close());

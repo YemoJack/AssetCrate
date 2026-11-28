@@ -1,5 +1,6 @@
 const { Hono } = require('hono');
 const { serve } = require('@hono/node-server');
+const { mapFsError } = require('./fs-utils.cjs');
 
 const reviewStatuses = new Set(['inbox', 'approved', 'archived']);
 
@@ -27,6 +28,10 @@ function parseFavorite(value) {
 
 function createAssetApi(service) {
   const app = new Hono().basePath('/api');
+  app.onError((error, context) => {
+    const failure = mapFsError(error);
+    return context.json({ error: failure.message, code: failure.code }, 500);
+  });
 
   app.get('/health', (context) => context.json({ ok: true, service: 'dev-asset-vault' }));
 
@@ -45,6 +50,8 @@ function createAssetApi(service) {
       minRating: parseMinimumRating(query.minRating),
       limit: parseLimit(query.limit),
       offset: parseOffset(query.offset),
+      mimeType: query.mimeType || undefined,
+      sort: query.sort,
     });
     return context.json(result);
   });
@@ -68,7 +75,9 @@ function createAssetApi(service) {
   app.delete('/assets/:id', async (context) => {
     const asset = await service.getAsset(context.req.param('id'));
     if (!asset) return context.json({ error: 'asset not found' }, 404);
-    await service.deleteAssets([asset.id]);
+    const result = await service.deleteAssets([asset.id]);
+    const failure = result?.errors?.[0];
+    if (failure) return context.json({ error: failure.message, code: failure.code }, 500);
     return context.json({ deleted: asset.id });
   });
 
