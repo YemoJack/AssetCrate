@@ -1,0 +1,187 @@
+import AppKit
+import AssetCrateCore
+import AVFoundation
+import GLTFKit2
+import SceneKit
+import SwiftUI
+
+extension AssetMediaKind {
+    var symbol: String {
+        switch self {
+        case .image: "photo"
+        case .audio: "waveform"
+        case .model: "cube"
+        }
+    }
+}
+
+func playbackTime(_ seconds: TimeInterval) -> String {
+    let total = max(0, Int(seconds.rounded(.down)))
+    return String(format: "%d:%02d", total / 60, total % 60)
+}
+
+struct MediaPreview: View {
+    let snapshot: LibrarySnapshot
+    let asset: LibraryAsset
+    let loader: ImageLoader
+    @Environment(\.dismiss) private var dismiss
+    @State private var original: URL?
+    @State private var loaded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(asset.name).font(.headline).lineLimit(1)
+                Spacer()
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if let original {
+                if asset.mediaKind == .audio {
+                    AudioPreview(asset: asset, snapshot: snapshot, url: original, loader: loader)
+                } else {
+                    ModelPreview(asset: asset, url: original)
+                }
+            } else if loaded {
+                ContentUnavailableView("原文件不可用", systemImage: asset.mediaKind.symbol)
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding()
+        .frame(minWidth: 550, minHeight: asset.mediaKind == .model ? 440 : 280)
+        .task {
+            original = await Task.detached { snapshot.originalURL(for: asset) }.value
+            loaded = true
+        }
+    }
+}
+
+private struct AudioPreview: View {
+    let asset: LibraryAsset
+    let snapshot: LibrarySnapshot
+    let url: URL
+    let loader: ImageLoader
+    @State private var player: AVAudioPlayer?
+    @State private var wave: CGImage?
+    @State private var position = 0.0
+    @State private var playing = false
+    @State private var seeking = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if let wave {
+                Image(decorative: wave, scale: 1).resizable().scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                Image(systemName: "waveform").font(.largeTitle).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 130)
+            }
+            if let player {
+                HStack {
+                    Button(action: togglePlayback) {
+                        Image(systemName: playing ? "pause.fill" : "play.fill")
+                    }
+                    .accessibilityLabel(playing ? "暂停" : "播放")
+                    .accessibilityIdentifier(playing ? "AssetCrate.Audio.Pause" : "AssetCrate.Audio.Play")
+                    Slider(value: $position, in: 0...max(0.001, player.duration), onEditingChanged: { editing in
+                        seeking = editing
+                        if !editing { player.currentTime = position }
+                    })
+                    .accessibilityLabel("播放进度")
+                    Text("\(playbackTime(position)) / \(playbackTime(player.duration))").monospacedDigit()
+                }
+                .onReceive(Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()) { _ in
+                    playing = player.isPlaying
+                    if !seeking { position = player.currentTime }
+                }
+            } else if let error {
+                Text(error).foregroundStyle(.secondary)
+            } else {
+                ProgressView()
+            }
+        }
+        .task {
+            wave = await loader.thumbnail(for: asset, in: snapshot)
+            do {
+                let audio = try AVAudioPlayer(contentsOf: url)
+                audio.prepareToPlay()
+                player = audio
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+        .onDisappear { player?.stop() }
+    }
+
+    private func togglePlayback() {
+        guard let player else { return }
+        if player.isPlaying { player.pause() } else { player.play() }
+        playing = player.isPlaying
+    }
+}
+
+private struct ModelPreview: View {
+    let asset: LibraryAsset
+    let url: URL
+    @State private var scene: SCNScene?
+    @State private var error: String?
+
+    var body: some View {
+        Group {
+            if let scene {
+                SceneView(scene: scene, options: [.allowsCameraControl, .autoenablesDefaultLighting])
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(asset.name) 3D 预览")
+                    .accessibilityIdentifier("AssetCrate.Model.Ready.\(asset.name)")
+            } else if let error {
+                ContentUnavailableView("无法预览模型", systemImage: "cube", description: Text(error))
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: url) {
+            do {
+                let mime = asset.mimeType
+                let loaded = try await Task.detached(priority: .userInitiated) {
+                    try loadScene(url, mimeType: mime)
+                }.value
+                if !Task.isCancelled { scene = loaded }
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+private func loadScene(_ url: URL, mimeType: String) throws -> SCNScene {
+    try AssetMedia.validateModel(url, mimeType: mimeType)
+    let scene: SCNScene
+    switch mimeType {
+    case "model/gltf-binary":
+        let asset = try GLTFAsset(url: url, options: [:])
+        let source = GLTFSCNSceneSource(asset: asset)
+        guard let model = source.defaultScene ?? source.scenes.first else { throw CocoaError(.fileReadCorruptFile) }
+        scene = model
+    case "model/obj":
+        // A managed OBJ is a single file. Keep its geometry and ignore external material libraries.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("assetcrate-model-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 128 * 1024 * 1024
+        else { throw CocoaError(.fileReadTooLarge) }
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let contents = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .filter { line in line.split(whereSeparator: \.isWhitespace).first?.lowercased() != "mtllib" }
+            .joined(separator: "\n")
+        let copy = dir.appendingPathComponent("geometry.obj")
+        try contents.write(to: copy, atomically: true, encoding: .utf8)
+        scene = try SCNScene(url: copy)
+    default:
+        scene = try SCNScene(url: url)
+    }
+    guard scene.rootNode.geometry != nil || !scene.rootNode.childNodes(passingTest: { node, _ in node.geometry != nil }).isEmpty
+    else { throw CocoaError(.fileReadCorruptFile) }
+    return scene
+}

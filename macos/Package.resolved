@@ -1,6 +1,15 @@
 {
-  "originHash" : "66231bb73e89408ca5320e66152701c437a4fa8a02305515d5f8c3575871ef53",
+  "originHash" : "9c9fc910339cac60e382a92db2b1102c894a8787883953ed5d5ae85e3adf0b22",
   "pins" : [
+    {
+      "identity" : "gltfkit2",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/warrenm/GLTFKit2.git",
+      "state" : {
+        "revision" : "e69e354c4f31ea07b7816b8cbe2ddb28e897d073",
+        "version" : "0.5.15"
+      }
+    },
     {
       "identity" : "grdb.swift",
       "kind" : "remoteSourceControl",

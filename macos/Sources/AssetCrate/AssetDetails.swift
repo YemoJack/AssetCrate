@@ -23,7 +23,7 @@ struct AssetInspector: View {
                         if let image {
                             Image(decorative: image, scale: 1).resizable().scaledToFit()
                         } else {
-                            Image(systemName: "photo").foregroundStyle(.secondary)
+                            Image(systemName: asset.mediaKind.symbol).foregroundStyle(.secondary)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -35,16 +35,33 @@ struct AssetInspector: View {
                 .disabled(original == nil)
                 Text(asset.name).font(.headline).textSelection(.enabled)
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-                    field("尺寸", "\(asset.width) × \(asset.height)")
+                    if asset.mediaKind == .image { field("尺寸", "\(asset.width) × \(asset.height)") }
+                    if let duration = asset.durationMS { field("时长", playbackTime(Double(duration) / 1000)) }
                     field("大小", ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file))
                     field("格式", asset.mimeType)
                 }
                 .font(.callout)
+                if let generation = asset.generation {
+                    DisclosureGroup("AI 生图参数") {
+                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                            if let model = generation.model { field("Model", model) }
+                            if let seed = generation.seed { field("Seed", seed) }
+                            if let sampler = generation.sampler { field("Sampler", sampler) }
+                            if let steps = generation.steps { field("Steps", steps) }
+                            if let prompt = generation.prompt { field("Prompt", prompt) }
+                            if let negative = generation.negativePrompt { field("Negative", negative) }
+                        }
+                        .font(.callout)
+                        .padding(.vertical, 6)
+                    }
+                }
                 metadata
                 memberships
                 if let original {
                     Menu("文件操作") {
-                        Button("复制透明 PNG") { copyPNG(original) }.disabled(copying)
+                        if asset.mediaKind == .image {
+                            Button("复制透明 PNG") { copyPNG(original) }.disabled(copying)
+                        }
                         Button("复制绝对路径") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(original.path, forType: .string)

@@ -15,12 +15,14 @@ public struct ImportResult: Sendable {
 }
 
 enum ImportError: LocalizedError {
-    case libraryInUse, unsupportedImage, thumbnailWrite, sourceChanged, invalidTarget, recoveryRequired
+    case libraryInUse, unsupportedImage, unsupportedAsset, externalModelResources, thumbnailWrite, sourceChanged, invalidTarget, recoveryRequired
 
     var errorDescription: String? {
         switch self {
         case .libraryInUse: return "素材库正在使用。请完全退出 Electron 或等待另一轮导入结束后重试。"
         case .unsupportedImage: return "无法读取这张图片。"
+        case .unsupportedAsset: return "无法读取该素材，或文件格式与扩展名不符。"
+        case .externalModelResources: return "GLB 含外部资源引用。请导出包含资源的独立 GLB 文件。"
         case .thumbnailWrite: return "无法写入缩略图。"
         case .sourceChanged: return "源文件在导入时发生变化。"
         case .invalidTarget: return "所选项目或分类已不存在，或项目已经归档。"
@@ -73,7 +75,7 @@ extension LibraryStore {
                         }
                         continue
                     }
-                    let (state, mime) = try pickedImage(source)
+                    let (state, mime) = try pickedAsset(source)
                     let hash = try sha256(source)
                     guard try state.matches(source) else { throw ImportError.sourceChanged }
                     try importer.importOne(source, state: state, hash: hash, mime: mime,
@@ -108,21 +110,24 @@ extension LibraryStore {
             guard !library.assets.contains(where: { $0.id != id && ($0.path == source.path || library.originalURL(for: $0) == source) }) else {
                 throw CocoaError(.fileWriteFileExists)
             }
-            let (state, mime) = try pickedImage(source)
+            let (state, mime) = try pickedAsset(source)
             let thumbnails = index.deletingLastPathComponent().appendingPathComponent("thumbnails", isDirectory: true)
             try requireDirectory(thumbnails, create: true)
             let jpeg = mime == "image/jpeg"
             let thumbnail = thumbnails.appendingPathComponent(newIdentifier() + (jpeg ? ".jpg" : ".png"))
             var committed = false
             defer { if !committed { try? removeStagedFile(thumbnail) } }
-            let dimensions = try AssetImageIO.writeThumbnail(from: source, to: thumbnail, jpeg: jpeg)
+            let dimensions = try AssetMedia.derive(from: source, mimeType: mime, thumbnail: thumbnail)
+            let thumbnailPath = AssetMediaKind(mimeType: mime) == .model ? "" : thumbnail.path
+            let generation = try PNGGeneration.encoded(for: source, mimeType: mime)
             guard try state.matches(source) else { throw ImportError.sourceChanged }
             try queue.write { db in
                 try db.execute(sql: """
                     UPDATE assets SET name = ?, file_path = ?, size = ?, mime_type = ?, thumbnail_path = ?,
-                        width = ?, height = ?, file_identity = ?, sha256 = NULL, file_status = 'ok' WHERE id = ?
-                    """, arguments: [source.lastPathComponent, source.path, state.size, mime, thumbnail.path,
-                                      dimensions.width, dimensions.height, state.identity, id])
+                        width = ?, height = ?, file_identity = ?, sha256 = NULL, file_status = 'ok',
+                        generation_json = ?, duration_ms = ? WHERE id = ?
+                    """, arguments: [source.lastPathComponent, source.path, state.size, mime, thumbnailPath,
+                                      dimensions.width, dimensions.height, state.identity, generation, dimensions.durationMS, id])
             }
             committed = true
             try? removeUnusedThumbnail(for: asset, in: library, queue: queue)
@@ -136,6 +141,8 @@ extension LibraryStore {
             ("storage_mode", "TEXT NOT NULL DEFAULT 'legacy_external'"),
             ("original_source_path", "TEXT"), ("file_status", "TEXT NOT NULL DEFAULT 'ok'"),
             ("shared", "INTEGER NOT NULL DEFAULT 0"),
+            ("generation_json", "TEXT"),
+            ("duration_ms", "INTEGER"),
         ]
         for (name, type) in additions where !columns.contains(name) {
             try db.execute(sql: "ALTER TABLE assets ADD COLUMN \(name) \(type)")
@@ -290,26 +297,30 @@ private struct ManagedImporter {
                   copied.st_size == state.size, try sha256(destination) == hash, try state.matches(source) else {
                 throw ImportError.sourceChanged
             }
-            let dimensions = try AssetImageIO.writeThumbnail(from: destination, to: thumbnail, jpeg: extensionName == "jpg")
+            let dimensions = try AssetMedia.derive(from: destination, mimeType: mime, thumbnail: thumbnail)
+            let thumbnailPath = AssetMediaKind(mimeType: mime) == .model ? "" : thumbnail.path
+            let generation = try PNGGeneration.encoded(for: destination, mimeType: mime)
             try queue.write { db in
                 if legacyID != nil {
                     try db.execute(sql: """
                         UPDATE assets SET name = ?, file_path = ?, mime_type = ?, size = ?, width = ?, height = ?,
                             thumbnail_path = ?, file_identity = ?, sha256 = ?, storage_mode = 'managed',
-                            original_source_path = COALESCE(original_source_path, ?), file_status = 'ok'
+                            original_source_path = COALESCE(original_source_path, ?), file_status = 'ok', generation_json = ?, duration_ms = ?
                         WHERE id = ? AND storage_mode = 'legacy_external'
                         """, arguments: [file.filename, destination.path, mime, state.size, dimensions.width,
-                                          dimensions.height, thumbnail.path, FileState(copied).identity, hash, source.path, file.id])
+                                          dimensions.height, thumbnailPath, FileState(copied).identity, hash, source.path,
+                                          generation, dimensions.durationMS, file.id])
                     guard db.changesCount == 1 else { throw MutationError.invalidAssets }
                 } else {
                     try db.execute(sql: """
                         INSERT INTO assets (
                             id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status, imported_at,
-                            file_identity, sha256, storage_mode, original_source_path, file_status, shared
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?, ?, 'managed', ?, 'ok', ?)
+                            file_identity, sha256, storage_mode, original_source_path, file_status, shared, generation_json, duration_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?)
                         """, arguments: [
                             file.id, file.filename, destination.path, mime, state.size, dimensions.width, dimensions.height,
-                            thumbnail.path, nowMilliseconds(), FileState(copied).identity, hash, source.path, shared,
+                            thumbnailPath, nowMilliseconds(), FileState(copied).identity, hash, source.path, shared,
+                            generation, dimensions.durationMS,
                         ])
                 }
                 _ = try target?.attach(file.id, db: db)
@@ -437,19 +448,13 @@ func sha256(_ url: URL) throws -> String {
 
 func nowMilliseconds() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
-private func mimeType(for url: URL) -> String? {
-    switch url.pathExtension.lowercased() {
-    case "jpg", "jpeg": return "image/jpeg"
-    case "png": return "image/png"
-    case "webp": return "image/webp"
-    case "gif": return "image/gif"
-    default: return nil
-    }
+func mimeType(for url: URL) -> String? {
+    AssetMedia.formats[url.pathExtension.lowercased()]
 }
 
-private func pickedImage(_ source: URL) throws -> (FileState, String) {
+private func pickedAsset(_ source: URL) throws -> (FileState, String) {
     guard let info = try statIfPresent(source), isType(info, S_IFREG) else { throw CocoaError(.fileNoSuchFile) }
-    guard let mime = mimeType(for: source) else { throw ImportError.unsupportedImage }
+    guard let mime = mimeType(for: source) else { throw ImportError.unsupportedAsset }
     return (FileState(info), mime)
 }
 

@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { startHttpApi } from '../dist/http.js';
+import { discoverIndex, openLibrary } from '../dist/library.js';
+import { searchInput } from '../dist/queries.js';
+
+function temporaryDirectory(testContext) {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'assetcrate-mcp-')));
+  testContext.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+function createLibrary(testContext, { legacy = false } = {}) {
+  const profile = temporaryDirectory(testContext);
+  const index = join(profile, 'dev-asset-vault.sqlite');
+  const db = new DatabaseSync(index);
+  testContext.after(() => db.close());
+  db.exec(`
+    CREATE TABLE assets (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, file_path TEXT NOT NULL, mime_type TEXT NOT NULL,
+      size INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, thumbnail_path TEXT NOT NULL,
+      review_status TEXT NOT NULL, rating INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0,
+      notes TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]', imported_at INTEGER NOT NULL
+    );
+  `);
+  if (legacy) return { db, index, profile };
+
+  const vault = join(profile, 'custom vault');
+  const original = join(vault, 'assets', 'forest', 'forest.png');
+  const thumbnail = join(profile, 'thumbnails', 'forest.png');
+  mkdirSync(join(vault, 'assets', 'forest'), { recursive: true });
+  mkdirSync(join(profile, 'thumbnails'));
+  writeFileSync(original, 'original image');
+  writeFileSync(thumbnail, 'thumbnail');
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA wal_autocheckpoint = 0;
+    ALTER TABLE assets ADD COLUMN storage_mode TEXT NOT NULL DEFAULT 'legacy_external';
+    ALTER TABLE assets ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE assets ADD COLUMN sha256 TEXT;
+    CREATE TABLE vault_location (id INTEGER PRIMARY KEY, root_path TEXT, assets_path TEXT);
+    CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, name_key TEXT, archived INTEGER, created_at INTEGER);
+    CREATE TABLE project_categories (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, name TEXT, name_key TEXT);
+    CREATE TABLE project_assets (project_id TEXT, asset_id TEXT, category_id TEXT, added_at INTEGER,
+      PRIMARY KEY (project_id, asset_id));
+    INSERT INTO projects VALUES ('game', 'Game', 'game', 0, 100), ('archive', 'Archive', 'archive', 1, 50);
+    INSERT INTO project_categories VALUES
+      ('scenes', 'game', NULL, 'Scenes', 'scenes'),
+      ('woodland', 'game', 'scenes', 'Woodland', 'woodland');
+    INSERT INTO project_assets VALUES ('game', 'forest', 'woodland', 100), ('game', 'cave', 'scenes', 100);
+  `);
+  db.prepare('INSERT INTO vault_location VALUES (1, ?, ?)').run(vault, join(vault, 'assets'));
+  const insert = db.prepare('INSERT INTO assets VALUES (?, ?, ?, ?, 10, 20, 30, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  insert.run('forest', 'forest.png', original, 'image/png', thumbnail, 'approved', 5, 1, '森林素材',
+    '["Écorce","场景"]', 100, 'managed', 1, 'identical');
+  insert.run('cave', 'cave.png', join(profile, 'missing.png'), 'image/png', '', 'inbox', 2, 0, '',
+    '["场景"]', 200, 'legacy_external', 0, 'identical');
+  insert.run('sky', 'sky.jpeg', join(profile, 'missing.jpeg'), 'image/jpeg', '', 'approved', 4, 0, '',
+    'malformed', 300, 'legacy_external', 0, null);
+  db.exec("ALTER TABLE assets ADD COLUMN generation_json TEXT");
+  db.prepare("UPDATE assets SET generation_json = ? WHERE id = 'forest'").run(JSON.stringify({ model: '青色水墨', seed: '1844674' }));
+  return { db, index, profile, original, thumbnail, vault };
+}
+
+test('discovers the same three profiles in order as the native app', t => {
+  const support = temporaryDirectory(t);
+  assert.throws(() => discoverIndex(support), /not found/);
+  for (const profile of ['Electron', 'dev-asset-vault', 'AssetCrate']) {
+    mkdirSync(join(support, profile));
+    const index = join(support, profile, 'dev-asset-vault.sqlite');
+    writeFileSync(index, '');
+    assert.equal(discoverIndex(support), index);
+  }
+});
+
+test('searches the current WAL snapshot with combined filters and returns usable paths', t => {
+  const { db, index, original, thumbnail, vault } = createLibrary(t);
+  const library = openLibrary(index);
+  const filters = searchInput.parse({
+    projectId: 'game', categoryId: 'scenes', shared: true, favorite: true, reviewStatus: 'approved',
+    tags: ['E\u0301CORCE', '场景'], minRating: 5, format: '.PNG', query: '森林',
+  });
+  const { assets, total } = library.search(filters);
+  assert.equal(total, 1);
+  assert.equal(assets[0].id, 'forest');
+  assert.equal(assets[0].filePath, original);
+  assert.equal(assets[0].previewPath, thumbnail);
+  assert.equal(assets[0].libraryPath, 'assets/forest/forest.png');
+  assert.deepEqual(assets[0].memberships, [{ projectId: 'game', categoryId: 'woodland' }]);
+  assert.equal(library.search({ ...filters, includeSubcategories: false }).total, 0);
+  assert.equal(library.search(searchInput.parse({ format: 'jpg' })).assets[0].id, 'sky');
+  assert.equal(library.search(searchInput.parse({ query: '青色水墨' })).assets[0].generation.seed, '1844674');
+  const page = library.search(searchInput.parse({ limit: 1, offset: 1 }));
+  assert.equal(page.total, 3);
+  assert.equal(page.assets[0].id, 'cave');
+  assert.equal(page.assets[0].filePath, null);
+  assert.equal(library.getAsset('absent'), null);
+  assert.equal(library.info().vaultPath, vault);
+  assert.deepEqual(library.projects(false).map(project => project.id), ['game']);
+  assert.deepEqual(library.categories('game').map(category => category.id), ['scenes', 'woodland']);
+  assert.equal(library.duplicates({ limit: 5, offset: 0 }).groups[0].count, 2);
+
+  db.exec("BEGIN IMMEDIATE; UPDATE assets SET rating = 3 WHERE id = 'forest'");
+  assert.equal(library.getAsset('forest').rating, 5);
+  db.exec('COMMIT');
+  assert.equal(library.getAsset('forest').rating, 3);
+  assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+});
+
+test('opens a legacy index with no project tables or managed columns', t => {
+  const { db, index, profile } = createLibrary(t, { legacy: true });
+  const original = join(profile, 'legacy.png');
+  writeFileSync(original, 'legacy original');
+  db.prepare("INSERT INTO assets VALUES ('legacy', 'legacy.png', ?, 'image/png', 1, 1, 1, '', 'inbox', 0, 0, '', '[]', 10)")
+    .run(original);
+  writeFileSync(join(profile, 'config.json'), JSON.stringify({ vaultPath: original + '-vault' }));
+  const library = openLibrary(index);
+  assert.equal(library.getAsset('legacy').filePath, original);
+  assert.equal(library.getAsset('legacy').storageMode, 'legacy_external');
+  assert.equal(library.info().vaultPath, original + '-vault');
+  assert.equal(library.search(searchInput.parse({ shared: false })).total, 1);
+  assert.equal(library.search(searchInput.parse({ projectId: 'game' })).total, 0);
+  assert.deepEqual(library.projects(true), []);
+  assert.deepEqual(library.categories('game'), []);
+  assert.equal(library.duplicates({ limit: 5, offset: 0 }).total, 0);
+});
+
+test('does not present managed originals or previews redirected outside their directories', t => {
+  const { index, original, thumbnail, profile } = createLibrary(t);
+  const outside = join(profile, 'outside.png');
+  writeFileSync(outside, 'outside the managed directory');
+  rmSync(original);
+  rmSync(thumbnail);
+  symlinkSync(outside, original);
+  symlinkSync(outside, thumbnail);
+  const asset = openLibrary(index).getAsset('forest');
+  assert.equal(asset.filePath, null);
+  assert.equal(asset.fileStatus, 'missing');
+  assert.equal(asset.previewPath, null);
+});
+
+test('runs the executable as a stdio MCP server and calls all six read tools', { timeout: 10_000 }, async t => {
+  const { index, original, thumbnail, vault } = createLibrary(t);
+  const client = new Client({ name: 'assetcrate-integration-test', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL('../dist/index.js', import.meta.url))],
+    env: { ASSETCRATE_INDEX: index },
+  });
+  t.after(() => client.close());
+  await client.connect(transport);
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.filter(tool => tool.annotations?.readOnlyHint).map(tool => tool.name).sort(),
+    ['find_duplicates', 'get_asset', 'library_info', 'list_categories', 'list_projects', 'search_assets']);
+  assert.deepEqual(tools.filter(tool => !tool.annotations?.readOnlyHint).map(tool => tool.name).sort(),
+    ['apply_changes', 'propose_changes', 'sync_project_assets', 'undo_changes']);
+
+  const call = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.ok(!result.isError, JSON.stringify(result.content));
+    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+    return result.structuredContent;
+  };
+  const found = await call('search_assets', {
+    projectId: 'game', categoryId: 'scenes', reviewStatus: 'approved', tags: ['场景'],
+  });
+  assert.equal(found.total, 1);
+  assert.equal(found.assets[0].filePath, original);
+  assert.equal((await call('get_asset', { id: 'forest' })).asset.previewPath, thumbnail);
+  assert.equal((await call('list_projects', {})).projects.length, 2);
+  assert.equal((await call('list_categories', { projectId: 'game' })).categories.length, 2);
+  assert.equal((await call('library_info', {})).vaultPath, vault);
+  assert.equal((await call('find_duplicates', {})).total, 1);
+});
+
+test('binds the HTTP API to loopback and requires a token for every route', async t => {
+  const { index, original } = createLibrary(t);
+  const api = startHttpApi(openLibrary(index), { port: 0, token: 'integration-test-token' });
+  t.after(() => new Promise((resolve, reject) => api.close(error => error ? reject(error) : resolve())));
+  await once(api, 'listening');
+  const { address, port } = api.address();
+  assert.equal(address, '127.0.0.1');
+  const base = `http://${address}:${port}/api`;
+  const headers = { Authorization: 'Bearer integration-test-token' };
+  assert.equal((await fetch(`${base}/health`)).status, 401);
+  assert.equal((await fetch(`${base}/assets`, { headers: { Authorization: 'Bearer wrong' } })).status, 401);
+  assert.deepEqual(await (await fetch(`${base}/health`, { headers })).json(), { ok: true, service: 'dev-asset-vault' });
+  const result = await fetch(`${base}/assets?${new URLSearchParams({
+    q: '森林', status: 'approved', favorite: '1', minRating: '5', tag: '场景', projectId: 'game', categoryId: 'scenes',
+  })}`, { headers });
+  const body = await result.json();
+  assert.equal(body.total, 1);
+  assert.equal(body.assets[0].source, original);
+  assert.equal((await fetch(`${base}/assets/forest`, { headers })).status, 200);
+  assert.equal((await fetch(`${base}/assets/absent`, { headers })).status, 404);
+  assert.equal((await fetch(`${base}/assets?favorite=maybe`, { headers })).status, 400);
+  assert.equal((await fetch(`${base}/assets/forest`, { method: 'PATCH', headers })).status, 400);
+  assert.equal((await fetch(`${base}/assets/forest`, { method: 'DELETE', headers })).status, 405);
+});
+
+test('MCP and HTTP writes respect the native process lock and require an approved batch', { timeout: 10_000 }, async t => {
+  const helper = process.env.ASSETCRATE_LIBRARY_CLI;
+  if (!helper) return t.skip('Set ASSETCRATE_LIBRARY_CLI to a built macOS library helper.');
+  const { index, profile } = createLibrary(t);
+  const client = new Client({ name: 'assetcrate-writer-test', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL('../dist/index.js', import.meta.url))],
+    env: { ASSETCRATE_INDEX: index, ASSETCRATE_LIBRARY_CLI: helper },
+  });
+  t.after(() => client.close());
+  await client.connect(transport);
+  const lock = new DatabaseSync(join(profile, '.assetcrate-writer.sqlite'));
+  t.after(() => lock.close());
+  lock.exec('BEGIN EXCLUSIVE');
+  const call = (name, args) => client.callTool({ name, arguments: args });
+  const request = { assetIds: ['forest'], addTags: ['new tag'], placement: { projectId: 'game', categoryId: 'scenes' } };
+  const blocked = await call('propose_changes', request);
+  assert.ok(blocked.isError);
+  assert.match(blocked.content[0].text, /素材库正在使用/);
+  lock.exec('ROLLBACK');
+
+  const proposed = await call('propose_changes', request);
+  assert.ok(!proposed.isError, JSON.stringify(proposed.content));
+  const batch = proposed.structuredContent.batch;
+  assert.equal(batch.status, 'proposed');
+  assert.equal(batch.projects[0].id, 'game');
+  assert.equal(batch.entries.length, 1);
+  const applied = await call('apply_changes', { batchId: batch.id });
+  assert.ok(applied.isError);
+  assert.match(applied.content[0].text, /approve this batch/);
+  const indexed = openLibrary(index).getAsset('forest');
+  assert.deepEqual(indexed.tags, ['Écorce', '场景']);
+  assert.equal(indexed.memberships[0].categoryId, 'woodland');
+
+  const destination = join(profile, 'game assets');
+  mkdirSync(destination);
+  const sync = await call('sync_project_assets', { projectId: 'game', destination, manifest: 'json' });
+  assert.ok(!sync.isError, JSON.stringify(sync.content));
+  assert.equal(sync.structuredContent.copied, 1);
+  assert.equal(sync.structuredContent.manifestPath, 'Game/assetcrate-assets.json');
+
+  const api = startHttpApi(openLibrary(index), { port: 0, token: 'integration-test-token' });
+  t.after(() => new Promise((resolve, reject) => api.close(error => error ? reject(error) : resolve())));
+  await once(api, 'listening');
+  const base = `http://127.0.0.1:${api.address().port}`;
+  const headers = { Authorization: 'Bearer integration-test-token', 'Content-Type': 'application/json' };
+  const patch = await fetch(`${base}/api/assets/forest`, { method: 'PATCH', headers, body: JSON.stringify({ notes: 'review me' }) });
+  assert.equal(patch.status, 202);
+  const patchResult = await patch.json();
+  assert.equal(patch.headers.get('location'), `/api/changes/${patchResult.batch.id}/apply`);
+  assert.equal((await fetch(`${base}${patch.headers.get('location')}`, { method: 'POST', headers })).status, 409);
+  assert.equal(openLibrary(index).getAsset('forest').notes, '森林素材');
+});

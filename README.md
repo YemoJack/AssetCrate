@@ -1,91 +1,94 @@
 # AssetCrate
 
-AssetCrate 是一款本地图片素材管理桌面应用。它把图片保存在托管库中，将评分、收藏、审核状态、标签和备注保存在本机 SQLite 索引中。
+AssetCrate 是一款面向开发者的 macOS 素材管理应用。图片、音频和 3D 模型保存在本机托管库中，可按项目整理、检索和交付到工程目录。
 
-## 当前功能
+## 桌面工作台
 
-- **导入**。支持 PNG、JPG、JPEG、WebP、GIF。默认复制入库，也可在导入菜单选择移入库或选择文件夹。把文件或文件夹拖入窗口时会复制入库。相同内容按 SHA-256 去重，改名或更换目录也能识别。
-- **整理**。在网格或列表中按文件名、标签和备注搜索，按格式、收藏、审核状态、标签或最低评分筛选。网格支持调节缩略图大小，列表显示尺寸、大小、格式和标签。搜索框和工具栏固定，详情栏可以收起。
-- **项目与分类**。通过左侧「项目」新建、归档或恢复项目，在项目内建立可移动的多级分类。打开项目或分类后可直接「从素材库添加」，按未归类、全部、共享素材或标签选择已有图片。也可以把图片拖到侧栏分类，在当前分类导入新图，或一次为多个项目分别选择分类。项目和分类的管理操作可通过侧栏的更多菜单或右键打开。
-- **共享素材**。可标记常用素材并在独立的「共享素材」视图中查看。同一张图加入多个项目时共用一份托管原图。详情栏可追加、跳转或解除项目归属，网格与列表显示共享状态和多项目引用数。
-- **项目导出**。可导出项目、分类或选中素材，保留「项目名 / 分类 / 子分类 / 文件名」结构。导出整个项目或分类时，可选择是否包含其中引用的共享素材。
-- **预览**。详情栏的图片和底部操作区保持可见。双击图片或按空格打开原图预览，左右方向键切换，支持棋盘格、黑白背景、适应窗口、100% 和滚轮缩放。按 Esc 或空格关闭。使用 `⌘ K` 或 `Ctrl K` 聚焦搜索框。
-- **使用素材**。导出到项目目录、复制图片或绝对路径、在 Finder 中定位。按住 Option/Alt 拖动卡片，或从卡片的拖出手柄拖动，会创建临时副本供 Finder 或兼容编辑器接收。导出时遇到同名文件会添加编号。
-- **批量操作**。用 Shift 连选、⌘/Ctrl 单击多选或从画布空白处拖框。切换视图保留已选项，底部浮动栏提供归类、审核、收藏和导出。按 `⌘ A` 或 `Ctrl A` 选择当前结果，按数字 `1`–`5` 评分。
-- **删除**。按 Delete 或从「更多操作」发起删除。确认框会列出受影响的项目，确认后托管文件会移到系统废纸篓。删除旧外链条目时，应用会移除索引和缩略图，保留外部文件。
-- **迁移**。旧外链素材仍可浏览。点击侧栏「迁入托管库」可复制可用原图并保留现有标注和素材 ID。缺失的文件可通过详情栏「在 Finder 显示」重新关联，再重试迁移。
-- **设置托管库位置**。在顶部「设置」中可直接在 Finder 打开库目录，也可选择新文件夹。应用会先复制和校验已有托管原图，切换索引后再清理已迁移的旧副本及空的应用素材目录。旧位置的其他文件和文件夹会保留。
-
-选择「移入库」时，应用会校验托管副本并保存索引，再尝试移除源文件。系统禁止移除时，托管副本和源文件都会保留，界面会给出提示。
+- **导入**。支持 PNG、JPEG、WebP、GIF，WAV、MP3、M4A、AAC、AIFF、FLAC、CAF，以及 GLB、USDZ、OBJ。可复制或移入文件和文件夹，按 SHA-256 去重。移入库时会先校验托管副本并保存索引，再尝试将源文件移到废纸篓。
+- **整理**。可按文件名、标签、备注和 PNG 生图参数搜索，并按格式、收藏、审核状态、标签或最低评分筛选。已有 PNG 可用「文件 → 索引已有 PNG 的生图参数」补录。用 `⌘K` 聚焦搜索，`⌘A` 选中当前结果，按 `1`–`5` 评分。
+- **项目与分类**。可新建、归档或恢复项目，在项目内建立可移动的多级分类。同一素材可在多个项目使用，各项目独立选择分类并共用托管原文件。可通过拖拽归类或用底部操作栏批量整理。
+- **预览**。双击或按空格打开预览。图片支持适窗、100% 缩放、棋盘格和方向键切换。音频使用波形缩略图，可播放、暂停和定位。3D 模型可旋转和缩放。GLB 需内嵌资源，OBJ 支持单文件几何体预览。
+- **使用素材**。可导出原文件、复制透明 PNG 或绝对路径，以及在 Finder 定位。按住 Option 拖拽可向 Finder 交付文件副本，Option + Shift 可向仅接收文件路径的编辑器交付副本。
+- **删除与迁移**。删除时会显示受影响的项目，托管文件会移到系统废纸篓。旧外链素材可在详情栏重新关联，或通过侧栏「迁入托管库」复制入库并保留 ID 和标注。
+- **设置托管库位置**。可在设置中打开库目录或选择新文件夹。搬迁时应用会复制并校验托管素材，切换索引后再清理旧副本。
 
 ## 开发启动
-
-### macOS 原生版
 
 macOS 桌面版使用 SwiftUI 和 AppKit。构建需要 macOS 14 或更新版本，以及带 Swift 5.10 或更新版本的完整 Xcode。
 
 ```bash
 ./macos/build-app.sh --run
 ./macos/build-app.sh --archive
-swift test --package-path macos
 ```
 
-构建生成 `macos/.build/AssetCrate.app`。`--archive` 同时生成本机架构的 ZIP，默认使用临时签名供本地运行。可设置 `ASSETCRATE_SIGN_IDENTITY` 选择本机的签名身份。
+构建生成 `macos/.build/AssetCrate.app`。`--archive` 同时生成本机架构的本地签名 ZIP。用 `ASSETCRATE_SIGN_IDENTITY` 选择本机的签名身份。
 
-应用按 AssetCrate、dev-asset-vault、Electron 的顺序查找 Application Support 中的素材索引。用 `⌘O` 打开其他现有索引，`⌘N` 新建素材库，`⌘R` 重读，`⌘,` 打开素材库设置。项目管理、详情编辑、导出、旧外链迁入和托管库搬迁可以在原生版内执行。普通拖拽用于侧栏归类，按住 Option 拖拽可向 Finder 等支持文件承诺的应用交付原图副本。向 Godot 等只接收文件地址的编辑器拖出时，按住 Option + Shift 生成短期副本。
+应用按 AssetCrate、dev-asset-vault、Electron 的顺序查找 Application Support 中的索引。用 `⌘O` 打开其他索引，`⌘N` 新建素材库，`⌘R` 重读，`⌘,` 打开设置。从旧桌面版迁移时，先退出使用同一索引的旧进程。
 
-首次用原生版写入素材库前，请完全退出使用同一索引的旧版 Electron。两套实现共享写入锁，原生写入采用 SQLite WAL。Electron 重新启动时会先完成 SQLite 检查点，再读取索引。本地 HTTP API 继续由 Electron 提供。
+## 工程同步与灾难恢复
 
-在具有辅助功能权限的图形会话中，运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2` 可用签名后的生产应用生成四组 `phys_footprint` 样本。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐两个倍率的测试窗口。若当前显示器支持 HiDPI 模式，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 在采样进程内临时切换。
-
-### Electron 版
-
-```bash
-npm install
-npm run dev
-```
-
-使用 `npm run electron:run` 构建并启动生产版 Electron。浏览器预览可查看界面，完整的文件操作在 Electron 中运行。
-
-`npm run dev` 会在 Electron 主进程或预加载脚本有改动时自动重启桌面窗口。
-
-## 数据位置
+在项目或分类的右键菜单选择「同步已采纳素材到工程…」。选择 Unity、Godot、Xcode 或 Web 工程中的目标目录，按需排除共享素材或生成 JSON、TypeScript、Swift 资源清单。同步保留项目与分类目录层级，用编号解决同名冲突，并在重复同步时复用字节相同的文件。生成的清单使用相对于所选目标目录的路径。
 
 | 位置 | 内容 |
 | --- | --- |
-| `userData/dev-asset-vault.sqlite` | 素材索引和标注 |
-| `userData/config.json` | 首次启动时可读取托管库绝对路径 `vaultPath`，默认为 `userData/vault`。之后由应用同步索引中记录的位置 |
-| `<vaultPath>/assets/<assetId>/<filename>` | 托管原图 |
-| `userData/thumbnails/` | PNG 缩略图 |
-| `userData/drag-cache/` | Electron 版拖出时生成的临时副本 |
+| `userData/dev-asset-vault.sqlite` | SQLite 索引、关联、标注和 Agent 批次日志 |
+| `userData/config.json` | 老库的托管库位置，默认路径为 `userData/vault` |
+| `<vaultPath>/assets/<assetId>/<filename>` | 托管原文件 |
+| `<vaultPath>/assets/<assetId>/metadata.json` | 版本化标注、来源和项目归属 |
+| `<vaultPath>/.assetcrate-projects.json` | 项目与分类树 |
+| `userData/thumbnails/` | 图片缩略图和音频波形 |
 
-原生版沿用原有 SQLite 文件和托管目录。关闭应用后备份素材库时，保留数据库、配置、托管原图与缩略图。更改库位置时，请在设置中选择新文件夹，确保其 `assets` 子目录为空或尚未创建。
+已有素材库可用「文件 → 刷新托管素材旁置元数据」检查并补齐旁置文件。索引丢失时，选择「文件 → 从托管素材重建索引…」，再选托管库和新的索引位置。应用会重新校验文件、恢复标注和项目归属并生成缩略图，报告缺失或损坏的素材。旧 SQLite WAL 等残留文件会以独立的备份名称保留。完整备份可保留索引、托管目录和缩略图，旁置恢复覆盖托管文件和已镜像的元数据。
 
-## 本地素材 API
+## MCP 接入
 
-Hono 与 Electron IPC 共用资产服务。API 默认监听 `127.0.0.1:4317`，通过 `DEV_ASSET_VAULT_API_PORT` 可修改端口。现有路由继续可用。
+独立 MCP 服务需要 Node.js 24 或更新版本，客户端按需启动它来查询现有素材库。原生 App 打开时，可以使用 MCP 或 HTTP 查询相同的 SQLite WAL 索引。
 
-```text
-GET    /api/health
-GET    /api/assets?q=森林&status=approved&favorite=true&minRating=4
-GET    /api/assets/:id
-PATCH  /api/assets/:id
-DELETE /api/assets/:id
+```bash
+npm --prefix mcp ci
+npm --prefix mcp run build
 ```
 
-`source` 返回索引中的当前路径，`fileStatus` 表示原图是否可用，`originalSourcePath` 记录导入来源。通过 API 删除托管素材也会将原图移入废纸篓。后续阶段见 [阶段性计划](phase-1-plan.md)。
+在 Codex 的 `config.toml` 中，使用 `command -v node` 查到的路径以及构建产物的绝对路径。可选的 `ASSETCRATE_INDEX` 指向自定义索引，省略时将自动查找上述三个 profile。
 
-## 代码入口
+```toml
+[mcp_servers.assetcrate]
+command = "/absolute/path/to/node"
+args = ["/absolute/path/to/DevAssetVault/mcp/dist/index.js"]
 
-- [资产服务](electron/asset-service.cjs) 管理 SQLite、托管导入、迁移、查询和导出。
-- [文件工具](electron/fs-utils.cjs) 负责 SHA-256、安全复制、跨卷移动和错误映射。
-- [Electron 主进程](electron/main.cjs) 管理窗口、IPC、Finder、剪贴板和拖出文件。
-- [工作台](src/ui/App.tsx) 连接素材列表、详情栏和快速预览。
+[mcp_servers.assetcrate.env]
+ASSETCRATE_INDEX = "/absolute/path/to/dev-asset-vault.sqlite"
+```
+
+先用 `list_projects` 和 `list_categories` 取得 ID，再用 `search_assets` 组合筛选。项目分类默认包含子分类，多个标签需要全部匹配。素材结果包含可用原文件和预览路径，`find_duplicates` 按索引中已有的 SHA-256 分组。用 `sync_project_assets` 将已采纳素材交付到指定的本地工程目录。
+
+写入和同步使用签名 App 包内的 `Contents/Helpers/assetcrate-library`，也可用 `ASSETCRATE_LIBRARY_CLI` 指定它的绝对路径。Agent 写入流程如下。
+
+1. 调用 `propose_changes` 生成批次，返回素材、项目和逐项前后值。
+2. 在原生 App 打开「文件 → Agent 提案与撤销…」，核对变更并批准。
+3. 调用 `apply_changes` 提交整批变更。若要撤销，在同一窗口批准撤销后调用 `undo_changes`。
+
+提交和撤销在跨进程写锁内核对变更前提。字段或项目范围发生冲突时，整批写入回滚。
+
+## 本地 HTTP API
+
+独立 API 默认监听 `127.0.0.1:4317`。可用 `ASSETCRATE_API_PORT` 或原有的 `DEV_ASSET_VAULT_API_PORT` 改端口。
+
+```bash
+export ASSETCRATE_API_TOKEN="$(openssl rand -hex 32)"
+npm --prefix mcp run api
+```
+
+每个请求都需要 `Authorization: Bearer <token>`。查询沿用原先的 `/api/health`、`/api/assets`、`/api/assets/:id`，列表仍返回 `assets`、`total`、`limit` 和 `offset`。原有筛选参数继续可用，也可以传入 `projectId`、`categoryId`、`includeSubcategories`、`shared`、`format` 和可重复的 `tag`。使用 `filePath` 或 `previewPath` 获取可用的本地路径。
+
+从旧 HTTP 写入工作流迁移时，`PATCH /api/assets/:id` 的标注请求会返回 `202` 和批次 ID。原生 App 审批后，按响应的 `Location` 向 `POST /api/changes/:id/apply` 提交。撤销在原生 App 审批后向 `POST /api/changes/:id/undo` 提交。旧 `DELETE` 调用收到 `405`，删除工作流由原生 App 的废纸篓确认处理。
 
 ## 质量检查
 
 ```bash
-npm run typecheck
-npm run build
-npm test
+swift test --package-path macos
+swift build --package-path macos --product assetcrate-library
+ASSETCRATE_LIBRARY_CLI="$PWD/macos/.build/debug/assetcrate-library" npm --prefix mcp test
 ```
+
+在具有辅助功能权限的图形会话中运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2`，可采样签名包的启动和物理内存。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐测试窗口。显示器支持 HiDPI 时，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 临时切换倍率。验收记录见 [阶段性计划](phase-1-plan.md)。

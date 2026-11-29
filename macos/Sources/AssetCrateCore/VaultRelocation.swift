@@ -25,7 +25,7 @@ extension LibraryStore {
         try withWritableIndex(location) { index, queue in
             try queue.write { try VaultMove.createSchema($0) }
             if let pending = try queue.read({ try VaultMove.read($0) }) {
-                let problems = try pending.finish(queue)
+                let problems = try pending.finish(queue, index: index)
                 guard problems.isEmpty else { return VaultMoveResult(copied: 0, problems: problems) }
             }
             let library = try queue.read { try snapshot(db: $0, index: index) }
@@ -102,21 +102,21 @@ extension LibraryStore {
                 }
             } catch {
                 do {
-                    guard try move.finish(queue).isEmpty else { throw VaultMoveError.pending }
+                    guard try move.finish(queue, index: index).isEmpty else { throw VaultMoveError.pending }
                 } catch { throw VaultMoveError.pending }
                 throw error
             }
             let committed = VaultMove(marker: move.marker, oldAssets: move.oldAssets, root: move.root,
                                       target: move.target, committed: true)
-            do { return VaultMoveResult(copied: sources.count, problems: try committed.finish(queue)) }
+            do { return VaultMoveResult(copied: sources.count, problems: try committed.finish(queue, index: index)) }
             catch { return VaultMoveResult(copied: sources.count, problems: [error.localizedDescription]) }
         }
     }
 
     public static func finishVaultMove(in location: URL) throws -> VaultMoveResult {
-        try withWritableIndex(location) { _, queue in
+        try withWritableIndex(location) { index, queue in
             let move = try queue.read { try VaultMove.read($0) }
-            return VaultMoveResult(copied: 0, problems: try move?.finish(queue) ?? [])
+            return VaultMoveResult(copied: 0, problems: try move?.finish(queue, index: index) ?? [])
         }
     }
 
@@ -185,7 +185,7 @@ private struct VaultMove {
         }
     }
 
-    func finish(_ queue: DatabaseQueue) throws -> [String] {
+    func finish(_ queue: DatabaseQueue, index: URL) throws -> [String] {
         // Refuse to interpret a missing mount as a missing staged file.
         try requireDirectory(root, create: false)
         let (entries, allReferences, managedPaths, indexedAssets) = try queue.read { db in
@@ -208,6 +208,8 @@ private struct VaultMove {
         var preserved: [String] = []
         let markerPresent = try statIfPresent(markerURL) != nil
         if committed {
+            let mirror = try flushPortableMetadata(in: index, queue: queue)
+            guard mirror.problems.isEmpty else { return mirror.problems }
             for entry in entries {
                 let source = entry.file(in: oldAssets)
                 let output = entry.file(in: target)
@@ -228,6 +230,7 @@ private struct VaultMove {
                           FileState(copyInfo).fingerprint == entry.targetState,
                           let hash = entry.hash, try sha256(output) == hash else { throw ImportError.sourceChanged }
                     try removeStagedFile(source)
+                    try removePortableMetadata(beside: source, assetId: entry.id)
                     _ = rmdir(source.deletingLastPathComponent().path)
                 } catch {
                     problems.append("「\(entry.filename)」的旧副本仍保留。\(error.localizedDescription)")

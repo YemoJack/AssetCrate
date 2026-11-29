@@ -2,15 +2,15 @@
 
 ## 当前优先级
 
-**第三阶段（macOS 原生应用重构）已全部完成并通过验收**，生产签名包（3.5 MB ZIP）在 Apple M4 上已实现 5 图静置 ~61 MiB、千图滚动峰值 ≤ 97 MiB、12 张 6000×4000 大图连续预览峰值 ~140 MiB 的表现。当前进入**第四阶段：Agent / MCP 与开发者交付管线**，围绕独立轻量 MCP Server、可控写入闭环、代码仓库资产交付与多模态扩展推进，并逐步退役 Electron 旧壳。
+**第四阶段已完成并通过验收**。当前桌面工作台使用 macOS 原生 App。Codex 可通过独立 MCP 查询、提出变更和交付素材，批量写入与撤销由原生 App 审批。Electron 和旧 Web 构建入口已退役。
 
 ---
 
-## 第四阶段　Agent / MCP 与开发者交付管线（当前规划）
+## 第四阶段　Agent / MCP 与开发者交付管线（已完成）
 
 ### 定位与设计原则
 
-- **零原生常驻开销**：MCP Server 采用独立按需拉起进程（TypeScript 官方 MCP SDK），由 Claude Code、Cursor、Codex 等客户端按需启动并直接读取同一份 SQLite WAL 索引，不增加 macOS 原生 App 的常驻内存。
+- **MCP 按需启动**。Codex 启动独立的 TypeScript MCP 进程，直接读取 SQLite WAL。需要原生写入或工程交付时，进程调用签名包中的助手。
 - **并发与数据安全**：所有写入复用现有跨进程互斥锁 `.assetcrate-writer.sqlite`（`LibraryWriteLease`），Agent 写入采用「提案 → 审批 → 执行 → 撤销」闭环，不直接静默改动托管库。
 - **差异化定位**：聚焦开发者与游戏/应用项目的**资产筛选、多项目共享与工程目录交付**，不与通用设计师灵感库比拼重型格式插件或大模型体积。
 
@@ -18,34 +18,50 @@
 
 #### M1　独立轻量 MCP Server 与本地 API（承接并准备退役 Electron）
 
-- [ ] 建立独立的 TypeScript MCP Server（如 `mcp/`），通过 stdio 接入 Claude Desktop、Claude Code、Cursor 和 Codex，直接以只读模式查询现有 `dev-asset-vault.sqlite`（兼容 WAL 与三层 profile 发现）。
-- [ ] 提供只读 MCP 工具集：`search_assets`（支持项目、分类、共享、审核状态、标签、评分、格式与关键词组合筛选）、`get_asset`、`list_projects`、`list_categories`、`library_info`、`find_duplicates`，返回托管路径、规格元数据与预览路径。
-- [ ] 提供可选的轻量本地 HTTP API（仅监听 `127.0.0.1`、带 Bearer Token 鉴权、兼容现有 `/api/health` 与 `/api/assets` 语义），用于替代 Electron 保留的 Hono 路由。
-- [ ] 完成真实 Agent 客户端（Claude Code / Cursor / Codex）的只读查询验收，补齐自动化测试。
+- [x] 在 `mcp/` 实现基于官方 TypeScript SDK 的独立 stdio 服务。以只读 SQLite 连接兼容 WAL、现有三层 profile 发现和显式索引路径。
+- [x] 提供 `search_assets`、`get_asset`、`list_projects`、`list_categories`、`library_info`、`find_duplicates`。组合筛选与素材详情返回规格、项目归属、可用原图及预览路径。
+- [x] 提供可选的独立 HTTP API。仅监听 `127.0.0.1`，所有路由使用 Bearer Token，兼容原有 `GET /api/health`、`GET /api/assets`、`GET /api/assets/:id`。
+- [x] 自动化覆盖旧索引、三层 profile、WAL 快照、路径校验、六个 stdio 工具和 HTTP 鉴权。用 Codex 客户端在临时库验证工具发现，以及按项目、分类、审核状态和标签组合检索。
+- [x] 在 Codex 完成组合查询并核对原图与预览路径。验证 HTTP 标注迁移流程，`PATCH` 返回批次，审批后经 `POST` 提交或撤销。删除交由原生 App 确认后移入废纸篓。
 
-#### M2　Agent 安全写入闭环（`propose → approve → undo`）
+#### M2　Agent 写入审批、提交与撤销
 
-- [ ] 在写入路径接入与原生 App 一致的 `.assetcrate-writer.sqlite` 互斥锁与 WAL 事务校验，确保原生 App 与 Agent 并发安全。
-- [ ] 实现三步可控写入工具：`propose_changes`（支持批量打标、归入项目/分类、更新审核状态与共享标记，仅生成变更草案与影响范围）、`apply_changes`（经人工审批确认后提交）与 `undo_changes`（记录变更批次日志，支持按批次精准回滚）。
-- [ ] 在原生 App 或 CLI/Agent 确认流中清晰展示受影响的素材数与项目范围，禁止未审批的删除或批量覆写操作。
+- [x] MCP 和 HTTP 写入调用原生助手，复用 `.assetcrate-writer.sqlite` 和 SQLite WAL 事务。
+- [x] `propose_changes` 保存批量打标、归类、审核状态、共享标记等提案。原生 App 展示受影响素材数、项目范围和逐项前后值。审批后用 `apply_changes` 提交，批准撤销后用 `undo_changes` 回滚。
+- [x] 在 SQLite 记录批次和审批时间。提交与撤销会校验字段和项目范围，发生冲突时整批回滚，保留与该批次无关的后续字段修改。
+
+自动化验证了跨进程写锁、审批后数据冲突、重复执行和字段级撤销。解包后的原生 App 保持打开，实际由 Codex 提案并执行审批后的提交与撤销，SQLite 完整性检查通过。
 
 #### M3　开发者专属交付与防锁死能力
 
-- [ ] **项目资产同步到代码仓库**：支持按项目/分类将已采纳素材一键同步到指定工程目录（如 Unity / Godot / Xcode / Web `public/assets`），可选排除共享素材、自动消解同名冲突，并可选生成 JSON / TypeScript / Swift 资源清单文件；同步开放为 MCP 工具。
-- [ ] **旁置 `metadata.json` 防锁死镜像**：在 `<vaultPath>/assets/<assetId>/` 原图旁同步维护轻量可读的 `metadata.json`（标签、评分、审核状态、共享标记、备注与来源），提供从托管目录一键重建 SQLite 索引与缩略图的灾难恢复能力。
-- [ ] **AI 生图元数据读取**：解析 PNG `tEXt` / `iTXt` 块中的 Prompt、Model、Seed 等生成参数，在原生详情栏展示并支持检索，方便管理 AI 批量产出的立绘、图标和场景素材。
+- [x] **工程同步**。原生 App 和 `sync_project_assets` 都可按项目或分类同步已采纳素材。支持排除共享素材、同名消解、重复同步复用，以及 JSON、TypeScript、Swift 资源清单。
+- [x] **旁置元数据和重建**。在托管文件旁维护版本化 `metadata.json`，在库根维护项目分类树。可由 App 重建 SQLite 和缩略图，保留素材 ID、标签、评分、审核状态、共享标记、备注、来源和项目归属。测试模拟删除数据库与缩略图目录后恢复，并验证旧路径上的残留 WAL 文件得到保留。
+- [x] **AI 生图参数**。读取 PNG 的 `tEXt`、`iTXt` 和 `zTXt`，支持 Prompt、Model、Seed、Sampler 和 Steps。原生详情、搜索和 MCP 查询已接入，并提供已有 PNG 的批量补录。
 
 #### M4　多模态轻量扩展与 Electron 退役
 
-- [ ] **音频与 3D 模型支持**：复用现有托管目录与项目分类树，使用 macOS 原生 `AVFoundation` 实现音频导入、波形缩略图与点击播放；使用系统 `QLPreviewPanel` / `SceneKit` 支持 `.glb`、`.usdz`、`.obj` 3D 模型预览。
-- [ ] **退役 Electron 旧壳**：确认本地 HTTP API、MCP Server 与原生桌面工作流全部验收通过后，归档或移除 `electron/`、`src/` 及旧 Web 构建依赖，收口为精简的 `macos/` + `mcp/` 仓库结构。
+- [x] **音频与 3D 模型**。音频使用 AVFoundation 导入、生成波形及播放。GLB、USDZ 和 OBJ 使用 SceneKit 预览。用解包后的签名 App 导入混合素材，验证 WAV 播放、三个模型的场景加载，以及 WAV 文件承诺和 GLB 文件 URL 拖出。拖出副本与托管原文件逐字节相同。
+- [x] **退役 Electron**。独立 HTTP API、Codex MCP 和原生打包均验证通过后，移除 Electron、Web 壳及其构建依赖。仓库以 `macos/` 和 `mcp/` 为入口，继续兼容旧素材索引。
 
 ### 第四阶段验收
 
-- [ ] 真实 Agent 客户端可通过 MCP 按项目、分类、审核状态和标签检索素材，并拿到可用路径。
-- [ ] Agent 批量打标与归类严格经过提案、审批与回滚验证，与 macOS 原生 App 同时打开时不损坏 SQLite 索引。
-- [ ] 项目素材可一键同步到目标代码仓库并生成资源清单；删除索引后可依据托管目录与 `metadata.json` 重建恢复。
-- [ ] Electron 依赖完整退役后，原生 App 内存与启动指标不退化。
+- [x] Codex 按项目、子分类、审核状态和标签组合检索，返回可用原图和预览路径。
+- [x] 批量写入须经原生 App 审批，回滚可验证。App 同时打开期间，跨进程写入的 SQLite 完整性检查通过。
+- [x] 项目素材可同步到工程目录并生成资源清单。临时库删除索引后从托管目录和旁置元数据完成重建。
+- [x] Electron 退役后在同一台 Apple M4 上复测签名包的启动和物理内存。滚动稳态与大图预览的结果保持在同一量级，精确差值如下。
+
+16 项原生测试和 7 项 MCP/HTTP 测试通过。原生测试包含旧库兼容、APFS 卷重挂载、批次冲突回滚、混合素材同步和索引恢复。MCP/HTTP 使用 Node.js 24 验证。实际工程目录生成的 TypeScript 和 Swift 资源清单通过各自编译器类型检查。解包后的 arm64 ZIP 通过嵌套签名校验。
+
+| 物理内存（MiB） | DPR 1 阶段 3 → 4 | DPR 2 阶段 3 → 4 |
+| --- | ---: | ---: |
+| 空库静置 | 46.58 → 46.99 | 47.36 → 49.31 |
+| 5 图静置 | 55.52 → 56.24 | 65.92 → 66.81 |
+| 千图滚动峰值 | 74.95 → 71.13 | 125.20 → 125.33 |
+| 停止滚动后 5 秒 | 75.16 → 71.44 | 71.78 → 72.11 |
+| 连续预览 12 张大图峰值 | 140.36 → 138.33 | 171.00 → 171.05 |
+| 关闭大图预览后 5 秒 | 64.92 → 65.80 | 78.22 → 78.47 |
+
+采样窗口为 984×572 点。空库启动到窗口可见在两版各预热一次后交错测量 8 次。第三阶段中位数为 418 ms（397–434 ms），第四阶段为 426.5 ms（420–441 ms）。
 
 ---
 

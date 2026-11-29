@@ -1,0 +1,82 @@
+import { execFile } from 'node:child_process';
+import { accessSync, constants } from 'node:fs';
+import { isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import type { Library } from './library.js';
+import { identifier, reviewStatus } from './queries.js';
+
+const tags = z.array(z.string().trim().min(1).max(100)).max(100);
+export const metadataPatch = z.strictObject({
+  reviewStatus: reviewStatus.optional(),
+  shared: z.boolean().optional(),
+  favorite: z.boolean().optional(),
+  rating: z.number().int().min(0).max(5).optional(),
+  notes: z.string().max(5000).optional(),
+  tags: tags.optional(),
+});
+
+export const proposalInput = metadataPatch.extend({
+  assetIds: z.array(identifier).min(1).max(200),
+  addTags: tags.min(1).optional(),
+  placement: z.strictObject({
+    projectId: identifier,
+    categoryId: identifier.nullable().optional(),
+  }).optional(),
+});
+
+export const batchInput = z.object({ batchId: z.uuid() });
+export const syncInput = z.strictObject({
+  projectId: identifier,
+  categoryId: identifier.optional(),
+  destination: z.string().startsWith('/').max(4096),
+  includeShared: z.boolean().default(true),
+  manifest: z.enum(['json', 'typescript', 'swift']).optional(),
+});
+
+function executable() {
+  const configured = process.env.ASSETCRATE_LIBRARY_CLI;
+  const paths = configured === undefined ? [
+    '/Applications/AssetCrate.app/Contents/Helpers/assetcrate-library',
+    fileURLToPath(new URL('../../macos/.build/AssetCrate.app/Contents/Helpers/assetcrate-library', import.meta.url)),
+    fileURLToPath(new URL('../../macos/.build/debug/assetcrate-library', import.meta.url)),
+  ] : [configured];
+  for (const path of paths) {
+    if (!isAbsolute(path)) continue;
+    try {
+      accessSync(path, constants.X_OK);
+      return path;
+    } catch {
+      continue;
+    }
+  }
+  throw new Error('Build the AssetCrate macOS app or set ASSETCRATE_LIBRARY_CLI to its assetcrate-library helper.');
+}
+
+function callHelper(index: string, command: 'propose' | 'apply' | 'undo' | 'sync', batchId?: string, input?: unknown) {
+  const args = batchId ? [command, index, batchId] : [command, index];
+  return new Promise<Record<string, unknown>>((resolve, reject) => {
+    const child = execFile(executable(), args, { timeout: 300_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(stderr.trim() || 'The AssetCrate library command failed.'));
+        return;
+      }
+      try {
+        resolve(JSON.parse(stdout));
+      } catch {
+        reject(new Error('The AssetCrate library helper returned invalid JSON.'));
+      }
+    });
+    child.stdin?.on('error', () => {}); // The completion callback reports process and input errors.
+    child.stdin?.end(input === undefined ? undefined : JSON.stringify(input));
+  });
+}
+
+export function libraryCommands(library: Library) {
+  return {
+    propose: (input: z.infer<typeof proposalInput>) => callHelper(library.info().indexPath, 'propose', undefined, input),
+    apply: (batchId: string) => callHelper(library.info().indexPath, 'apply', batchId),
+    undo: (batchId: string) => callHelper(library.info().indexPath, 'undo', batchId),
+    sync: (input: z.infer<typeof syncInput>) => callHelper(library.info().indexPath, 'sync', undefined, input),
+  };
+}

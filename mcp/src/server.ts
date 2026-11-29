@@ -1,0 +1,91 @@
+import { McpServer } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+import { batchInput, libraryCommands, proposalInput, syncInput } from './commands.js';
+import type { Library } from './library.js';
+import { identifier, pageInput, searchInput } from './queries.js';
+
+const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+
+function result(data: Record<string, unknown>) {
+  return {
+    structuredContent: data,
+    content: [{ type: 'text' as const, text: JSON.stringify(data) }],
+  };
+}
+
+export function createMcpServer(library: Library) {
+  const server = new McpServer({ name: 'assetcrate', version: '0.1.0' });
+  const changes = libraryCommands(library);
+
+  server.registerTool('search_assets', {
+    description: 'Search AssetCrate assets by project, category (including descendants by default), keyword, exact tags, '
+      + 'review status, shared/favorite flags, rating, MIME type or file extension. Returns paginated assets and local file paths.',
+    annotations: readOnly,
+    inputSchema: searchInput,
+  }, input => result(library.search(input)));
+
+  server.registerTool('get_asset', {
+    description: 'Get one AssetCrate asset by ID, including metadata, project memberships, and usable original and preview paths when available.',
+    annotations: readOnly,
+    inputSchema: z.object({ id: identifier }),
+  }, ({ id }) => {
+    const asset = library.getAsset(id);
+    return asset ? result({ asset }) : {
+      isError: true,
+      content: [{ type: 'text' as const, text: 'Asset not found.' }],
+    };
+  });
+
+  server.registerTool('list_projects', {
+    description: 'List the projects in the current AssetCrate library. Use their IDs to scope asset searches.',
+    annotations: readOnly,
+    inputSchema: z.object({ includeArchived: z.boolean().default(true) }),
+  }, ({ includeArchived }) => result({ projects: library.projects(includeArchived) }));
+
+  server.registerTool('list_categories', {
+    description: 'List a project’s categories, including each parent ID for reconstructing the hierarchy.',
+    annotations: readOnly,
+    inputSchema: z.object({ projectId: identifier }),
+  }, ({ projectId }) => result({ categories: library.categories(projectId) }));
+
+  server.registerTool('library_info', {
+    description: 'Return the current AssetCrate index path, vault location and indexed asset count.',
+    annotations: readOnly,
+    inputSchema: z.object({}),
+  }, () => result(library.info()));
+
+  server.registerTool('find_duplicates', {
+    description: 'Find groups of indexed assets that share a SHA-256 hash. Each group includes the total and up to 25 sample assets.',
+    annotations: readOnly,
+    inputSchema: pageInput.extend({ limit: z.number().int().min(1).max(20).default(10) }),
+  }, input => result(library.duplicates(input)));
+
+  const approval = 'Review the proposed changes under File → Agent 提案与撤销 in the native AssetCrate app.';
+  server.registerTool('propose_changes', {
+    description: 'Propose a batch of metadata edits or a project/category placement. ' + approval,
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    inputSchema: proposalInput,
+  }, async input => result({ batch: await changes.propose(input), approval }));
+
+  server.registerTool('apply_changes', {
+    description: 'Apply a previously proposed batch after a person approves it in AssetCrate. A conflicting edit aborts the whole batch.',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    inputSchema: batchInput,
+  }, async ({ batchId }) => result({ batch: await changes.apply(batchId) }));
+
+  server.registerTool('undo_changes', {
+    description: 'Undo an applied batch after a person approves its reversal in AssetCrate. Unrelated edits are preserved.',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    inputSchema: batchInput,
+  }, async ({ batchId }) => result({ batch: await changes.undo(batchId) }));
+
+  server.registerTool('sync_project_assets', {
+    description: 'Copy approved project/category assets into an existing local engineering directory, '
+      + 'optionally excluding shared assets or generating a JSON, TypeScript, or Swift manifest. '
+      + 'Existing files with different contents are preserved.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: syncInput,
+  }, async input => result(await changes.sync(input)));
+
+  return server;
+}

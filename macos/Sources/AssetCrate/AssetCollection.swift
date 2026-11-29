@@ -401,10 +401,15 @@ private final class AssetItem: NSCollectionViewItem {
         view.setAccessibilityLabel(asset.name)
         view.setAccessibilityIdentifier(asset.name)
         view.toolTip = "拖到侧栏归类。Option 拖出原图。Option + Shift 兼容仅接收文件路径的编辑器。"
-        let dimensions = "\(asset.width) × \(asset.height)"
+        let dimensions: String? = asset.mediaKind == .image ? "\(asset.width) × \(asset.height)" : nil
+        let duration = asset.durationMS.map { playbackTime(Double($0) / 1000) }
         let size = ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file)
         let format = asset.mimeType.components(separatedBy: "/").last?.uppercased() ?? ""
-        info.stringValue = ([dimensions, size, format] + asset.tags).joined(separator: "  ·  ")
+        info.stringValue = ([dimensions, duration, size, format].compactMap { $0 } + asset.tags).joined(separator: "  ·  ")
+        if asset.mediaKind != .image {
+            picture.checkered = false
+            picture.image = NSImage(systemSymbolName: asset.mediaKind.symbol, accessibilityDescription: nil)
+        }
         badges.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let count = snapshot.projectCountByAsset[asset.id, default: 0]
         if asset.favorite { addBadge("star.fill", "已收藏", .systemYellow) }
@@ -413,6 +418,7 @@ private final class AssetItem: NSCollectionViewItem {
         let review = AssetReview(rawValue: asset.reviewStatus) ?? .inbox
         addBadge("circle.fill", review.label, review == .approved ? .systemGreen : review == .archived ? .systemGray : .systemOrange)
         loading = Task { [weak self] in
+            guard asset.mediaKind != .model else { return }
             let image = await loader.thumbnail(for: asset, in: snapshot)
             guard !Task.isCancelled, let image else { return }
             self?.picture.checkered = [.first, .last, .premultipliedFirst, .premultipliedLast].contains(image.alphaInfo)

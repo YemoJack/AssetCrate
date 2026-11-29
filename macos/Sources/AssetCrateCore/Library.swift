@@ -19,7 +19,11 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
     public let tags: [String]
     public let notes: String
     public let storageMode: String
+    public let generation: ImageGenerationMetadata?
+    public let durationMS: Int64?
     let fileIdentity: String?
+
+    public var mediaKind: AssetMediaKind { AssetMediaKind(mimeType: mimeType) }
 
     init(row: Row) {
         id = row["id"]
@@ -37,6 +41,10 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
         shared = row["shared"]
         notes = row["notes"]
         storageMode = row["storage_mode"]
+        durationMS = row["duration_ms"]
+        if let generationJSON: String = row["generation_json"], !generationJSON.isEmpty {
+            generation = try? JSONDecoder().decode(ImageGenerationMetadata.self, from: Data(generationJSON.utf8))
+        } else { generation = nil }
         fileIdentity = row["file_identity"]
         let tagsJSON: String = row["tags_json"]
         tags = (try? JSONDecoder().decode([String].self, from: Data(tagsJSON.utf8))) ?? []
@@ -110,7 +118,7 @@ public struct LibrarySnapshot: Sendable {
                  .favorites where !asset.favorite:
                 return false
             default:
-                return term.isEmpty || ([asset.name, asset.notes] + asset.tags).joined(separator: " ")
+                return term.isEmpty || ([asset.name, asset.notes] + asset.tags + [asset.generation?.searchableText ?? ""]).joined(separator: " ")
                     .localizedCaseInsensitiveContains(term)
             }
         }
@@ -170,7 +178,7 @@ public enum LibraryStore {
         }
     }
 
-    private static func reader(_ index: URL) throws -> DatabaseQueue {
+    static func reader(_ index: URL) throws -> DatabaseQueue {
         var configuration = Configuration()
         configuration.readonly = true
         configuration.busyMode = .timeout(2)
@@ -188,22 +196,24 @@ public enum LibraryStore {
             do {
                 let queue = try DatabaseQueue(path: index.path)
                 defer { try? queue.close() }
-                try queue.write { db in
-                    try db.execute(sql: """
-                        CREATE TABLE assets (
-                            id TEXT PRIMARY KEY, name TEXT NOT NULL, file_path TEXT NOT NULL, mime_type TEXT NOT NULL,
-                            size INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, thumbnail_path TEXT NOT NULL,
-                            review_status TEXT NOT NULL, rating INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0,
-                            notes TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]', imported_at INTEGER NOT NULL
-                        )
-                        """)
-                }
+                try queue.write { try createAssetsTable($0) }
                 return index
             } catch {
                 try? removeStagedFile(index)
                 throw error
             }
         }
+    }
+
+    static func createAssetsTable(_ db: Database) throws {
+        try db.execute(sql: """
+            CREATE TABLE assets (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, file_path TEXT NOT NULL, mime_type TEXT NOT NULL,
+                size INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, thumbnail_path TEXT NOT NULL,
+                review_status TEXT NOT NULL, rating INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]', imported_at INTEGER NOT NULL
+            )
+            """)
     }
 
     static func existingIndex(_ url: URL) throws -> URL {
@@ -219,6 +229,7 @@ public enum LibraryStore {
         let columns = Set(try db.columns(in: "assets").map(\.name))
         let optional = [
             ("file_identity", "NULL"), ("shared", "0"), ("storage_mode", "'legacy_external'"),
+            ("generation_json", "NULL"), ("duration_ms", "NULL"),
         ].map { name, fallback in columns.contains(name) ? name : "\(fallback) AS \(name)" }.joined(separator: ", ")
         let assets = try Row.fetchAll(db, sql: """
             SELECT id, name, file_path, thumbnail_path, mime_type, width, height, size,

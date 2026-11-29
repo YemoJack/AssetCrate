@@ -6,12 +6,16 @@ import UniformTypeIdentifiers
 @main
 struct AssetCrateApp: App {
     @StateObject private var workspace = Workspace()
+    @State private var showingAgentReview = false
 
     var body: some Scene {
         Window("AssetCrate", id: "workspace") {
             WorkspaceView(workspace: workspace)
                 .frame(minWidth: 900, minHeight: 520)
                 .task { await workspace.openDefault() }
+                .sheet(isPresented: $showingAgentReview) {
+                    if let index = workspace.snapshot?.indexURL { AgentReviewSheet(index: index) }
+                }
         }
         .defaultSize(width: 1440, height: 868)
         .commands {
@@ -29,6 +33,15 @@ struct AssetCrateApp: App {
                     .disabled(workspace.snapshot == nil || workspace.loading)
                 Button("移入托管库…") { workspace.chooseImport(.move) }
                     .disabled(workspace.snapshot == nil || workspace.loading)
+                Divider()
+                Button("Agent 提案与撤销…") { showingAgentReview = true }
+                    .disabled(workspace.snapshot == nil || workspace.loading)
+                Button("刷新托管素材旁置元数据", action: workspace.refreshPortableMetadata)
+                    .disabled(workspace.snapshot == nil || workspace.loading)
+                Button("索引已有 PNG 的生图参数", action: workspace.indexPNGGeneration)
+                    .disabled(workspace.snapshot == nil || workspace.loading)
+                Button("从托管素材重建索引…", action: workspace.rebuildPortableIndex)
+                    .disabled(workspace.loading)
             }
         }
     }
@@ -103,13 +116,58 @@ final class Workspace: ObservableObject {
         Task { await open(index, refreshImages: true) }
     }
 
+    func refreshPortableMetadata() {
+        perform("无法刷新旁置元数据", write: true, reload: false) { index in
+            try LibraryStore.refreshPortableMetadata(in: index)
+        } completed: { [weak self] result in
+            self?.presentPortable(result, title: "旁置元数据已刷新")
+        }
+    }
+
+    func indexPNGGeneration() {
+        perform("无法索引 PNG 生图参数") { index in
+            try LibraryStore.indexPNGGeneration(in: index)
+        } completed: { [weak self] result in
+            self?.presentPortable(result, title: "PNG 生图参数已索引")
+        }
+    }
+
+    func rebuildPortableIndex() {
+        guard !loading, let vault = chooseDirectory("选择包含 assets 子目录的托管库。") else { return }
+        let panel = NSSavePanel()
+        panel.message = "将旁置元数据和托管文件重建到新的索引。"
+        panel.nameFieldStringValue = "dev-asset-vault.sqlite"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        loading = true
+        feedback = nil
+        Task {
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try LibraryStore.rebuildIndex(from: vault, to: destination)
+                }.value
+                await open(destination, remember: true)
+                if feedback == nil { presentPortable(result, title: "索引重建完成") }
+            } catch {
+                feedback = .init(title: "无法重建素材索引", message: error.localizedDescription)
+                loading = false
+            }
+        }
+    }
+
+    private func presentPortable(_ result: PortableMetadataResult, title: String) {
+        let summary = "已处理 \(result.assets) 项素材，\(result.problems.count) 项需要检查。"
+        let detail = ([summary] + result.problems.prefix(15)).joined(separator: "\n")
+        feedback = .init(title: title, message: detail)
+    }
+
     func chooseImport(_ mode: ImportMode) {
         guard !loading, snapshot != nil else { return }
         let panel = NSOpenPanel()
-        panel.message = "选择要导入的图片或文件夹。"
+        panel.message = "选择素材文件或文件夹。"
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.png, .jpeg, .webP, .gif]
+        panel.allowedContentTypes = AssetMedia.importTypes
         guard panel.runModal() == .OK else { return }
         importFiles(panel.urls, mode: mode)
     }
@@ -191,6 +249,41 @@ final class Workspace: ObservableObject {
             try LibraryStore.exportAssets(ids, scope: scope, includeShared: includeShared, in: index, to: destination)
         } completed: { [weak self] result in
             self?.present(result, verb: "导出", reveal: result.completed > 0 ? destination : nil)
+        }
+    }
+
+    func syncApprovedAssets(_ scope: LibraryScope) {
+        guard !loading, let project = scope.projectID else { return }
+        let panel = NSOpenPanel()
+        panel.message = "选择工程中的目标素材文件夹。将同步该范围内已采纳的素材。"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        let options = NSStackView()
+        options.orientation = .vertical
+        options.alignment = .leading
+        options.spacing = 8
+        let shared = NSButton(checkboxWithTitle: "包含共享素材", target: nil, action: nil)
+        shared.state = .on
+        options.addArrangedSubview(shared)
+        let formats: [ResourceManifestFormat] = [.json, .typescript, .swift]
+        let manifest = NSPopUpButton()
+        manifest.addItems(withTitles: ["不生成资源清单", "JSON 资源清单", "TypeScript 资源清单", "Swift 资源清单"])
+        options.addArrangedSubview(manifest)
+        panel.accessoryView = options
+        panel.isAccessoryViewDisclosed = true
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        let category: String?
+        if case .category(_, let id) = scope { category = id } else { category = nil }
+        let format = manifest.indexOfSelectedItem > 0 ? formats[manifest.indexOfSelectedItem - 1] : nil
+        let request = ProjectSyncRequest(projectId: project, categoryId: category, destination: destination.path,
+                                         includeShared: shared.state == .on, manifest: format)
+        perform("无法同步素材", write: false, reload: false) { index in
+            try LibraryStore.syncProject(request, in: index)
+        } completed: { [weak self] result in
+            let summary = "已复制 \(result.copied) 项，复用 \(result.reused) 项，失败 \(result.problems.count) 项。"
+            let detail = ([summary, result.manifestPath].compactMap { $0 } + result.problems.prefix(5)).joined(separator: "\n")
+            self?.feedback = .init(title: "同步结果", message: detail, reveal: destination)
         }
     }
 

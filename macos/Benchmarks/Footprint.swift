@@ -199,6 +199,7 @@ func run(bundle: URL, display: CGRect, scale: Double, root: URL, settling: TimeI
         process.executableURL = bundle.appendingPathComponent("Contents/MacOS/AssetCrate")
         process.arguments = ["--library-index", index.path]
         process.standardOutput = FileHandle.nullDevice
+        let launchedAt = ProcessInfo.processInfo.systemUptime
         try process.run()
         defer {
             if process.isRunning { process.terminate() }
@@ -210,6 +211,8 @@ func run(bundle: URL, display: CGRect, scale: Double, root: URL, settling: TimeI
             let windows: [AXUIElement] = ax(app, kAXWindowsAttribute) ?? []
             return windows.first
         }
+        let startupMS = (ProcessInfo.processInfo.systemUptime - launchedAt) * 1000
+        FileHandle.standardError.write(Data("startup,\(caseName),\(scale),\(Int(startupMS)) ms\n".utf8))
         NSRunningApplication(processIdentifier: pid)?.activate(options: [])
         try move(window, to: display)
         let windowFrame = try eventually(3, "The app window has no frame.") { frame(window) }
@@ -255,9 +258,22 @@ func run(bundle: URL, display: CGRect, scale: Double, root: URL, settling: TimeI
             pause(settling)
             _ = try sample(pid, caseName: caseName, phase: "settled", scale: scale)
         }
-        if large, let grid, let area = frame(grid) {
-            click(CGPoint(x: area.minX + 72, y: area.minY + 50))
-            key(49)
+        if large, let grid {
+            let first: CGRect = try eventually(5, "The first large asset did not appear.") {
+                descendant(grid) { ax($0, kAXIdentifierAttribute, as: String.self) == "Image-0001.jpg" }
+                    .flatMap { frame($0) }
+            }
+            click(CGPoint(x: first.midX, y: first.midY))
+            let open: AXUIElement = try eventually(5, "The inspector did not select the first large asset.") {
+                descendant(window) {
+                    let description = ax($0, kAXDescriptionAttribute, as: String.self)
+                    let title = ax($0, kAXTitleAttribute, as: String.self)
+                    return description == "预览 Image-0001.jpg" || title == "预览 Image-0001.jpg"
+                }
+            }
+            guard AXUIElementPerformAction(open, kAXPressAction as CFString) == .success else {
+                throw BenchmarkError("Could not open the first large asset from the inspector.")
+            }
             var peak = 0.0
             for number in 1...count {
                 let expected = String(format: "Image-%04d.jpg", number)

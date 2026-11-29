@@ -22,7 +22,7 @@ public enum ProjectChange: Sendable {
     case unassign(assets: Set<String>, project: String)
 }
 
-public enum AssetReview: String, CaseIterable, Identifiable, Sendable {
+public enum AssetReview: String, CaseIterable, Identifiable, Codable, Sendable {
     case inbox, approved, archived
     public var id: Self { self }
     public var label: String {
@@ -55,7 +55,8 @@ enum MutationError: LocalizedError {
 }
 
 extension LibraryStore {
-    static func withWritableIndex<T>(_ location: URL, perform: (URL, DatabaseQueue) throws -> T) throws -> T {
+    static func withWritableIndex<T>(_ location: URL, mirror: Bool = true,
+                                     perform: (URL, DatabaseQueue) throws -> T) throws -> T {
         let index = try existingIndex(location)
         return try LibraryWriteLease.withExclusiveAccess(to: index) {
             var config = Configuration()
@@ -76,6 +77,10 @@ extension LibraryStore {
             try queue.write { db in
                 try prepareImportSchema(db, vault: vault, assets: assets)
                 try prepareProjects(db)
+                try preparePortableMetadata(db)
+            }
+            defer {
+                if mirror { _ = try? flushPortableMetadata(in: index, queue: queue) }
             }
             return try perform(index, queue)
         }
@@ -174,7 +179,7 @@ extension LibraryStore {
     }
 }
 
-private func prepareProjects(_ db: Database) throws {
+func prepareProjects(_ db: Database) throws {
     try db.execute(sql: """
         CREATE TABLE IF NOT EXISTS projects (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
@@ -194,7 +199,14 @@ private func prepareProjects(_ db: Database) throws {
             added_at INTEGER NOT NULL, PRIMARY KEY(project_id, asset_id)
         );
         CREATE INDEX IF NOT EXISTS project_assets_by_asset ON project_assets(asset_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS project_assets_by_project_and_asset ON project_assets(project_id, asset_id);
         """)
+    if try !db.columns(in: "projects").contains(where: { $0.name == "created_at" }) {
+        try db.execute(sql: "ALTER TABLE projects ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
+    }
+    if try !db.columns(in: "project_assets").contains(where: { $0.name == "added_at" }) {
+        try db.execute(sql: "ALTER TABLE project_assets ADD COLUMN added_at INTEGER NOT NULL DEFAULT 0")
+    }
 }
 
 func checkProject(_ id: String, active: Bool, db: Database) throws {
@@ -202,7 +214,7 @@ func checkProject(_ id: String, active: Bool, db: Database) throws {
           !active || !archived else { throw ImportError.invalidTarget }
 }
 
-private func checkCategory(_ id: String, project: String, db: Database) throws {
+func checkCategory(_ id: String, project: String, db: Database) throws {
     guard try db.exists(sql: "SELECT 1 FROM project_categories WHERE id = ? AND project_id = ?", arguments: [id, project]) else {
         throw MutationError.invalidCategory
     }

@@ -74,8 +74,12 @@ struct WorkspaceView: View {
         }
         .sheet(item: $preview) { asset in
             if let snapshot = workspace.snapshot {
-                AssetPreview(snapshot: snapshot, placeholder: asset, assets: assets,
-                             loader: workspace.loader)
+                if asset.mediaKind == .image {
+                    AssetPreview(snapshot: snapshot, placeholder: asset, assets: assets.filter { $0.mediaKind == .image },
+                                 loader: workspace.loader)
+                } else {
+                    MediaPreview(snapshot: snapshot, asset: asset, loader: workspace.loader)
+                }
             }
         }
         .sheet(item: $projectDraft) { draft in
@@ -313,7 +317,7 @@ struct WorkspaceView: View {
             Picker("格式", selection: $format) {
                 Text("全部").tag(String?.none)
                 ForEach(Set(workspace.matchingAssets.map(\.mimeType)).sorted(), id: \.self) { mime in
-                    Text(mime).tag(Optional(mime))
+                    Text(AssetMedia.formatLabels[mime] ?? mime).tag(Optional(mime))
                 }
             }
             Picker("标签", selection: $tag) {
@@ -414,6 +418,10 @@ struct WorkspaceView: View {
         }
         Button("导出（包含共享素材）…") { workspace.export(nil, scope: scope) }
         Button("导出（排除共享素材）…") { workspace.export(nil, scope: scope, includeShared: false) }
+        switch scope {
+        case .project, .category: Button("同步已采纳素材到工程…") { workspace.syncApprovedAssets(scope) }
+        default: EmptyView()
+        }
     }
 
     private func placement(_ scope: LibraryScope) -> ProjectPlacement? {

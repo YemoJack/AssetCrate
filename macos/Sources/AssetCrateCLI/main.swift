@@ -1,0 +1,47 @@
+import AssetCrateCore
+import Foundation
+
+struct CommandError: LocalizedError {
+    var errorDescription: String? {
+        "Usage: assetcrate-library <propose|apply|undo|sync|mirror|rebuild> <index-path> [batch-id or vault-path]"
+    }
+}
+
+func readRequest<T: Decodable>(_ type: T.Type) throws -> T {
+    let input = FileHandle.standardInput.readDataToEndOfFile()
+    return try JSONDecoder().decode(type, from: input)
+}
+
+func output(_ value: some Encodable) throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    FileHandle.standardOutput.write(try encoder.encode(value))
+    FileHandle.standardOutput.write(Data("\n".utf8))
+}
+
+func run() throws {
+    let args = CommandLine.arguments
+    guard args.count >= 3, args[2].hasPrefix("/") else { throw CommandError() }
+    let index = URL(fileURLWithPath: args[2])
+    switch (args[1], args.count) {
+    case ("propose", 3):
+        try output(LibraryStore.proposeAgentChanges(readRequest(AgentChangeRequest.self), in: index))
+    case ("apply", 4), ("undo", 4):
+        try output(LibraryStore.executeAgentBatch(args[3], undo: args[1] == "undo", in: index))
+    case ("sync", 3):
+        try output(LibraryStore.syncProject(readRequest(ProjectSyncRequest.self), in: index))
+    case ("mirror", 3):
+        try output(LibraryStore.refreshPortableMetadata(in: index))
+    case ("rebuild", 4) where args[3].hasPrefix("/"):
+        try output(LibraryStore.rebuildIndex(from: URL(fileURLWithPath: args[3]), to: index))
+    default:
+        throw CommandError()
+    }
+}
+
+do {
+    try run()
+} catch {
+    FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+    exit(1)
+}

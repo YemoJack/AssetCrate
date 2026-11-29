@@ -31,25 +31,8 @@ extension LibraryStore {
                 guard let source = library.originalURL(for: asset) else { throw CocoaError(.fileNoSuchFile) }
                 var directory = root
                 if let project {
-                    var path: [String] = []
-                    var search = placements[asset.id]?.categoryID
-                    var seen: Set<String> = []
-                    while let id = search {
-                        guard seen.insert(id).inserted, let category = categories[id],
-                              category.projectID == project.id else { throw MutationError.invalidCategory }
-                        path.append(category.name)
-                        search = category.parentID
-                    }
-                    for name in [project.name] + path.reversed() {
-                        directory = directory.appendingPathComponent(filename(name), isDirectory: true)
-                        if !FileManager.default.fileExists(atPath: directory.path) {
-                            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-                        }
-                        guard canonicalFileURL(directory)?.path == directory.path,
-                              (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-                            throw MutationError.unsafeDirectory
-                        }
-                    }
+                    let path = try deliveryPath(project, categoryID: placements[asset.id]?.categoryID, categories: categories)
+                    directory = try makeDeliveryDirectory(path, in: root)
                 }
                 try copyWithoutReplacing(source, name: filename(asset.name), into: directory)
                 result.completed += 1
@@ -104,6 +87,7 @@ extension LibraryStore {
                         do {
                             guard try verifiedState.matches(original) else { throw ImportError.sourceChanged }
                             try removeStagedFile(original)
+                            try removePortableMetadata(beside: original, assetId: asset.id)
                             _ = rmdir(original.deletingLastPathComponent().path)
                         } catch {
                             result.problems.append("\(asset.name) 已从索引移除，托管副本需要手动清理。\(error.localizedDescription)")
@@ -137,7 +121,33 @@ extension LibraryScope {
     }
 }
 
-private func filename(_ name: String) -> String {
+func deliveryPath(_ project: LibraryProject, categoryID: String?, categories: [String: LibraryCategory]) throws -> [String] {
+    var path: [String] = []
+    var search = categoryID
+    var seen = Set<String>()
+    while let id = search {
+        guard seen.insert(id).inserted, let category = categories[id], category.projectID == project.id
+        else { throw MutationError.invalidCategory }
+        path.append(filename(category.name))
+        search = category.parentID
+    }
+    return [filename(project.name)] + path.reversed()
+}
+
+func makeDeliveryDirectory(_ path: [String], in root: URL) throws -> URL {
+    var directory = root
+    for component in path {
+        directory.appendPathComponent(component, isDirectory: true)
+        if try statIfPresent(directory) == nil {
+            do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false) }
+            catch let error as CocoaError where error.code == .fileWriteFileExists {}
+        }
+        try requireDirectory(directory, create: false)
+    }
+    return directory
+}
+
+func filename(_ name: String) -> String {
     let safe = name.replacingOccurrences(of: #"[<>:"/\\|?*\x00-\x1f]"#, with: "_", options: .regularExpression)
         .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
     if safe.range(of: #"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)"#, options: [.regularExpression, .caseInsensitive]) != nil {

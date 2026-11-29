@@ -6,13 +6,14 @@ actor ImageLoader {
     private let thumbnails = NSCache<NSURL, CGImage>()
 
     init() {
-        thumbnails.totalCostLimit = 24 * 1024 * 1024
+        thumbnails.totalCostLimit = 18 * 1024 * 1024
         thumbnails.countLimit = 128
     }
 
     func thumbnail(for asset: LibraryAsset, in snapshot: LibrarySnapshot) -> CGImage? {
         guard !Task.isCancelled else { return nil }
         if let url = snapshot.thumbnailURL(for: asset), let image = cachedThumbnail(url) { return image }
+        guard asset.mediaKind == .image else { return nil }
         return snapshot.originalURL(for: asset).flatMap(cachedThumbnail)
     }
 
