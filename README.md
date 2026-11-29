@@ -92,4 +92,4 @@ swift build --package-path macos --scratch-path build --product assetcrate-libra
 ASSETCRATE_LIBRARY_CLI="$PWD/build/debug/assetcrate-library" npm --prefix mcp test
 ```
 
-在具有辅助功能权限的图形会话中运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2`，可采样签名包的启动和物理内存。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐测试窗口。显示器支持 HiDPI 时，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 临时切换倍率。验收记录见 [阶段性计划](phase-1-plan.md)。
+在具有辅助功能权限的图形会话中运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2`，可采样签名包的启动和物理内存。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐测试窗口。显示器支持 HiDPI 时，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 临时切换倍率。验收记录见 [阶段性计划（阶段 1–4）](docs/plans/phase-1-to-4-plan.md)，最新规划见 [第五阶段：通用资源类型扩展](docs/plans/phase-5-asset-types-plan.md)。
