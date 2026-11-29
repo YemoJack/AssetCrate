@@ -4,9 +4,9 @@ AssetCrate 是一款面向开发者的 macOS 素材管理应用。图片、音�
 
 ## 桌面工作台
 
-- **导入**。支持 PNG、JPEG、WebP、GIF，WAV、MP3、M4A、AAC、AIFF、FLAC、CAF，以及 GLB、USDZ、OBJ。可复制或移入文件和文件夹，按 SHA-256 去重。移入库时会先校验托管副本并保存索引，再尝试将源文件移到废纸篓。
+- **导入**。支持 PNG、JPEG、WebP、GIF，WAV、MP3、M4A、AAC、AIFF、FLAC、CAF，以及 GLB、USDZ、OBJ。可复制或移入文件和文件夹，也可用「从剪贴板导入」（`⌘⇧V`）导入图片或已复制的文件和文件夹。导入按 SHA-256 去重。移入库时会先校验托管副本并保存索引，再尝试将源文件移到废纸篓。
 - **整理**。可按文件名、标签、备注和 PNG 生图参数搜索，并按格式、收藏、审核状态、标签或最低评分筛选。已有 PNG 可用「文件 → 索引已有 PNG 的生图参数」补录。用 `⌘K` 聚焦搜索，`⌘A` 选中当前结果，按 `1`–`5` 评分。
-- **项目与分类**。可新建、归档或恢复项目，在项目内建立可移动的多级分类。同一素材可在多个项目使用，各项目独立选择分类并共用托管原文件。可通过拖拽归类或用底部操作栏批量整理。
+- **项目与分类**。可新建、归档或恢复项目，在项目内建立可移动的多级分类。在素材库设置中可以查看和恢复归档项目。同一素材可在多个项目使用，各项目独立选择分类并共用托管原文件。可通过拖拽归类或用底部操作栏批量整理。
 - **预览**。双击或按空格打开预览。图片支持适窗、100% 缩放、棋盘格和方向键切换。音频使用波形缩略图，可播放、暂停和定位。3D 模型可旋转和缩放。GLB 需内嵌资源，OBJ 支持单文件几何体预览。
 - **使用素材**。可导出原文件、复制透明 PNG 或绝对路径，以及在 Finder 定位。按住 Option 拖拽可向 Finder 交付文件副本，Option + Shift 可向仅接收文件路径的编辑器交付副本。
 - **删除与迁移**。删除时会显示受影响的项目，托管文件会移到系统废纸篓。旧外链素材可在详情栏重新关联，或通过侧栏「迁入托管库」复制入库并保留 ID 和标注。
@@ -23,11 +23,11 @@ macOS 桌面版使用 SwiftUI 和 AppKit。构建需要 macOS 14 或更新版本
 
 Swift 构建缓存和打包产物位于项目根目录的 `build/`。构建生成 `build/AssetCrate.app`。`--archive` 同时生成本机架构的本地签名 ZIP。用 `ASSETCRATE_SIGN_IDENTITY` 选择本机的签名身份。
 
-应用按 AssetCrate、dev-asset-vault、Electron 的顺序查找 Application Support 中的索引。用 `⌘O` 打开其他索引，`⌘N` 新建素材库，`⌘R` 重读，`⌘,` 打开设置。从旧桌面版迁移时，先退出使用同一索引的旧进程。
+应用按 AssetCrate、dev-asset-vault、Electron 的顺序查找 Application Support 中的索引，兼容旧版素材库。用 `⌘O` 打开其他索引，`⌘N` 新建素材库，`⌘R` 重读，`⌘,` 打开设置。
 
 ## 工程同步与灾难恢复
 
-在项目或分类的右键菜单选择「同步已采纳素材到工程…」。选择 Unity、Godot、Xcode 或 Web 工程中的目标目录，按需排除共享素材或生成 JSON、TypeScript、Swift 资源清单。同步保留项目与分类目录层级，用编号解决同名冲突，并在重复同步时复用字节相同的文件。生成的清单使用相对于所选目标目录的路径。
+在项目或分类的右键菜单选择「同步已采纳素材到工程…」。选择 Unity、Godot、Xcode 或 Web 工程中的目标目录，按需生成 JSON、TypeScript、Swift 资源清单。同步保留项目与分类目录层级，用编号解决同名冲突，并在重复同步时复用字节相同的文件。生成的清单使用相对于所选目标目录的路径。
 
 | 位置 | 内容 |
 | --- | --- |
@@ -79,7 +79,7 @@ export ASSETCRATE_API_TOKEN="$(openssl rand -hex 32)"
 npm --prefix mcp run api
 ```
 
-每个请求都需要 `Authorization: Bearer <token>`。查询沿用原先的 `/api/health`、`/api/assets`、`/api/assets/:id`，列表仍返回 `assets`、`total`、`limit` 和 `offset`。原有筛选参数继续可用，也可以传入 `projectId`、`categoryId`、`includeSubcategories`、`shared`、`format` 和可重复的 `tag`。使用 `filePath` 或 `previewPath` 获取可用的本地路径。
+每个请求都需要 `Authorization: Bearer <token>`。查询沿用原先的 `/api/health`、`/api/assets`、`/api/assets/:id`，列表仍返回 `assets`、`total`、`limit` 和 `offset`。查询支持 `q`、`status`、`favorite`、`minRating`、`projectId`、`categoryId`、`includeSubcategories`、`format` 和可重复的 `tag`。使用 `filePath` 或 `previewPath` 获取可用的本地路径。
 
 从旧 HTTP 写入工作流迁移时，`PATCH /api/assets/:id` 的标注请求会返回 `202` 和批次 ID。原生 App 审批后，按响应的 `Location` 向 `POST /api/changes/:id/apply` 提交。撤销在原生 App 审批后向 `POST /api/changes/:id/undo` 提交。旧 `DELETE` 调用收到 `405`，删除工作流由原生 App 的废纸篓确认处理。
 

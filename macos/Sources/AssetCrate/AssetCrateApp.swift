@@ -11,12 +11,13 @@ struct AssetCrateApp: App {
     var body: some Scene {
         Window("AssetCrate", id: "workspace") {
             WorkspaceView(workspace: workspace)
-                .frame(minWidth: 900, minHeight: 520)
+                .frame(minWidth: 900, minHeight: 560)
                 .task { await workspace.openDefault() }
                 .sheet(isPresented: $showingAgentReview) {
                     if let index = workspace.snapshot?.indexURL { AgentReviewSheet(index: index) }
                 }
         }
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 868)
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -30,9 +31,12 @@ struct AssetCrateApp: App {
                 Divider()
                 Button("复制导入…") { workspace.chooseImport(.copy) }
                     .keyboardShortcut("i")
-                    .disabled(workspace.snapshot == nil || workspace.loading)
+                    .disabled(!workspace.canImport)
+                Button("从剪贴板导入", action: workspace.importFromClipboard)
+                    .keyboardShortcut("v", modifiers: [.command, .shift])
+                    .disabled(!workspace.canImport)
                 Button("移入托管库…") { workspace.chooseImport(.move) }
-                    .disabled(workspace.snapshot == nil || workspace.loading)
+                    .disabled(!workspace.canImport)
                 Divider()
                 Button("Agent 提案与撤销…") { showingAgentReview = true }
                     .disabled(workspace.snapshot == nil || workspace.loading)
@@ -58,10 +62,11 @@ final class Workspace: ObservableObject {
     @Published var selection: Set<String> = []
     private var attemptedDefault = false
     private var request: UUID?
-    private var confirmedWriters: Set<URL> = []
+    private var pendingEdits: Task<Void, Never>?
     private let savedIndexKey = "lastLibraryIndex"
 
     var matchingAssets: [LibraryAsset] { snapshot?.matching(scope, query: query) ?? [] }
+    var canImport: Bool { !loading && acceptsImport(into: scope) }
 
     struct Feedback: Identifiable {
         let id = UUID()
@@ -101,6 +106,7 @@ final class Workspace: ObservableObject {
         feedback = nil
         loading = true
         Task {
+            await pendingEdits?.value
             do {
                 let index = try await Task.detached { try LibraryStore.create(in: directory) }.value
                 await open(index, remember: true)
@@ -117,7 +123,7 @@ final class Workspace: ObservableObject {
     }
 
     func refreshPortableMetadata() {
-        perform("无法刷新旁置元数据", write: true, reload: false) { index in
+        perform("无法刷新旁置元数据", reload: false) { index in
             try LibraryStore.refreshPortableMetadata(in: index)
         } completed: { [weak self] result in
             self?.presentPortable(result, title: "旁置元数据已刷新")
@@ -142,6 +148,7 @@ final class Workspace: ObservableObject {
         loading = true
         feedback = nil
         Task {
+            await pendingEdits?.value
             do {
                 let result = try await Task.detached(priority: .userInitiated) {
                     try LibraryStore.rebuildIndex(from: vault, to: destination)
@@ -162,7 +169,7 @@ final class Workspace: ObservableObject {
     }
 
     func chooseImport(_ mode: ImportMode) {
-        guard !loading, snapshot != nil else { return }
+        guard canImport else { return }
         let panel = NSOpenPanel()
         panel.message = "选择素材文件或文件夹。"
         panel.canChooseDirectories = true
@@ -173,14 +180,69 @@ final class Workspace: ObservableObject {
     }
 
     func importFiles(_ sources: [URL], mode: ImportMode, into destination: LibraryScope? = nil) {
-        guard !sources.isEmpty, !loading, let index = snapshot?.indexURL else { return }
-        guard confirmWrite(index, moving: mode == .move) else { return }
         let target = destination ?? scope
+        guard !sources.isEmpty, !loading, acceptsImport(into: target) else { return }
+        guard mode != .move || confirmMoveImport() else { return }
+        runImport(into: target) { index in
+            try LibraryStore.importFiles(sources, into: index, mode: mode, scope: target)
+        }
+    }
+
+    func importFromClipboard() {
+        guard canImport else { return }
+        let clipboard = NSPasteboard.general
+        let supported = Set(AssetMedia.importTypes)
+        let urls = (clipboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
+            .filter { url in
+                var directory = ObjCBool(false)
+                guard url.isFileURL, FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) else { return false }
+                return directory.boolValue || (UTType(filenameExtension: url.pathExtension.lowercased()).map(supported.contains) ?? false)
+            }
+        if !urls.isEmpty {
+            importFiles(urls, mode: .copy)
+            return
+        }
+        guard let image = clipboardImage(clipboard) else {
+            feedback = Feedback(title: "无法从剪贴板导入", message: "剪贴板中没有可导入的图片、文件或文件夹。")
+            return
+        }
+        let target = scope
+        runImport(into: target) { index in
+            let manager = FileManager.default
+            let directory = manager.temporaryDirectory.appendingPathComponent("assetcrate-clipboard-\(UUID())", isDirectory: true)
+            try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { try? manager.removeItem(at: directory) }
+            let source = directory.appendingPathComponent("剪贴板图片").appendingPathExtension(image.format)
+            try image.data.write(to: source)
+            return try LibraryStore.importFiles([source], into: index, mode: .copy, scope: target)
+        }
+    }
+
+    private func clipboardImage(_ clipboard: NSPasteboard) -> (data: Data, format: String)? {
+        for (type, format) in [(UTType.png, "png"), (.jpeg, "jpg"), (.gif, "gif"), (.webP, "webp")] {
+            if let data = clipboard.data(forType: .init(type.identifier)), !data.isEmpty {
+                return (data, format)
+            }
+        }
+        guard let image = NSImage(pasteboard: clipboard), let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
+        return (png, "png")
+    }
+
+    private func acceptsImport(into target: LibraryScope) -> Bool {
+        guard let snapshot else { return false }
+        guard let project = target.projectID else { return true }
+        return snapshot.projects.contains { $0.id == project && !$0.archived }
+    }
+
+    private func runImport(into target: LibraryScope, operation: @escaping @Sendable (URL) throws -> ImportResult) {
+        guard !loading, acceptsImport(into: target), let index = snapshot?.indexURL else { return }
         loading = true
         Task {
+            await pendingEdits?.value
             do {
                 let result = try await Task.detached(priority: .userInitiated) {
-                    try LibraryStore.importFiles(sources, into: index, mode: mode, scope: target)
+                    try operation(index)
                 }.value
                 await open(index)
                 if feedback == nil {
@@ -195,26 +257,23 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func confirmWrite(_ index: URL, moving: Bool = false) -> Bool {
-        guard !confirmedWriters.contains(index) || moving else { return true }
+    private func confirmMoveImport() -> Bool {
         let confirmation = NSAlert()
-        confirmation.messageText = moving ? "移入托管库" : "使用原生版写入素材库"
-        confirmation.informativeText = "请先完全退出使用该库的旧版 Electron。新版本会自动互斥。"
-        if moving { confirmation.informativeText += "\n导入成功后，源文件会移到废纸篓。" }
-        confirmation.addButton(withTitle: "继续")
+        confirmation.messageText = "移入托管库？"
+        confirmation.informativeText = "导入成功后，应用会尝试将源文件移到废纸篓。"
+        confirmation.addButton(withTitle: "移入")
         confirmation.addButton(withTitle: "取消")
-        guard confirmation.runModal() == .alertFirstButtonReturn else { return false }
-        confirmedWriters.insert(index)
-        return true
+        return confirmation.runModal() == .alertFirstButtonReturn
     }
 
-    func perform<T: Sendable>(_ title: String, write: Bool = true, reload: Bool = true,
+    func perform<T: Sendable>(_ title: String, reload: Bool = true,
                               operation: @escaping @Sendable (URL) throws -> T,
                               completed: @escaping (T) -> Void = { _ in }) {
-        guard !loading, let index = snapshot?.indexURL, !write || confirmWrite(index) else { return }
+        guard !loading, let index = snapshot?.indexURL else { return }
         feedback = nil
         loading = true
         Task {
+            await pendingEdits?.value
             do {
                 let result = try await Task.detached(priority: .userInitiated) { try operation(index) }.value
                 if reload { await open(index) }
@@ -232,21 +291,37 @@ final class Workspace: ObservableObject {
         perform("无法保存项目") { index in
             try LibraryStore.changeProject(change, in: index)
         } completed: { [weak self] destination in
-            if navigate, let destination { self?.scope = destination }
+            guard let self else { return }
+            if case .archive(let id, true) = change, self.scope.projectID == id {
+                self.scope = .all
+            } else if navigate, let destination {
+                self.scope = destination
+            }
         }
     }
 
-    func edit(_ changes: [AssetChange], ids: Set<String>) {
-        guard !ids.isEmpty else { return }
-        perform("无法保存素材") { index in
-            try LibraryStore.changeAssets(changes, ids: ids, in: index)
+    func edit(_ changes: [AssetChange], ids: Set<String>, completed: @escaping () -> Void = {}) {
+        guard !ids.isEmpty, !loading, let index = snapshot?.indexURL else { return }
+        let previousEdit = pendingEdits
+        pendingEdits = Task {
+            await previousEdit?.value
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try LibraryStore.changeAssets(changes, ids: ids, in: index)
+                    return try LibraryStore.open(index)
+                }.value
+                applySnapshot(result)
+                completed()
+            } catch {
+                feedback = Feedback(title: "无法保存素材", message: error.localizedDescription)
+            }
         }
     }
 
-    func export(_ ids: Set<String>?, scope: LibraryScope, includeShared: Bool = true) {
+    func export(_ ids: Set<String>?, scope: LibraryScope) {
         guard !loading, let destination = chooseDirectory("请选择导出目录。") else { return }
-        perform("无法导出素材", write: false, reload: false) { index in
-            try LibraryStore.exportAssets(ids, scope: scope, includeShared: includeShared, in: index, to: destination)
+        perform("无法导出素材", reload: false) { index in
+            try LibraryStore.exportAssets(ids, scope: scope, in: index, to: destination)
         } completed: { [weak self] result in
             self?.present(result, verb: "导出", reveal: result.completed > 0 ? destination : nil)
         }
@@ -259,26 +334,18 @@ final class Workspace: ObservableObject {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
-        let options = NSStackView()
-        options.orientation = .vertical
-        options.alignment = .leading
-        options.spacing = 8
-        let shared = NSButton(checkboxWithTitle: "包含共享素材", target: nil, action: nil)
-        shared.state = .on
-        options.addArrangedSubview(shared)
         let formats: [ResourceManifestFormat] = [.json, .typescript, .swift]
         let manifest = NSPopUpButton()
         manifest.addItems(withTitles: ["不生成资源清单", "JSON 资源清单", "TypeScript 资源清单", "Swift 资源清单"])
-        options.addArrangedSubview(manifest)
-        panel.accessoryView = options
+        manifest.sizeToFit()
+        panel.accessoryView = manifest
         panel.isAccessoryViewDisclosed = true
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         let category: String?
         if case .category(_, let id) = scope { category = id } else { category = nil }
         let format = manifest.indexOfSelectedItem > 0 ? formats[manifest.indexOfSelectedItem - 1] : nil
-        let request = ProjectSyncRequest(projectId: project, categoryId: category, destination: destination.path,
-                                         includeShared: shared.state == .on, manifest: format)
-        perform("无法同步素材", write: false, reload: false) { index in
+        let request = ProjectSyncRequest(projectId: project, categoryId: category, destination: destination.path, manifest: format)
+        perform("无法同步素材", reload: false) { index in
             try LibraryStore.syncProject(request, in: index)
         } completed: { [weak self] result in
             let summary = "已复制 \(result.copied) 项，复用 \(result.reused) 项，失败 \(result.problems.count) 项。"
@@ -317,7 +384,7 @@ final class Workspace: ObservableObject {
     }
 
     func locateLegacyOriginal(_ asset: LibraryAsset) {
-        perform("无法定位原图", write: false, reload: false) { index in
+        perform("无法定位原图", reload: false) { index in
             try LibraryStore.locateLegacyOriginal(asset.id, in: index)
         } completed: { [weak self] original in
             if let original { NSWorkspace.shared.activateFileViewerSelecting([original]) }
@@ -353,6 +420,18 @@ final class Workspace: ObservableObject {
         }
     }
 
+    func deleteArchivedProject(_ project: LibraryProject) {
+        perform("无法删除归档项目") { index in
+            try LibraryStore.deleteArchivedProject(project.id, in: index)
+        } completed: { [weak self] result in
+            guard let self, !result.problems.isEmpty else { return }
+            let summary = "已移除 \(result.completed) 项独有素材。"
+            let title = self.snapshot?.projects.contains { $0.id == project.id } == true
+                ? "归档项目未删完，可以重试" : "归档项目已删除，部分文件需要清理"
+            self.feedback = Feedback(title: title, message: ([summary] + result.problems.prefix(5)).joined(separator: "\n"))
+        }
+    }
+
     func present(_ result: DeliveryResult, verb: String, reveal: URL? = nil) {
         let details = (["已\(verb) \(result.completed) 项，\(result.problems.count) 条问题。"]
                        + result.problems.prefix(5)).joined(separator: "\n")
@@ -379,29 +458,36 @@ final class Workspace: ObservableObject {
         loading = true
         feedback = nil
         defer { if request == id { loading = false } }
+        await pendingEdits?.value
         do {
             let result = try await Task.detached(priority: .userInitiated) {
                 try LibraryStore.open(index)
             }.value
             guard request == id else { return }
-            let switching = snapshot?.indexURL != result.indexURL
-            if switching {
-                scope = .all
-                query = ""
-                selection = Set(result.assets.prefix(1).map(\.id))
-            }
-            if switching || refreshImages || snapshot?.vaultURL != result.vaultURL { loader = ImageLoader() }
-            selection.formIntersection(result.assets.lazy.map(\.id))
-            if let project = scope.projectID, !result.projects.contains(where: { $0.id == project }) { scope = .all }
-            if case .category(let project, let category) = scope,
-               !result.categories.contains(where: { $0.id == category && $0.projectID == project }) {
-                scope = .project(project)
-            }
-            snapshot = result
+            applySnapshot(result, refreshImages: refreshImages)
             if remember { UserDefaults.standard.set(result.indexURL.path, forKey: savedIndexKey) }
         } catch {
             guard request == id else { return }
             feedback = Feedback(title: "无法打开素材库", message: error.localizedDescription)
         }
+    }
+
+    private func applySnapshot(_ result: LibrarySnapshot, refreshImages: Bool = false) {
+        let switching = snapshot?.indexURL != result.indexURL
+        if switching {
+            scope = .all
+            query = ""
+            selection = Set(result.assets.prefix(1).map(\.id))
+        } else if !selection.isEmpty {
+            let remaining = selection.intersection(result.assets.lazy.map(\.id))
+            if remaining != selection { selection = remaining }
+        }
+        if switching || refreshImages || snapshot?.vaultURL != result.vaultURL { loader = ImageLoader() }
+        if let project = scope.projectID, !result.projects.contains(where: { $0.id == project }) { scope = .all }
+        if case .category(let project, let category) = scope,
+           !result.categories.contains(where: { $0.id == category && $0.projectID == project }) {
+            scope = .project(project)
+        }
+        snapshot = result
     }
 }

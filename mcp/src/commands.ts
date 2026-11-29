@@ -9,7 +9,6 @@ import { identifier, reviewStatus } from './queries.js';
 const tags = z.array(z.string().trim().min(1).max(100)).max(100);
 export const metadataPatch = z.strictObject({
   reviewStatus: reviewStatus.optional(),
-  shared: z.boolean().optional(),
   favorite: z.boolean().optional(),
   rating: z.number().int().min(0).max(5).optional(),
   notes: z.string().max(5000).optional(),
@@ -30,7 +29,6 @@ export const syncInput = z.strictObject({
   projectId: identifier,
   categoryId: identifier.optional(),
   destination: z.string().startsWith('/').max(4096),
-  includeShared: z.boolean().default(true),
   manifest: z.enum(['json', 'typescript', 'swift']).optional(),
 });
 

@@ -149,7 +149,6 @@ struct ProjectAssignment: View {
                     Picker("范围", selection: $filter) {
                         Text("全部").tag(LibraryScope.all)
                         Text("未归类").tag(LibraryScope.unassigned)
-                        Text("共享素材").tag(LibraryScope.shared)
                     }.labelsHidden()
                     Picker("标签", selection: $selectedTag) {
                         Text("所有标签").tag(String?.none)

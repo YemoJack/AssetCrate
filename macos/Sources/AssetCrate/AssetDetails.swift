@@ -9,79 +9,67 @@ struct AssetInspector: View {
     @ObservedObject var workspace: Workspace
     let onPreview: () -> Void
     let onAssign: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @State private var image: CGImage?
     @State private var original: URL?
-    @State private var tags = ""
+    @State private var tagDraft = ""
+    @State private var addingTags = false
+    @FocusState private var tagEntryFocused: Bool
     @State private var notes = ""
     @State private var copying = false
 
+    private var fieldSurface: Color {
+        colorScheme == .dark ? Color.white.opacity(0.06) : Color.white
+    }
+
+    private var borderStroke: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08)
+    }
+
+    private var previewSurface: Color {
+        colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)
+    }
+
+    private var specLine: String {
+        var parts: [String] = []
+        parts.append(AssetMedia.formatLabels[asset.mimeType] ?? asset.mimeType.uppercased())
+        if asset.mediaKind == .image && asset.width > 0 && asset.height > 0 {
+            parts.append("\(asset.width) × \(asset.height)")
+        }
+        if let duration = asset.durationMS {
+            parts.append(playbackTime(Double(duration) / 1000))
+        }
+        parts.append(ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file))
+        return parts.joined(separator: " · ")
+    }
+
+    private var tagsToAdd: [String] {
+        var existing = Set(asset.tags)
+        return tagDraft.components(separatedBy: CharacterSet(charactersIn: ",，、").union(.newlines))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && existing.insert($0).inserted }
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 15) {
-                Button(action: onPreview) {
-                    Group {
-                        if let image {
-                            Image(decorative: image, scale: 1).resizable().scaledToFit()
-                        } else {
-                            Image(systemName: asset.mediaKind.symbol).foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 170)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("预览 \(asset.name)")
-                .disabled(original == nil)
-                Text(asset.name).font(.headline).textSelection(.enabled)
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-                    if asset.mediaKind == .image { field("尺寸", "\(asset.width) × \(asset.height)") }
-                    if let duration = asset.durationMS { field("时长", playbackTime(Double(duration) / 1000)) }
-                    field("大小", ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file))
-                    field("格式", asset.mimeType)
-                }
-                .font(.callout)
+            VStack(alignment: .leading, spacing: 18) {
+                previewCard
+                headerSummary
+                actionRow
+                reviewSection
+                tagsSection
+                membershipsSection
+                notesSection
                 if let generation = asset.generation {
-                    DisclosureGroup("AI 生图参数") {
-                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-                            if let model = generation.model { field("Model", model) }
-                            if let seed = generation.seed { field("Seed", seed) }
-                            if let sampler = generation.sampler { field("Sampler", sampler) }
-                            if let steps = generation.steps { field("Steps", steps) }
-                            if let prompt = generation.prompt { field("Prompt", prompt) }
-                            if let negative = generation.negativePrompt { field("Negative", negative) }
-                        }
-                        .font(.callout)
-                        .padding(.vertical, 6)
-                    }
+                    generationSection(generation)
                 }
-                metadata
-                memberships
-                if let original {
-                    Menu("文件操作") {
-                        if asset.mediaKind == .image {
-                            Button("复制透明 PNG") { copyPNG(original) }.disabled(copying)
-                        }
-                        Button("复制绝对路径") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(original.path, forType: .string)
-                        }
-                        Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([original]) }
-                        Button("导出…") { workspace.export([asset.id], scope: .all) }
-                        Button("移到废纸篓…", role: .destructive) { workspace.delete([asset.id]) }
-                    }
-                } else {
-                    Text("原图不可用").font(.callout).foregroundStyle(.secondary)
-                }
-                if asset.storageMode == "legacy_external" {
-                    HStack {
-                        if original == nil { Button("定位旧原图") { workspace.locateLegacyOriginal(asset) } }
-                        Button("重新关联…") { workspace.relinkLegacyOriginal(asset) }
-                    }
-                    .disabled(workspace.loading)
+                if original == nil || asset.storageMode == "legacy_external" {
+                    legacyStatusSection
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 20)
         }
         .task(id: SourceKey(path: asset.path, loader: ObjectIdentifier(loader))) {
             let url = await Task.detached { snapshot.originalURL(for: asset) }.value
@@ -91,9 +79,8 @@ struct AssetInspector: View {
                 image = thumbnail
             }
         }
-        .onAppear { resetText() }
-        .onChange(of: asset.tags) { resetText() }
-        .onChange(of: asset.notes) { resetText() }
+        .onAppear { notes = asset.notes }
+        .onChange(of: asset.notes) { notes = asset.notes }
     }
 
     private struct SourceKey: Hashable {
@@ -101,75 +88,407 @@ struct AssetInspector: View {
         let loader: ObjectIdentifier
     }
 
-    private var metadata: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Toggle("收藏", isOn: Binding(get: { asset.favorite }, set: { edit(.favorite($0)) }))
-            Toggle("共享素材", isOn: Binding(get: { asset.shared }, set: { edit(.shared($0)) }))
-            Picker("审核", selection: Binding(get: { AssetReview(rawValue: asset.reviewStatus) ?? .inbox },
-                                              set: { edit(.review($0)) })) {
-                ForEach(AssetReview.allCases) { Text($0.label).tag($0) }
+    private var previewCard: some View {
+        Button(action: onPreview) {
+            ZStack {
+                if asset.mediaKind == .image && (asset.mimeType == "image/png" || asset.mimeType == "image/webp" || asset.mimeType == "image/svg+xml") {
+                    PreviewBackground.checkerboard.surface
+                } else {
+                    previewSurface
+                }
+                if let image {
+                    Image(decorative: image, scale: 1)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(6)
+                } else {
+                    Image(systemName: asset.mediaKind.symbol)
+                        .font(.system(size: 28))
+                        .foregroundStyle(.secondary)
+                }
             }
-            HStack {
-                Text("评分")
+            .frame(maxWidth: .infinity)
+            .frame(height: 196)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(borderStroke, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("预览 \(asset.name)")
+        .help("点击打开大图预览")
+        .disabled(original == nil)
+    }
+
+    private var headerSummary: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(asset.name)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .textSelection(.enabled)
+            Text(specLine)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .textSelection(.enabled)
+        }
+    }
+
+    private var actionRow: some View {
+        HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 ForEach(1...5, id: \.self) { score in
                     Button {
                         edit(.rating(asset.rating == score ? 0 : score))
                     } label: {
                         Image(systemName: score <= asset.rating ? "star.fill" : "star")
+                            .font(.system(size: 13))
+                            .foregroundStyle(score <= asset.rating ? Color.accentColor : Color.secondary.opacity(0.55))
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
                     .accessibilityLabel("\(score) 星")
                 }
             }
-            TextField("标签，使用逗号分隔", text: $tags)
-            TextField("备注", text: $notes, axis: .vertical).lineLimit(2...5)
-            Button("保存标签和备注") {
-                let values = tags.components(separatedBy: CharacterSet(charactersIn: ",，、"))
-                workspace.edit([.tags(values), .notes(notes)], ids: [asset.id])
-            }
-            .disabled(tags == asset.tags.joined(separator: "，") && notes == asset.notes)
-        }
-        .disabled(workspace.loading)
-    }
+            .disabled(workspace.loading)
 
-    private var memberships: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("项目归属").font(.headline)
-                Spacer()
-                Button(action: onAssign) { Image(systemName: "plus") }
-                    .accessibilityLabel("编辑项目归属")
-                    .disabled(workspace.loading)
-            }
-            ForEach(snapshot.memberships.filter { $0.assetID == asset.id }, id: \.projectID) { membership in
-                if let project = snapshot.projects.first(where: { $0.id == membership.projectID }) {
-                    let category = snapshot.categories.first { $0.id == membership.categoryID && $0.projectID == project.id }
-                    let path = category.map(snapshot.categoryPath) ?? "未分类"
-                    HStack(spacing: 8) {
-                        Button("\(project.name) / \(path)") {
-                            workspace.scope = membership.categoryID.map { .category(project.id, $0) }
-                                ?? .uncategorized(project.id)
-                        }
-                        .lineLimit(1)
-                        Button {
-                            workspace.change(.unassign(assets: [asset.id], project: project.id))
-                        } label: { Image(systemName: "xmark") }
-                        .accessibilityLabel("从 \(project.name) 移除")
-                        .disabled(workspace.loading || project.archived)
+            Spacer()
+
+            HStack(spacing: 6) {
+                Button {
+                    edit(.favorite(!asset.favorite))
+                } label: {
+                    Image(systemName: asset.favorite ? "heart.fill" : "heart")
+                        .font(.system(size: 13))
+                        .foregroundStyle(asset.favorite ? Color.pink : Color.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(asset.favorite ? "取消收藏" : "加入收藏")
+                .accessibilityLabel(asset.favorite ? "取消收藏" : "收藏")
+                .disabled(workspace.loading)
+
+                if let original {
+                    Button {
+                        workspace.export([asset.id], scope: .all)
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.borderless)
-                    .padding(.horizontal, 8).padding(.vertical, 5)
-                    .background(.quaternary, in: Capsule())
+                    .buttonStyle(.plain)
+                    .help("导出素材")
+                    .accessibilityLabel("导出")
+
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([original])
+                    } label: {
+                        Image(systemName: "folder")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("在 Finder 中显示")
+                    .accessibilityLabel("在 Finder 中显示")
+
+                    Menu {
+                        if asset.mediaKind == .image {
+                            Button("复制透明 PNG") { copyPNG(original) }.disabled(copying)
+                        }
+                        Button("复制绝对路径") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(original.path, forType: .string)
+                        }
+                        Button("在 Finder 中显示") {
+                            NSWorkspace.shared.activateFileViewerSelecting([original])
+                        }
+                        Button("导出…") { workspace.export([asset.id], scope: .all) }
+                        Divider()
+                        Button("移到废纸篓…", role: .destructive) { workspace.delete([asset.id]) }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("更多文件操作")
+                    .accessibilityLabel("更多文件操作")
                 }
             }
         }
+    }
+
+    private var reviewSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionTitle("审核状态")
+            Picker("审核状态", selection: Binding(
+                get: { AssetReview(rawValue: asset.reviewStatus) ?? .inbox },
+                set: { edit(.review($0)) }
+            )) {
+                ForEach(AssetReview.allCases) { review in
+                    Text(review.label).tag(review)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .disabled(workspace.loading)
+        }
+    }
+
+    private var tagsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle("标签")
+                Spacer()
+                Button {
+                    tagDraft = ""
+                    addingTags = true
+                } label: {
+                    Label("添加标签", systemImage: "plus").labelStyle(.iconOnly)
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 22, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("添加标签")
+                .accessibilityLabel("添加标签")
+                .disabled(workspace.loading)
+                .popover(isPresented: $addingTags, arrowEdge: .trailing) { tagEntry }
+            }
+            if !asset.tags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(asset.tags, id: \.self) { tag in
+                            HStack(spacing: 4) {
+                                Text(tag)
+                                    .font(.system(size: 11.5))
+                                    .lineLimit(1)
+                                Button {
+                                    edit(.removeTag(tag))
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("移除标签 \(tag)")
+                                .disabled(workspace.loading)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(colorScheme == .dark ? 0.1 : 0.06),
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var tagEntry: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("标签名，多个用逗号分隔", text: $tagDraft)
+                .textFieldStyle(.roundedBorder)
+                .focused($tagEntryFocused)
+                .onSubmit(addTags)
+                .disabled(workspace.loading)
+            HStack {
+                Spacer()
+                Button("取消") { addingTags = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("添加", action: addTags)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(tagsToAdd.isEmpty || workspace.loading)
+            }
+        }
+        .padding(12)
+        .frame(width: 242)
+        .defaultFocus($tagEntryFocused, true)
+    }
+
+    private var membershipsSection: some View {
+        let items = snapshot.memberships.filter { $0.assetID == asset.id }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle("项目归属")
+                Spacer()
+                Button(action: onAssign) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("编辑项目归属")
+                .accessibilityLabel("编辑项目归属")
+                .disabled(workspace.loading)
+            }
+            if items.isEmpty {
+                Button(action: onAssign) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 12))
+                        Text("归属到项目或分类…")
+                            .font(.system(size: 12))
+                    }
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(borderStroke, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(workspace.loading)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(items, id: \.projectID) { membership in
+                        if let project = snapshot.projects.first(where: { $0.id == membership.projectID }) {
+                            let category = snapshot.categories.first { $0.id == membership.categoryID && $0.projectID == project.id }
+                            let path = category.map(snapshot.categoryPath) ?? "未分类"
+                            HStack(spacing: 6) {
+                                Button {
+                                    workspace.scope = membership.categoryID.map { .category(project.id, $0) }
+                                        ?? .uncategorized(project.id)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "folder")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                        Text("\(project.name) / \(path)")
+                                            .font(.system(size: 12))
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                Spacer(minLength: 4)
+                                Button {
+                                    workspace.change(.unassign(assets: [asset.id], project: project.id))
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("从 \(project.name) 移除")
+                                .disabled(workspace.loading || project.archived)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(borderStroke, lineWidth: 1)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var notesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle("备注")
+                Spacer()
+                if notes != asset.notes {
+                    Button("保存备注") { edit(.notes(notes)) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .disabled(workspace.loading)
+                }
+            }
+            TextField("添加备注…", text: $notes, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .lineLimit(3...6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(borderStroke, lineWidth: 1)
+                )
+                .disabled(workspace.loading)
+        }
+    }
+
+    private func generationSection(_ generation: ImageGenerationMetadata) -> some View {
+        DisclosureGroup {
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
+                if let model = generation.model { field("Model", model) }
+                if let seed = generation.seed { field("Seed", seed) }
+                if let sampler = generation.sampler { field("Sampler", sampler) }
+                if let steps = generation.steps { field("Steps", steps) }
+                if let prompt = generation.prompt { field("Prompt", prompt) }
+                if let negative = generation.negativePrompt { field("Negative", negative) }
+            }
+            .font(.system(size: 12))
+            .padding(.top, 8)
+        } label: {
+            Text("AI 生图参数")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(borderStroke, lineWidth: 1)
+        )
+    }
+
+    private var legacyStatusSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if original == nil {
+                Label("原图不可用", systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            if asset.storageMode == "legacy_external" {
+                HStack(spacing: 8) {
+                    if original == nil {
+                        Button("定位旧原图") { workspace.locateLegacyOriginal(asset) }
+                    }
+                    Button("重新关联…") { workspace.relinkLegacyOriginal(asset) }
+                }
+                .controlSize(.small)
+                .disabled(workspace.loading)
+            }
+        }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
     }
 
     private func edit(_ change: AssetChange) { workspace.edit([change], ids: [asset.id]) }
 
-    private func resetText() {
-        tags = asset.tags.joined(separator: "，")
-        notes = asset.notes
+    private func addTags() {
+        let additions = tagsToAdd
+        guard !additions.isEmpty, !workspace.loading else { return }
+        workspace.edit([.addTags(additions)], ids: [asset.id]) {
+            addingTags = false
+            tagDraft = ""
+        }
     }
 
     private func copyPNG(_ original: URL) {

@@ -29,7 +29,6 @@ type AssetRow = {
   rating: number;
   review_status: string;
   favorite: number;
-  shared: number;
   notes: string;
   tags_json: string;
   storage_mode: string;
@@ -160,7 +159,6 @@ class LibraryReader {
     return `a.id, a.name, a.file_path, a.thumbnail_path, a.mime_type, a.width, a.height, a.size, a.imported_at,
       a.rating, a.review_status, a.favorite, a.notes, a.tags_json,
       ${this.field('storage_mode', "'legacy_external'")} AS storage_mode,
-      ${this.field('shared', '0')} AS shared,
       ${this.field('sha256', 'NULL')} AS sha256,
       ${this.field('file_identity', 'NULL')} AS file_identity,
       ${this.field('original_source_path', 'NULL')} AS original_source_path,
@@ -203,7 +201,6 @@ class LibraryReader {
       reviewStatus: asset.review_status,
       rating: asset.rating,
       favorite: Boolean(asset.favorite),
-      shared: Boolean(asset.shared),
       notes: asset.notes,
       tags: tags(asset.tags_json),
       importedAt: asset.imported_at,
@@ -247,7 +244,6 @@ class LibraryReader {
     }
 
     for (const [column, value] of [
-      [this.field('shared', '0'), filters.shared],
       ['a.favorite', filters.favorite],
       ['a.review_status', filters.reviewStatus],
       ['a.mime_type', filters.mimeType],

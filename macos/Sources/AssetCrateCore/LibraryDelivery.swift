@@ -8,7 +8,7 @@ public struct DeliveryResult: Sendable {
 }
 
 extension LibraryStore {
-    public static func exportAssets(_ ids: Set<String>?, scope: LibraryScope = .all, includeShared: Bool = true,
+    public static func exportAssets(_ ids: Set<String>?, scope: LibraryScope = .all,
                                     in location: URL, to destination: URL) throws -> DeliveryResult {
         let library = try open(location)
         guard let root = canonicalFileURL(destination),
@@ -22,7 +22,7 @@ extension LibraryStore {
             library.memberships.filter { $0.projectID == project?.id }.map { ($0.assetID, $0) },
             uniquingKeysWith: { first, _ in first })
         let assets = library.matching(scope, query: "").filter {
-            (ids?.contains($0.id) ?? true) && (includeShared || !$0.shared)
+            ids?.contains($0.id) ?? true
         }
         guard !assets.isEmpty else { throw MutationError.noExport }
         var result = DeliveryResult()
@@ -55,51 +55,101 @@ extension LibraryStore {
             let library = try queue.read { try snapshot(db: $0, index: index) }
             let selected = library.assets.filter { ids.contains($0.id) }
             guard !selected.isEmpty else { throw MutationError.invalidAssets }
-            var result = DeliveryResult()
-            for asset in selected {
-                do {
-                    let original = asset.storageMode == "managed" ? library.originalURL(for: asset) : nil
-                    if asset.storageMode == "managed", original == nil { throw CocoaError(.fileNoSuchFile) }
-                    var verifiedState: FileState?
-                    if let original {
-                        guard let stat = try statIfPresent(original) else { throw CocoaError(.fileNoSuchFile) }
-                        let state = FileState(stat)
-                        let expectedHash = try sha256(original)
-                        let staging = original.deletingLastPathComponent()
-                            .appendingPathComponent(".assetcrate-trash-\(newIdentifier())", isDirectory: true)
-                        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
-                        defer { _ = rmdir(staging.path) }
-                        let staged = staging.appendingPathComponent(original.lastPathComponent)
-                        defer { try? removeStagedFile(staged) }
-                        try FileManager.default.copyItem(at: original, to: staged)
-                        guard try sha256(staged) == expectedHash, try state.matches(original) else {
-                            throw ImportError.sourceChanged
-                        }
-                        // Preserve the indexed original until the verified trash copy has been accepted.
-                        try trash(staged)
-                        verifiedState = state
-                    }
-                    try queue.write { db in
-                        try db.execute(sql: "DELETE FROM assets WHERE id = ?", arguments: [asset.id])
-                    }
-                    result.completed += 1
-                    if let original, let verifiedState {
-                        do {
-                            guard try verifiedState.matches(original) else { throw ImportError.sourceChanged }
-                            try removeStagedFile(original)
-                            try removePortableMetadata(beside: original, assetId: asset.id)
-                            _ = rmdir(original.deletingLastPathComponent().path)
-                        } catch {
-                            result.problems.append("\(asset.name) 已从索引移除，托管副本需要手动清理。\(error.localizedDescription)")
-                        }
-                    }
-                    try removeUnusedThumbnail(for: asset, in: library, queue: queue)
-                } catch {
-                    result.problems.append("\(asset.name) · \(error.localizedDescription)")
+            return deleteAssets(selected, library: library, queue: queue, trash: trash)
+        }
+    }
+
+    public static func deleteArchivedProject(_ project: String, in location: URL) throws -> DeliveryResult {
+        try deleteArchivedProject(project, in: location) { url in
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        }
+    }
+
+    static func deleteArchivedProject(_ project: String, in location: URL,
+                                      trash: (URL) throws -> Void) throws -> DeliveryResult {
+        try withWritableIndex(location) { index, queue in
+            let library = try queue.read { try snapshot(db: $0, index: index) }
+            guard library.projects.contains(where: { $0.id == project && $0.archived }) else {
+                throw MutationError.invalidArchivedProject
+            }
+            let exclusive = library.matching(.project(project), query: "").filter { library.projectCountByAsset[$0.id] == 1 }
+            let result = deleteAssets(exclusive, library: library, queue: queue, trashLegacyOriginals: true, trash: trash)
+            // Keep the project and any failed memberships available for retry.
+            if result.completed == exclusive.count {
+                try queue.write { db in
+                    try db.execute(sql: "DELETE FROM projects WHERE id = ?", arguments: [project])
                 }
             }
             return result
         }
+    }
+
+    private static func deleteAssets(_ selected: [LibraryAsset], library: LibrarySnapshot, queue: DatabaseQueue,
+                                     trashLegacyOriginals: Bool = false, trash: (URL) throws -> Void) -> DeliveryResult {
+        guard !selected.isEmpty else { return DeliveryResult() }
+        let originals = Dictionary(uniqueKeysWithValues: selected.compactMap { asset -> (String, URL)? in
+            guard trashLegacyOriginals || asset.storageMode == "managed", let url = library.originalURL(for: asset)
+            else { return nil }
+            return (asset.id, url)
+        })
+        var retainedPaths: Set<URL> = []
+        if trashLegacyOriginals {
+            let ids = Set(selected.map(\.id))
+            for asset in library.assets where !ids.contains(asset.id) {
+                if let path = absoluteFileURL(asset.path).flatMap(canonicalFileURL) { retainedPaths.insert(path) }
+            }
+        }
+        var trashedPaths: Set<URL> = []
+        var result = DeliveryResult()
+        for asset in selected {
+            do {
+                let managed = asset.storageMode == "managed"
+                let removeOriginal = managed || trashLegacyOriginals
+                let candidate = originals[asset.id]
+                if removeOriginal, candidate == nil { throw CocoaError(.fileNoSuchFile) }
+                let original = candidate.flatMap { retainedPaths.contains($0) || trashedPaths.contains($0) ? nil : $0 }
+                var verifiedState: FileState?
+                if let original {
+                    guard let stat = try statIfPresent(original) else { throw CocoaError(.fileNoSuchFile) }
+                    let state = FileState(stat)
+                    let expectedHash = try sha256(original)
+                    let staging = original.deletingLastPathComponent()
+                        .appendingPathComponent(".assetcrate-trash-\(newIdentifier())", isDirectory: true)
+                    try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+                    defer { _ = rmdir(staging.path) }
+                    let staged = staging.appendingPathComponent(original.lastPathComponent)
+                    defer { try? removeStagedFile(staged) }
+                    try FileManager.default.copyItem(at: original, to: staged)
+                    guard try sha256(staged) == expectedHash, try state.matches(original) else {
+                        throw ImportError.sourceChanged
+                    }
+                    // Preserve the indexed original until the verified trash copy has been accepted.
+                    try trash(staged)
+                    verifiedState = state
+                }
+                try queue.write { db in
+                    try db.execute(sql: "DELETE FROM assets WHERE id = ?", arguments: [asset.id])
+                }
+                result.completed += 1
+                if let original, let verifiedState {
+                    do {
+                        guard try verifiedState.matches(original) else { throw ImportError.sourceChanged }
+                        try removeStagedFile(original)
+                        trashedPaths.insert(original)
+                        if managed {
+                            try removePortableMetadata(beside: original, assetId: asset.id)
+                            _ = rmdir(original.deletingLastPathComponent().path)
+                        }
+                    } catch {
+                        result.problems.append("\(asset.name) 已从索引移除，原文件需要手动清理。\(error.localizedDescription)")
+                    }
+                }
+                try removeUnusedThumbnail(for: asset, in: library, queue: queue)
+            } catch {
+                result.problems.append("\(asset.name) · \(error.localizedDescription)")
+            }
+        }
+        return result
     }
 }
 

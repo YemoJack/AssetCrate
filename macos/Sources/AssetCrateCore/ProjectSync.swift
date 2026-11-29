@@ -11,15 +11,13 @@ public struct ProjectSyncRequest: Codable, Sendable {
     public let projectId: String
     public let categoryId: String?
     public let destination: String
-    public let includeShared: Bool
     public let manifest: ResourceManifestFormat?
 
-    public init(projectId: String, categoryId: String? = nil, destination: String, includeShared: Bool = true,
+    public init(projectId: String, categoryId: String? = nil, destination: String,
                 manifest: ResourceManifestFormat? = nil) {
         self.projectId = projectId
         self.categoryId = categoryId
         self.destination = destination
-        self.includeShared = includeShared
         self.manifest = manifest
     }
 }
@@ -57,7 +55,7 @@ extension LibraryStore {
               !overlaps(projectRoot, library.indexURL) else { throw MutationError.unsafeDirectory }
         let scope: LibraryScope = request.categoryId.map { .category(project.id, $0) } ?? .project(project.id)
         let candidates = library.matching(scope, query: "").filter {
-            $0.reviewStatus == AssetReview.approved.rawValue && (request.includeShared || !$0.shared)
+            $0.reviewStatus == AssetReview.approved.rawValue
         }.sorted { $0.id < $1.id }
         let assignments = Dictionary(uniqueKeysWithValues: library.memberships.filter { $0.projectID == project.id }
             .map { ($0.assetID, $0) })

@@ -15,7 +15,6 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
     public let rating: Int
     public let reviewStatus: String
     public let favorite: Bool
-    public let shared: Bool
     public let tags: [String]
     public let notes: String
     public let storageMode: String
@@ -38,7 +37,6 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
         rating = row["rating"]
         reviewStatus = row["review_status"]
         favorite = row["favorite"]
-        shared = row["shared"]
         notes = row["notes"]
         storageMode = row["storage_mode"]
         durationMS = row["duration_ms"]
@@ -71,7 +69,7 @@ public struct LibraryMembership: Sendable {
 }
 
 public enum LibraryScope: Hashable, Sendable {
-    case all, unassigned, shared, favorites
+    case all, unassigned, favorites
     case project(String), uncategorized(String), category(String, String)
 }
 
@@ -89,7 +87,7 @@ public struct LibrarySnapshot: Sendable {
     public func matching(_ scope: LibraryScope, query: String) -> [LibraryAsset] {
         let allowedIDs: Set<String>?
         switch scope {
-        case .all, .shared, .favorites, .unassigned:
+        case .all, .favorites, .unassigned:
             allowedIDs = nil
         case .project(let projectID):
             allowedIDs = Set(memberships.filter { $0.projectID == projectID }.map(\.assetID))
@@ -114,7 +112,6 @@ public struct LibrarySnapshot: Sendable {
             guard allowedIDs?.contains(asset.id) ?? true else { return false }
             switch scope {
             case .unassigned where assigned.contains(asset.id),
-                 .shared where !asset.shared,
                  .favorites where !asset.favorite:
                 return false
             default:
@@ -228,7 +225,7 @@ public enum LibraryStore {
         guard try db.tableExists("assets") else { throw LibraryError.invalidIndex }
         let columns = Set(try db.columns(in: "assets").map(\.name))
         let optional = [
-            ("file_identity", "NULL"), ("shared", "0"), ("storage_mode", "'legacy_external'"),
+            ("file_identity", "NULL"), ("storage_mode", "'legacy_external'"),
             ("generation_json", "NULL"), ("duration_ms", "NULL"),
         ].map { name, fallback in columns.contains(name) ? name : "\(fallback) AS \(name)" }.joined(separator: ", ")
         let assets = try Row.fetchAll(db, sql: """
@@ -297,8 +294,8 @@ func absoluteFileURL(_ path: String) -> URL? {
     return URL(fileURLWithPath: path)
 }
 
-// Use POSIX paths when they cross the Electron/Swift boundary. Foundation
-// can shorten /private/tmp and /private/var even after resolving symlinks.
+// Use canonical POSIX paths for the shared SQLite index. Foundation can
+// shorten /private/tmp and /private/var even after resolving symlinks.
 func canonicalFileURL(_ url: URL) -> URL? {
     guard url.isFileURL, let resolved = realpath(url.path, nil) else { return nil }
     defer { free(resolved) }

@@ -35,11 +35,13 @@ public enum AssetReview: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 public enum AssetChange: Sendable {
-    case favorite(Bool), shared(Bool), review(AssetReview), rating(Int), notes(String), tags([String])
+    case favorite(Bool), review(AssetReview), rating(Int), notes(String), tags([String])
+    case addTags([String]), removeTag(String)
 }
 
 enum MutationError: LocalizedError {
     case invalidName, duplicateName, invalidCategory, invalidAssets, invalidRating, noExport, unsafeDirectory
+    case invalidArchivedProject
 
     var errorDescription: String? {
         switch self {
@@ -50,6 +52,7 @@ enum MutationError: LocalizedError {
         case .invalidRating: return "评分应在 0 到 5 之间。"
         case .noExport: return "当前范围没有可导出的素材。"
         case .unsafeDirectory: return "目标目录已被文件或链接占用。"
+        case .invalidArchivedProject: return "该项目已恢复或不存在。"
         }
     }
 }
@@ -157,24 +160,47 @@ extension LibraryStore {
                     let (column, value): (String, DatabaseValue)
                     switch change {
                     case .favorite(let on): (column, value) = ("favorite", on.databaseValue)
-                    case .shared(let on): (column, value) = ("shared", on.databaseValue)
                     case .review(let review): (column, value) = ("review_status", review.rawValue.databaseValue)
                     case .rating(let rating):
                         guard (0...5).contains(rating) else { throw MutationError.invalidRating }
                         (column, value) = ("rating", rating.databaseValue)
                     case .notes(let notes): (column, value) = ("notes", notes.databaseValue)
                     case .tags(let tags):
-                        var seen: Set<String> = []
-                        let cleaned = tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                            .filter { !$0.isEmpty && seen.insert($0).inserted }
-                        let json = String(decoding: try JSONEncoder().encode(cleaned), as: UTF8.self)
-                        (column, value) = ("tags_json", json.databaseValue)
+                        (column, value) = ("tags_json", try encodeAssetTags(tags).databaseValue)
+                    case .addTags(let tags):
+                        try modifyAssetTags(ids, db: db) { $0 + tags }
+                        continue
+                    case .removeTag(let tag):
+                        try modifyAssetTags(ids, db: db) { $0.filter { $0 != tag } }
+                        continue
                     }
                     for id in ids {
                         try db.execute(sql: "UPDATE assets SET \(column) = ? WHERE id = ?", arguments: [value, id.databaseValue])
                     }
                 }
             }
+        }
+    }
+}
+
+func normalizedAssetTags(_ tags: [String]) -> [String] {
+    var seen = Set<String>()
+    return tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty && seen.insert($0).inserted }
+}
+
+private func encodeAssetTags(_ tags: [String]) throws -> String {
+    String(decoding: try JSONEncoder().encode(normalizedAssetTags(tags)), as: UTF8.self)
+}
+
+private func modifyAssetTags(_ ids: Set<String>, db: Database, transform: ([String]) -> [String]) throws {
+    for id in ids {
+        let json = try String.fetchOne(db, sql: "SELECT tags_json FROM assets WHERE id = ?", arguments: [id]) ?? "[]"
+        let current = (try? JSONDecoder().decode([String].self, from: Data(json.utf8))) ?? []
+        let updated = normalizedAssetTags(transform(current))
+        if current != updated {
+            let encoded = String(decoding: try JSONEncoder().encode(updated), as: UTF8.self)
+            try db.execute(sql: "UPDATE assets SET tags_json = ? WHERE id = ?", arguments: [encoded, id])
         }
     }
 }

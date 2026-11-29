@@ -16,6 +16,9 @@ struct AssetCollection: NSViewRepresentable {
     let loader: ImageLoader
     let mode: GridMode
     let tileWidth: CGFloat
+    let scope: LibraryScope
+    let panelWidth: CGFloat
+    let reduceMotion: Bool
     @Binding var selection: Set<String>
     let onPreview: (LibraryAsset) -> Void
     let onDelete: () -> Void
@@ -38,15 +41,15 @@ struct AssetCollection: NSViewRepresentable {
         collection.allowsMultipleSelection = true
         collection.isSelectable = true
         collection.delegate = coordinator
-        collection.dataSource = coordinator
+        collection.dataSource = coordinator.dataSource
         collection.setDraggingSourceOperationMask(.copy, forLocal: true)
         collection.setDraggingSourceOperationMask(.copy, forLocal: false)
         collection.onSelectionChanged = { [weak coordinator] in coordinator?.publishSelection() }
         collection.onDelete = { [weak coordinator] in coordinator?.input.onDelete() }
         collection.onRating = { [weak coordinator] in coordinator?.input.onRating($0) }
         collection.onPreview = { [weak coordinator] path in
-            guard let coordinator, coordinator.input.assets.indices.contains(path.item) else { return }
-            coordinator.input.onPreview(coordinator.input.assets[path.item])
+            guard let coordinator, let asset = coordinator.asset(at: path) else { return }
+            coordinator.input.onPreview(asset)
         }
         let doubleClick = NSClickGestureRecognizer(target: collection, action: #selector(CollectionView.previewClickedItem(_:)))
         doubleClick.numberOfClicksRequired = 2
@@ -60,63 +63,170 @@ struct AssetCollection: NSViewRepresentable {
         context.coordinator.update(self, scroll: scroll)
     }
 
-    final class Coordinator: NSObject, NSCollectionViewDataSource, NSCollectionViewDelegateFlowLayout {
+    @MainActor
+    final class Coordinator: NSObject, NSCollectionViewDelegateFlowLayout {
         static let identifier = NSUserInterfaceItemIdentifier("LibraryAsset")
         var input: AssetCollection
         let collection = CollectionView()
         let layout = NSCollectionViewFlowLayout()
+        lazy var dataSource = NSCollectionViewDiffableDataSource<Int, String>(collectionView: collection) {
+            [weak self] collection, path, id in
+            guard let self, let asset = self.assetsByID[id] else { return nil }
+            let item = collection.makeItem(withIdentifier: Self.identifier, for: path) as! AssetItem
+            item.configure(asset, mode: self.input.mode, snapshot: self.input.snapshot, loader: self.input.loader)
+            return item
+        }
+        private var assetsByID: [String: LibraryAsset] = [:]
+        private var pendingSnapshots = 0
         private var applyingSelection = false
         private var loaded = false
         private var draggingOriginal = false
         private var draggingCompatibilityFile = false
+        private var reflowStart: [String: CardGeometry]?
         private let promises = AssetFilePromises()
+
+        private struct CardGeometry {
+            let position: CGPoint
+            let size: CGSize
+
+            init(_ layer: CALayer) {
+                position = layer.position
+                size = CGSize(width: layer.bounds.width * layer.transform.m11,
+                              height: layer.bounds.height * layer.transform.m22)
+            }
+        }
 
         init(_ input: AssetCollection) {
             self.input = input
-            layout.sectionInset = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
-            layout.minimumInteritemSpacing = 10
+            layout.sectionInset = NSEdgeInsets(top: 10, left: 16, bottom: 20, right: 16)
+            layout.minimumInteritemSpacing = 12
         }
 
         func update(_ next: AssetCollection, scroll: NSScrollView) {
-            let viewChanged = input.mode != next.mode
-            let dataChanged = !loaded || input.assets != next.assets || input.loader !== next.loader ||
-                input.snapshot.projectCountByAsset != next.snapshot.projectCountByAsset
+            let previous = input
+            let firstLoad = !loaded
+            let viewChanged = previous.mode != next.mode
+            let assetsChanged = firstLoad || previous.assets != next.assets
+            let positionChanged = firstLoad || (assetsChanged && !previous.assets.lazy.map(\.id).elementsEqual(next.assets.lazy.map(\.id)))
+            let libraryChanged = previous.snapshot.indexURL != next.snapshot.indexURL
+            let cardChanged = assetsChanged || previous.loader !== next.loader ||
+                previous.snapshot.projectCountByAsset != next.snapshot.projectCountByAsset
             let sizeChanged = input.tileWidth != next.tileWidth
-            let positionChanged = dataChanged && !input.assets.map(\.id).elementsEqual(next.assets.lazy.map(\.id))
+            let editedInPlace = positionChanged && !firstLoad && !libraryChanged && previous.scope == next.scope &&
+                previous.snapshot.assets != next.snapshot.assets
+            if previous.panelWidth != next.panelWidth, !positionChanged, !next.reduceMotion {
+                animateReflow(afterResizing: scroll)
+            }
+            if positionChanged && !editedInPlace { scroll.contentView.scroll(to: .zero) }
             input = next
+            if assetsChanged {
+                let updated = Dictionary(uniqueKeysWithValues: next.assets.map { ($0.id, $0) })
+                if positionChanged || pendingSnapshots > 0 {
+                    assetsByID.merge(updated, uniquingKeysWith: { _, newer in newer })
+                } else {
+                    assetsByID = updated
+                }
+            }
+            if viewChanged || firstLoad {
+                layout.minimumLineSpacing = input.mode == .grid ? 12 : 6
+            }
+            if viewChanged || sizeChanged { layout.invalidateLayout() }
+
+            if positionChanged {
+                loaded = true
+                var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
+                snapshot.appendSections([0])
+                snapshot.appendItems(next.assets.map(\.id))
+                pendingSnapshots += 1
+                dataSource.apply(snapshot, animatingDifferences: editedInPlace && !next.reduceMotion) { [weak self] in
+                    guard let self else { return }
+                    self.pendingSnapshots -= 1
+                    if self.pendingSnapshots == 0 {
+                        self.assetsByID = Dictionary(uniqueKeysWithValues: self.input.assets.map { ($0.id, $0) })
+                        self.refreshVisibleItems()
+                        self.syncSelection()
+                    }
+                }
+            } else if pendingSnapshots == 0 {
+                if cardChanged || viewChanged { refreshVisibleItems() }
+                syncSelection()
+            }
+        }
+
+        private func animateReflow(afterResizing scroll: NSScrollView) {
+            guard reflowStart == nil else { return }
+            reflowStart = Dictionary(uniqueKeysWithValues: visibleCardLayers().map { id, layer in
+                (id, CardGeometry(layer.presentation() ?? layer))
+            })
+            // SwiftUI assigns the AppKit view's destination size after updateNSView.
+            DispatchQueue.main.async { [weak self, weak scroll] in
+                guard let self, let start = self.reflowStart else { return }
+                self.reflowStart = nil
+                guard let scroll, !self.input.reduceMotion, self.pendingSnapshots == 0 else { return }
+                scroll.layoutSubtreeIfNeeded()
+                self.collection.layoutSubtreeIfNeeded()
+                for (id, layer) in self.visibleCardLayers() {
+                    guard let previous = start[id] else { continue }
+                    self.animateCard(layer, from: previous)
+                }
+            }
+        }
+
+        private func visibleCardLayers() -> [(String, CALayer)] {
+            collection.visibleItems().compactMap { item in
+                guard let path = collection.indexPath(for: item),
+                      let id = dataSource.itemIdentifier(for: path),
+                      let layer = item.view.layer else { return nil }
+                return (id, layer)
+            }
+        }
+
+        private func animateCard(_ layer: CALayer, from previous: CardGeometry) {
+            let size = layer.bounds.size
+            guard size.width > 0, size.height > 0,
+                  previous.position != layer.position || previous.size != size else { return }
+            let move = CABasicAnimation(keyPath: "position")
+            move.fromValue = NSValue(point: previous.position)
+            move.toValue = NSValue(point: layer.position)
+            let resize = CABasicAnimation(keyPath: "transform")
+            resize.fromValue = NSValue(caTransform3D: CATransform3DMakeScale(previous.size.width / size.width,
+                                                                          previous.size.height / size.height, 1))
+            resize.toValue = NSValue(caTransform3D: layer.transform)
+            let duration = WorkspaceView.panelAnimationDuration
+            move.duration = duration
+            resize.duration = duration
+            let transition = CAAnimationGroup()
+            transition.animations = [move, resize]
+            transition.duration = duration
+            transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer.add(transition, forKey: "panelReflow")
+        }
+
+        private func syncSelection() {
             applyingSelection = true
             defer { applyingSelection = false }
-            if viewChanged || !loaded {
-                loaded = true
-                layout.minimumLineSpacing = input.mode == .grid ? 10 : 5
-            }
-            if positionChanged { scroll.contentView.scroll(to: .zero) }
-            if dataChanged || viewChanged || sizeChanged { layout.invalidateLayout() }
-            if dataChanged || viewChanged { collection.reloadData() }
-            let selected = Set(input.assets.indices.compactMap { index in
-                input.selection.contains(input.assets[index].id) ? IndexPath(item: index, section: 0) : nil
-            })
+            let selected = Set(input.selection.compactMap { dataSource.indexPath(for: $0) })
             if collection.selectionIndexPaths != selected { collection.selectionIndexPaths = selected }
         }
 
-        func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int {
-            input.assets.count
+        func asset(at path: IndexPath) -> LibraryAsset? {
+            dataSource.itemIdentifier(for: path).flatMap { assetsByID[$0] }
         }
 
-        func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
-            let item = collectionView.makeItem(withIdentifier: Self.identifier, for: indexPath) as! AssetItem
-            let asset = input.assets[indexPath.item]
-            item.configure(asset, mode: input.mode, snapshot: input.snapshot, loader: input.loader)
-            return item
+        private func refreshVisibleItems() {
+            for case let item as AssetItem in collection.visibleItems() {
+                guard let path = collection.indexPath(for: item), let asset = asset(at: path) else { continue }
+                item.configure(asset, mode: input.mode, snapshot: input.snapshot, loader: input.loader)
+            }
         }
 
         func collectionView(_ collectionView: NSCollectionView, layout: NSCollectionViewLayout,
                             sizeForItemAt indexPath: IndexPath) -> NSSize {
-            let width = max(1, (collectionView.enclosingScrollView?.contentSize.width ?? collectionView.bounds.width) - 24)
-            if input.mode == .list { return NSSize(width: width, height: 48) }
-            let columns = max(1, floor((width + 10) / (input.tileWidth + 10)))
-            let cellWidth = floor((width - (columns - 1) * 10) / columns)
-            return NSSize(width: cellWidth, height: floor(cellWidth * 0.75) + 28)
+            let width = max(1, (collectionView.enclosingScrollView?.contentSize.width ?? collectionView.bounds.width) - 32)
+            if input.mode == .list { return NSSize(width: width, height: 56) }
+            let columns = max(1, floor((width + 12) / (input.tileWidth + 12)))
+            let cellWidth = floor((width - (columns - 1) * 12) / columns)
+            return NSSize(width: cellWidth, height: floor(cellWidth * 0.78))
         }
 
         func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
@@ -135,8 +245,7 @@ struct AssetCollection: NSViewRepresentable {
         }
 
         func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> NSPasteboardWriting? {
-            guard input.assets.indices.contains(indexPath.item) else { return nil }
-            let asset = input.assets[indexPath.item]
+            guard let asset = asset(at: indexPath) else { return nil }
             if draggingCompatibilityFile {
                 return promises.fileURL(for: asset, in: input.snapshot)
             }
@@ -151,10 +260,9 @@ struct AssetCollection: NSViewRepresentable {
         }
 
         func publishSelection() {
-            guard !applyingSelection else { return }
-            input.selection = Set(collection.selectionIndexPaths.compactMap {
-                input.assets.indices.contains($0.item) ? input.assets[$0.item].id : nil
-            })
+            guard !applyingSelection, pendingSnapshots == 0 else { return }
+            let selected = Set(collection.selectionIndexPaths.compactMap { dataSource.itemIdentifier(for: $0) })
+            if input.selection != selected { input.selection = selected }
         }
     }
 
@@ -349,79 +457,201 @@ private final class AssetFilePromises: NSObject, NSFilePromiseProviderDelegate {
 
 @MainActor
 private final class AssetItem: NSCollectionViewItem {
-    private let picture = ThumbnailImageView()
-    private let name = NSTextField(labelWithString: "")
+    private let stage = StageView()
+    private let picture = NSImageView()
+    private let overlayCard = NSView()
+    private let overlayTitle = NSTextField(labelWithString: "")
+    private let overlayMeta = NSTextField(labelWithString: "")
+    private let overlayDot = NSView()
+    private let listName = NSTextField(labelWithString: "")
     private let info = NSTextField(labelWithString: "")
+    private let listDot = NSView()
+    private let badgePill = NSView()
     private let badges = NSStackView()
     private var layoutConstraints: [NSLayoutConstraint] = []
     private var loading: Task<Void, Never>?
     private var mode: GridMode?
+    private var imageSource: ImageSource?
+    private var configuration: Configuration?
+
+    private struct Configuration: Equatable {
+        let asset: LibraryAsset
+        let mode: GridMode
+        let projectCount: Int
+        let loader: ObjectIdentifier
+    }
+
+    private struct ImageSource: Equatable {
+        let id: String
+        let original: String
+        let thumbnail: String
+        let loader: ObjectIdentifier
+        let media: AssetMediaKind
+    }
+    private var hovered = false
+    private var reviewColor: NSColor = .systemOrange
 
     override func loadView() {
-        let content = NSView()
+        let content = AssetItemView()
         content.wantsLayer = true
-        content.layer?.cornerRadius = 7
-        content.layer?.borderWidth = 1
+        content.onHoverChange = { [weak self] isHovered in
+            self?.hovered = isHovered
+            self?.refreshAppearance()
+        }
+        content.onAppearanceChange = { [weak self] in
+            self?.refreshAppearance()
+        }
         view = content
+
+        stage.wantsLayer = true
+        stage.layer?.cornerRadius = 11
+        stage.layer?.masksToBounds = true
+        stage.layer?.borderWidth = 1
+
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         picture.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        name.lineBreakMode = .byTruncatingTail
-        name.font = .systemFont(ofSize: 12, weight: .medium)
-        name.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        overlayCard.wantsLayer = true
+        overlayCard.layer?.cornerRadius = 7
+        overlayCard.layer?.masksToBounds = true
+
+        overlayTitle.lineBreakMode = .byTruncatingTail
+        overlayTitle.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        overlayTitle.textColor = .white
+        overlayTitle.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        overlayMeta.lineBreakMode = .byTruncatingTail
+        overlayMeta.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        overlayMeta.textColor = NSColor.white.withAlphaComponent(0.84)
+        overlayMeta.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        overlayDot.wantsLayer = true
+        overlayDot.layer?.cornerRadius = 3
+
+        listName.lineBreakMode = .byTruncatingTail
+        listName.font = .systemFont(ofSize: 12.5, weight: .medium)
+        listName.textColor = .labelColor
+
         info.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         info.textColor = .secondaryLabelColor
         info.lineBreakMode = .byTruncatingTail
+
+        listDot.wantsLayer = true
+        listDot.layer?.cornerRadius = 3.5
+
+        badgePill.wantsLayer = true
+        badgePill.layer?.cornerRadius = 6
+
         badges.orientation = .horizontal
         badges.spacing = 4
         badges.setContentCompressionResistancePriority(.required, for: .horizontal)
-        for child in [picture, name, info, badges] {
+
+        for child in [stage, listName, info, listDot] {
             child.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(child)
         }
-        refreshSelection()
+        for child in [picture, badgePill, overlayCard] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            stage.addSubview(child)
+        }
+        for child in [overlayTitle, overlayMeta, overlayDot] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            overlayCard.addSubview(child)
+        }
+        badges.translatesAutoresizingMaskIntoConstraints = false
+        badgePill.addSubview(badges)
+
+        NSLayoutConstraint.activate([
+            listDot.widthAnchor.constraint(equalToConstant: 7),
+            listDot.heightAnchor.constraint(equalToConstant: 7),
+            overlayDot.widthAnchor.constraint(equalToConstant: 6),
+            overlayDot.heightAnchor.constraint(equalToConstant: 6),
+            badges.topAnchor.constraint(equalTo: badgePill.topAnchor, constant: 3),
+            badges.bottomAnchor.constraint(equalTo: badgePill.bottomAnchor, constant: -3),
+            badges.leadingAnchor.constraint(equalTo: badgePill.leadingAnchor, constant: 5),
+            badges.trailingAnchor.constraint(equalTo: badgePill.trailingAnchor, constant: -5),
+            badgePill.topAnchor.constraint(equalTo: stage.topAnchor, constant: 8),
+            badgePill.trailingAnchor.constraint(equalTo: stage.trailingAnchor, constant: -8),
+            overlayCard.leadingAnchor.constraint(equalTo: stage.leadingAnchor, constant: 8),
+            overlayCard.bottomAnchor.constraint(equalTo: stage.bottomAnchor, constant: -8),
+            overlayCard.trailingAnchor.constraint(lessThanOrEqualTo: stage.trailingAnchor, constant: -8),
+            overlayTitle.topAnchor.constraint(equalTo: overlayCard.topAnchor, constant: 5),
+            overlayTitle.leadingAnchor.constraint(equalTo: overlayCard.leadingAnchor, constant: 8),
+            overlayTitle.trailingAnchor.constraint(equalTo: overlayDot.leadingAnchor, constant: -6),
+            overlayDot.centerYAnchor.constraint(equalTo: overlayTitle.centerYAnchor),
+            overlayDot.trailingAnchor.constraint(equalTo: overlayCard.trailingAnchor, constant: -8),
+            overlayMeta.topAnchor.constraint(equalTo: overlayTitle.bottomAnchor, constant: 1),
+            overlayMeta.leadingAnchor.constraint(equalTo: overlayCard.leadingAnchor, constant: 8),
+            overlayMeta.trailingAnchor.constraint(equalTo: overlayCard.trailingAnchor, constant: -8),
+            overlayMeta.bottomAnchor.constraint(equalTo: overlayCard.bottomAnchor, constant: -5),
+        ])
+        refreshAppearance()
     }
 
     override var isSelected: Bool {
-        didSet { if isViewLoaded { refreshSelection() } }
+        didSet { if isViewLoaded { refreshAppearance() } }
     }
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        view.layer?.removeAnimation(forKey: "panelReflow")
         loading?.cancel()
+        imageSource = nil
+        configuration = nil
         picture.image = nil
+        stage.checkered = false
+        hovered = false
     }
 
     func configure(_ asset: LibraryAsset, mode: GridMode, snapshot: LibrarySnapshot, loader: ImageLoader) {
+        let count = snapshot.projectCountByAsset[asset.id, default: 0]
+        let previous = configuration
+        let next = Configuration(asset: asset, mode: mode, projectCount: count, loader: ObjectIdentifier(loader))
+        guard previous != next else { return }
+        configuration = next
         _ = view
         if self.mode != mode { relayout(mode) }
-        loading?.cancel()
-        picture.image = nil
-        name.stringValue = asset.name
+        overlayTitle.stringValue = asset.name
+        listName.stringValue = asset.name
         view.setAccessibilityLabel(asset.name)
         view.setAccessibilityIdentifier(asset.name)
-        view.toolTip = "拖到侧栏归类。Option 拖出原图。Option + Shift 兼容仅接收文件路径的编辑器。"
-        let dimensions: String? = asset.mediaKind == .image ? "\(asset.width) × \(asset.height)" : nil
+        view.toolTip = "拖到侧栏归类 · Option 拖出原图 · Option+Shift 兼容编辑器"
+        let dimensions: String? = asset.mediaKind == .image ? "\(asset.width)×\(asset.height)" : nil
         let duration = asset.durationMS.map { playbackTime(Double($0) / 1000) }
         let size = ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file)
         let format = asset.mimeType.components(separatedBy: "/").last?.uppercased() ?? ""
+        let stars = asset.rating > 0 ? String(repeating: "★", count: asset.rating) : nil
+        overlayMeta.stringValue = [dimensions, duration, format.isEmpty ? size : format, stars].compactMap { $0 }.joined(separator: "  ")
         info.stringValue = ([dimensions, duration, size, format].compactMap { $0 } + asset.tags).joined(separator: "  ·  ")
-        if asset.mediaKind != .image {
-            picture.checkered = false
-            picture.image = NSImage(systemSymbolName: asset.mediaKind.symbol, accessibilityDescription: nil)
+        if previous?.asset.favorite != asset.favorite || previous?.projectCount != count {
+            badges.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            if asset.favorite { addBadge("star.fill", "已收藏", .systemYellow) }
+            if count > 1 { addBadge("square.stack", "属于 \(count) 个项目", .labelColor.withAlphaComponent(0.75)) }
         }
-        badges.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let count = snapshot.projectCountByAsset[asset.id, default: 0]
-        if asset.favorite { addBadge("star.fill", "已收藏", .systemYellow) }
-        if asset.shared { addBadge("person.2.fill", "共享素材", .linkColor) }
-        if count > 1 { addBadge("square.stack", "属于 \(count) 个项目", .secondaryLabelColor) }
         let review = AssetReview(rawValue: asset.reviewStatus) ?? .inbox
-        addBadge("circle.fill", review.label, review == .approved ? .systemGreen : review == .archived ? .systemGray : .systemOrange)
+        reviewColor = review == .approved ? .systemGreen : review == .archived ? .systemGray : .systemOrange
+        overlayDot.toolTip = review.label
+        listDot.toolTip = review.label
+        refreshAppearance()
+        let source = ImageSource(id: asset.id, original: asset.path, thumbnail: asset.thumbnailPath,
+                                 loader: next.loader, media: asset.mediaKind)
+        guard source != imageSource else { return }
+        imageSource = source
+        loading?.cancel()
+        picture.image = nil
+        stage.checkered = false
+        if asset.mediaKind != .image {
+            picture.image = NSImage(systemSymbolName: asset.mediaKind.symbol, accessibilityDescription: nil)
+            picture.contentTintColor = .secondaryLabelColor
+        } else {
+            picture.contentTintColor = nil
+        }
         loading = Task { [weak self] in
             guard asset.mediaKind != .model else { return }
             let image = await loader.thumbnail(for: asset, in: snapshot)
             guard !Task.isCancelled, let image else { return }
-            self?.picture.checkered = [.first, .last, .premultipliedFirst, .premultipliedLast].contains(image.alphaInfo)
+            self?.stage.checkered = [.first, .last, .premultipliedFirst, .premultipliedLast].contains(image.alphaInfo)
             self?.picture.image = NSImage(cgImage: image, size: .zero)
         }
     }
@@ -431,74 +661,131 @@ private final class AssetItem: NSCollectionViewItem {
         let icon = NSImageView(image: image)
         icon.contentTintColor = color
         icon.toolTip = label
-        icon.widthAnchor.constraint(equalToConstant: 11).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 11).isActive = true
+        icon.widthAnchor.constraint(equalToConstant: 10).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 10).isActive = true
         badges.addArrangedSubview(icon)
     }
 
-    private func refreshSelection() {
-        view.layer?.backgroundColor = (isSelected ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.25)
-                                                  : NSColor.secondaryLabelColor.withAlphaComponent(0.07)).cgColor
-        view.layer?.borderColor = (isSelected ? NSColor.controlAccentColor : NSColor.separatorColor).cgColor
+    private func refreshAppearance() {
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            overlayDot.layer?.backgroundColor = reviewColor.cgColor
+            listDot.layer?.backgroundColor = reviewColor.cgColor
+            overlayCard.layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.72).cgColor
+            badgePill.layer?.backgroundColor = (isDark ? NSColor(white: 0.14, alpha: 0.85) : NSColor(white: 1.0, alpha: 0.88)).cgColor
+            let stageFill = isDark ? NSColor(white: 0.14, alpha: 1.0) : NSColor(white: 0.965, alpha: 1.0)
+            if mode == .list {
+                overlayCard.isHidden = true
+                badgePill.isHidden = true
+                view.layer?.cornerRadius = 8
+                view.layer?.borderWidth = isSelected ? 1 : 0
+                view.layer?.borderColor = (isSelected ? NSColor.controlAccentColor.withAlphaComponent(0.55) : .clear).cgColor
+                view.layer?.backgroundColor = (isSelected
+                    ? NSColor.controlAccentColor.withAlphaComponent(0.12)
+                    : hovered ? NSColor.labelColor.withAlphaComponent(0.04) : .clear).cgColor
+                stage.layer?.cornerRadius = 6
+                stage.layer?.borderWidth = 0.5
+                stage.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+                stage.layer?.backgroundColor = stageFill.cgColor
+            } else {
+                overlayCard.isHidden = !(isSelected || hovered)
+                badgePill.isHidden = badges.arrangedSubviews.isEmpty
+                view.layer?.cornerRadius = 0
+                view.layer?.borderWidth = 0
+                view.layer?.backgroundColor = NSColor.clear.cgColor
+                stage.layer?.cornerRadius = 11
+                stage.layer?.borderWidth = isSelected ? 2.5 : 1
+                stage.layer?.borderColor = (isSelected
+                    ? NSColor.controlAccentColor
+                    : hovered ? NSColor.labelColor.withAlphaComponent(0.18) : NSColor.labelColor.withAlphaComponent(0.07)).cgColor
+                stage.layer?.backgroundColor = stageFill.cgColor
+            }
+        }
     }
 
     private func relayout(_ mode: GridMode) {
         self.mode = mode
         NSLayoutConstraint.deactivate(layoutConstraints)
-        let common = [
-            picture.topAnchor.constraint(equalTo: view.topAnchor, constant: 5),
-            picture.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 5),
-        ]
         if mode == .grid {
+            listName.isHidden = true
             info.isHidden = true
-            layoutConstraints = common + [
-                picture.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -5),
-                picture.bottomAnchor.constraint(equalTo: name.topAnchor, constant: -4),
-                name.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
-                name.trailingAnchor.constraint(equalTo: badges.leadingAnchor, constant: -6),
-                name.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -5),
-                badges.centerYAnchor.constraint(equalTo: name.centerYAnchor),
-                badges.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            listDot.isHidden = true
+            layoutConstraints = [
+                stage.topAnchor.constraint(equalTo: view.topAnchor),
+                stage.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                stage.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                stage.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                picture.topAnchor.constraint(equalTo: stage.topAnchor, constant: 6),
+                picture.bottomAnchor.constraint(equalTo: stage.bottomAnchor, constant: -6),
+                picture.leadingAnchor.constraint(equalTo: stage.leadingAnchor, constant: 6),
+                picture.trailingAnchor.constraint(equalTo: stage.trailingAnchor, constant: -6),
             ]
         } else {
+            listName.isHidden = false
             info.isHidden = false
-            layoutConstraints = common + [
-                picture.widthAnchor.constraint(equalToConstant: 54),
-                picture.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -5),
-                name.leadingAnchor.constraint(equalTo: picture.trailingAnchor, constant: 9),
-                name.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-                name.trailingAnchor.constraint(lessThanOrEqualTo: info.leadingAnchor, constant: -12),
-                info.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.55),
-                info.trailingAnchor.constraint(equalTo: badges.leadingAnchor, constant: -10),
+            listDot.isHidden = false
+            layoutConstraints = [
+                stage.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
+                stage.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
+                stage.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+                stage.widthAnchor.constraint(equalToConstant: 56),
+                picture.topAnchor.constraint(equalTo: stage.topAnchor, constant: 3),
+                picture.bottomAnchor.constraint(equalTo: stage.bottomAnchor, constant: -3),
+                picture.leadingAnchor.constraint(equalTo: stage.leadingAnchor, constant: 3),
+                picture.trailingAnchor.constraint(equalTo: stage.trailingAnchor, constant: -3),
+                listName.leadingAnchor.constraint(equalTo: stage.trailingAnchor, constant: 12),
+                listName.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                listName.trailingAnchor.constraint(lessThanOrEqualTo: info.leadingAnchor, constant: -14),
+                info.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.52),
+                info.trailingAnchor.constraint(equalTo: listDot.leadingAnchor, constant: -12),
                 info.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-                badges.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-                badges.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+                listDot.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                listDot.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
             ]
         }
         NSLayoutConstraint.activate(layoutConstraints)
+        refreshAppearance()
     }
 }
 
-private final class ThumbnailImageView: NSImageView {
-    var checkered = false
-    private static let checker = NSColor(patternImage: NSImage(size: NSSize(width: 12, height: 12), flipped: false) { frame in
-        NSColor(white: 0.65, alpha: 0.2).setFill()
+private final class AssetItemView: NSView {
+    var onHoverChange: ((Bool) -> Void)?
+    var onAppearanceChange: (() -> Void)?
+    private var tracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { onHoverChange?(true) }
+    override func mouseExited(with event: NSEvent) { onHoverChange?(false) }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChange?()
+    }
+}
+
+private final class StageView: NSView {
+    var checkered = false {
+        didSet { if oldValue != checkered { needsDisplay = true } }
+    }
+    private static let checker = NSColor(patternImage: NSImage(size: NSSize(width: 16, height: 16), flipped: false) { frame in
+        NSColor(white: 0.5, alpha: 0.04).setFill()
         frame.fill()
-        NSColor(white: 0.5, alpha: 0.29).setFill()
-        NSRect(x: 0, y: 0, width: 6, height: 6).fill()
-        NSRect(x: 6, y: 6, width: 6, height: 6).fill()
+        NSColor(white: 0.5, alpha: 0.11).setFill()
+        NSRect(x: 0, y: 0, width: 8, height: 8).fill()
+        NSRect(x: 8, y: 8, width: 8, height: 8).fill()
         return true
     })
 
     override func draw(_ dirtyRect: NSRect) {
-        if checkered, let size = image?.size, size.width > 0, size.height > 0 {
-            let scale = min(bounds.width / size.width, bounds.height / size.height)
-            let width = size.width * scale
-            let height = size.height * scale
-            Self.checker.setFill()
-            NSRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
-                .intersection(dirtyRect).fill()
-        }
         super.draw(dirtyRect)
+        guard checkered else { return }
+        Self.checker.setFill()
+        dirtyRect.fill()
     }
 }

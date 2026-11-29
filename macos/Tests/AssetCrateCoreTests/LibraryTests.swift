@@ -52,7 +52,6 @@ final class LibraryTests: XCTestCase {
         let asset = try XCTUnwrap(snapshot.assets.first)
         XCTAssertEqual(snapshot.vaultURL.path, vault.path)
         XCTAssertEqual(asset.storageMode, "legacy_external")
-        XCTAssertFalse(asset.shared)
         XCTAssertEqual(snapshot.matching(.unassigned, query: "角色").map(\.id), ["old"])
         XCTAssertEqual(snapshot.originalURL(for: asset)?.path, original.path)
         XCTAssertEqual(try LibraryStore.originalURL(for: asset.id, in: index)?.path, original.path)
@@ -121,7 +120,7 @@ final class LibraryTests: XCTestCase {
         let asset = try XCTUnwrap(snapshot.assets.first)
         XCTAssertEqual(snapshot.projects.map(\.id), ["p"])
         XCTAssertEqual(snapshot.matching(.category("p", "parent"), query: "").map(\.id), ["one"])
-        XCTAssertEqual(snapshot.matching(.shared, query: "A.JPG").map(\.id), ["one"])
+        XCTAssertEqual(snapshot.matching(.all, query: "A.JPG").map(\.id), ["one"])
         XCTAssertTrue(snapshot.matching(.uncategorized("p"), query: "").isEmpty)
         XCTAssertEqual(snapshot.originalURL(for: asset)?.path, original.path)
         XCTAssertEqual(snapshot.thumbnailURL(for: asset)?.path, thumbnail.path)
@@ -306,7 +305,6 @@ final class LibraryTests: XCTestCase {
             .assign(assets: [first.id], to: [ProjectPlacement(other)]), in: index
         ))
         try LibraryStore.changeProject(.archive(project: other, archived: false), in: index)
-        try LibraryStore.changeAssets([.shared(true)], ids: [second.id], in: index)
         try LibraryStore.changeAssets([.rating(4), .favorite(true), .review(.approved), .notes("备注内容"),
                                        .tags([" 透明 ", "透明", ""])], ids: [first.id], in: index)
         XCTAssertThrowsError(try LibraryStore.changeAssets([.favorite(false), .rating(6)], ids: [first.id], in: index))
@@ -319,9 +317,14 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(updated.reviewStatus, "approved")
         XCTAssertEqual(updated.tags, ["透明"])
         XCTAssertEqual(loaded.projectCountByAsset[first.id], 2)
+        try LibraryStore.changeAssets([.addTags(["  新标签 ", "透明", "", "新标签"]), .removeTag("透明"), .addTags([])],
+                                      ids: [first.id], in: index)
+        let editedTags = try XCTUnwrap(LibraryStore.open(index).assets.first { $0.id == first.id })
+        XCTAssertEqual(editedTags.tags, ["新标签"])
+        XCTAssertEqual(editedTags.notes, "备注内容")
         let output = root.appendingPathComponent("deliveries")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
-        XCTAssertEqual(try LibraryStore.exportAssets(nil, scope: .project(project), includeShared: false,
+        XCTAssertEqual(try LibraryStore.exportAssets([first.id], scope: .project(project),
                                                       in: index, to: output).completed, 1)
         XCTAssertEqual(try LibraryStore.exportAssets(nil, scope: .project(project), in: index, to: output).completed, 2)
         let nested = output.appendingPathComponent("游戏/角色/主角")
@@ -519,6 +522,66 @@ final class LibraryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.deletingLastPathComponent().appendingPathComponent("metadata.json").path))
     }
 
+    func testDeletingArchivedProjectTrashesOnlyExclusiveAssetsAndCanRetry() throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let project = try XCTUnwrap(LibraryStore.changeProject(.create(name: "归档项目", defaults: true), in: index)?.projectID)
+        let other = try XCTUnwrap(LibraryStore.changeProject(.create(name: "共享项目", defaults: false), in: index)?.projectID)
+        let category = try XCTUnwrap(try LibraryStore.open(index).categories.first)
+        let paths = ["unique.png", "shared.png", "unassigned.png"].map { root.appendingPathComponent($0) }
+        for (offset, path) in paths.enumerated() { try (Self.png + Data([UInt8(offset)])).write(to: path) }
+        XCTAssertEqual(try LibraryStore.importFiles(paths, into: index).imported, 3)
+        let before = try LibraryStore.open(index)
+        let unique = try XCTUnwrap(before.assets.first { $0.name == "unique.png" })
+        let shared = try XCTUnwrap(before.assets.first { $0.name == "shared.png" })
+        let uniqueFile = try XCTUnwrap(before.originalURL(for: unique))
+        let sharedFile = try XCTUnwrap(before.originalURL(for: shared))
+
+        let legacyFile = root.appendingPathComponent("legacy.png")
+        try Self.png.write(to: legacyFile)
+        let queue = try DatabaseQueue(path: index.path)
+        try queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO assets (id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status,
+                                    rating, notes, tags_json, imported_at, storage_mode)
+                VALUES ('legacy', 'legacy.png', ?, 'image/png', 0, 12, 7, '', 'inbox', 0, '', '[]', 0, 'legacy_external')
+                """, arguments: [legacyFile.path])
+        }
+        try queue.close()
+        try LibraryStore.changeProject(.assign(assets: [unique.id, shared.id, "legacy"], to: [ProjectPlacement(project, category.id)]), in: index)
+        try LibraryStore.changeProject(.assign(assets: [shared.id], to: [ProjectPlacement(other)]), in: index)
+        XCTAssertThrowsError(try LibraryStore.deleteArchivedProject(project, in: index) { _ in XCTFail("Active project should stay intact") })
+        try LibraryStore.changeProject(.archive(project: project, archived: true), in: index)
+        try LibraryStore.changeProject(.archive(project: other, archived: true), in: index)
+
+        let failed = try LibraryStore.deleteArchivedProject(project, in: index) { staged in
+            if staged.lastPathComponent == "unique.png" { throw CocoaError(.fileWriteNoPermission) }
+            XCTAssertEqual(staged.lastPathComponent, "legacy.png")
+            try FileManager.default.removeItem(at: staged)
+        }
+        XCTAssertEqual(failed.completed, 1)
+        XCTAssertEqual(failed.problems.count, 1)
+        let remaining = try LibraryStore.open(index)
+        XCTAssertEqual(remaining.projects.first { $0.id == project }?.archived, true)
+        XCTAssertEqual(Set(remaining.matching(.project(project), query: "").map(\.id)), [unique.id, shared.id])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: uniqueFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFile.path))
+
+        let success = try LibraryStore.deleteArchivedProject(project, in: index) { staged in
+            XCTAssertEqual(staged.lastPathComponent, "unique.png")
+            try FileManager.default.removeItem(at: staged)
+        }
+        XCTAssertEqual(success.completed, 1)
+        XCTAssertTrue(success.problems.isEmpty)
+        let after = try LibraryStore.open(index)
+        XCTAssertFalse(after.projects.contains { $0.id == project })
+        XCTAssertFalse(after.categories.contains { $0.projectID == project })
+        XCTAssertEqual(after.matching(.project(other), query: "").map(\.id), [shared.id])
+        XCTAssertEqual(Set(after.assets.map(\.name)), ["shared.png", "unassigned.png"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sharedFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: uniqueFile.path))
+    }
+
     func testAgentBatchRequiresHumanApprovalAndUndoesOnlyItsChanges() throws {
         let root = try profile()
         let index = try LibraryStore.create(in: root)
@@ -532,7 +595,7 @@ final class LibraryTests: XCTestCase {
         try LibraryStore.changeAssets([.tags(["existing"])], ids: Set(ids), in: index)
 
         let data = try JSONSerialization.data(withJSONObject: [
-            "assetIds": ids, "addTags": ["woodland"], "reviewStatus": "approved", "shared": true,
+            "assetIds": ids, "addTags": ["woodland"], "reviewStatus": "approved",
             "placement": ["projectId": project, "categoryId": category.id],
         ])
         let request = try JSONDecoder().decode(AgentChangeRequest.self, from: data)
@@ -555,7 +618,7 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(applied.status, .applied)
         XCTAssertEqual(try LibraryStore.executeAgentBatch(batch.id, undo: false, in: index).status, .applied)
         let changed = try LibraryStore.open(index)
-        XCTAssertTrue(changed.assets.allSatisfy { $0.tags.contains("woodland") && $0.shared && $0.reviewStatus == "approved" })
+        XCTAssertTrue(changed.assets.allSatisfy { $0.tags.contains("woodland") && $0.reviewStatus == "approved" })
         XCTAssertEqual(changed.memberships.map(\.categoryID), [category.id, category.id])
         for asset in changed.assets {
             let metadata = URL(fileURLWithPath: asset.path).deletingLastPathComponent().appendingPathComponent("metadata.json")
@@ -573,6 +636,48 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(restored.assets.first { $0.id == ids[1] }?.tags, ["changed while awaiting apply"])
         let verify = try DatabaseQueue(path: index.path)
         XCTAssertEqual(try verify.read { try String.fetchOne($0, sql: "PRAGMA integrity_check") }, "ok")
+    }
+
+    func testLegacyAgentBatchesRetainOnlyActionableChanges() throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let image = root.appendingPathComponent("asset.png")
+        try Self.png.write(to: image)
+        XCTAssertEqual(try LibraryStore.importFiles([image], into: index).imported, 1)
+        let asset = try XCTUnwrap(LibraryStore.open(index).assets.first)
+        let request = try JSONDecoder().decode(AgentChangeRequest.self, from: JSONSerialization.data(withJSONObject: [
+            "assetIds": [asset.id], "rating": 4,
+        ]))
+        let batch = try LibraryStore.proposeAgentChanges(request, in: index)
+        let retiredID = newIdentifier()
+        var mixed = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(batch)) as? [String: Any])
+        var entry = try XCTUnwrap((mixed["entries"] as? [[String: Any]])?.first)
+        entry["before"] = ["shared": false, "rating": 0]
+        entry["after"] = ["shared": true, "rating": 4]
+        mixed["entries"] = [entry]
+        var retired = mixed
+        retired["id"] = retiredID
+        entry["before"] = ["shared": false]
+        entry["after"] = ["shared": true]
+        retired["entries"] = [entry]
+        let writer = try DatabaseQueue(path: index.path)
+        try writer.write { db in
+            try db.execute(sql: "ALTER TABLE assets ADD COLUMN shared INTEGER NOT NULL DEFAULT 0")
+            try db.execute(sql: "UPDATE assetcrate_agent_batches SET proposal = ? WHERE id = ?",
+                           arguments: [try JSONSerialization.data(withJSONObject: mixed), batch.id])
+            try db.execute(sql: "INSERT INTO assetcrate_agent_batches(id, created_at, proposal, status) VALUES (?, ?, ?, 'approved')",
+                           arguments: [retiredID, batch.createdAt, try JSONSerialization.data(withJSONObject: retired)])
+        }
+        let reviewable = try LibraryStore.reviewableAgentBatches(in: index)
+        XCTAssertEqual(reviewable.map(\.id), [batch.id])
+        XCTAssertThrowsError(try LibraryStore.executeAgentBatch(retiredID, undo: false, in: index))
+        try LibraryStore.reviewAgentBatch(try XCTUnwrap(reviewable.first), approve: true, in: index)
+        let applied = try LibraryStore.executeAgentBatch(batch.id, undo: false, in: index)
+        XCTAssertEqual(try LibraryStore.open(index).assets.first?.rating, 4)
+        try LibraryStore.reviewAgentBatch(applied, approve: true, in: index)
+        _ = try LibraryStore.executeAgentBatch(batch.id, undo: true, in: index)
+        XCTAssertEqual(try LibraryStore.open(index).assets.first?.rating, 0)
+        XCTAssertEqual(try writer.read { try Int.fetchOne($0, sql: "SELECT shared FROM assets") }, 0)
     }
 
     func testSyncApprovedAssetsAndRecoverFromPortableMetadataAfterIndexLoss() throws {
@@ -597,16 +702,16 @@ final class LibraryTests: XCTestCase {
         let assets = all.assets.sorted { $0.id < $1.id }
         let accepted = Set([assets[0].id, assets[1].id])
         try LibraryStore.changeAssets([.review(.approved), .tags(["角色"]), .rating(4), .notes("用作原型")], ids: accepted, in: index)
-        try LibraryStore.changeAssets([.shared(true), .favorite(true)], ids: [assets[1].id], in: index)
+        try LibraryStore.changeAssets([.favorite(true)], ids: [assets[1].id], in: index)
 
         let scope = "游戏/角色/大将"
         let occupied = destination.appendingPathComponent(scope, isDirectory: true)
         try FileManager.default.createDirectory(at: occupied, withIntermediateDirectories: true)
         let handEdited = occupied.appendingPathComponent("关羽.png")
         try Data("manual file".utf8).write(to: handEdited)
-        func sync(_ format: ResourceManifestFormat, includeShared: Bool = true) throws -> ProjectSyncResult {
+        func sync(_ format: ResourceManifestFormat) throws -> ProjectSyncResult {
             try LibraryStore.syncProject(.init(projectId: project, categoryId: parent.id, destination: destination.path,
-                                               includeShared: includeShared, manifest: format), in: index)
+                                               manifest: format), in: index)
         }
         let first = try sync(.json)
         XCTAssertEqual(first.resources.count, 2)
@@ -615,8 +720,8 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(Set(first.resources.map(\.path)), ["\(scope)/关羽 (1).png", "\(scope)/关羽 (2).png"])
         XCTAssertEqual(try String(contentsOf: handEdited, encoding: .utf8), "manual file")
         XCTAssertEqual(try sync(.json).reused, 2)
-        let typescript = try sync(.typescript, includeShared: false)
-        XCTAssertEqual(typescript.resources.map(\.assetId), [assets[0].id])
+        let typescript = try sync(.typescript)
+        XCTAssertEqual(Set(typescript.resources.map(\.assetId)), accepted)
         let swift = try sync(.swift)
         for manifest in [first, typescript, swift] {
             let url = destination.appendingPathComponent(try XCTUnwrap(manifest.manifestPath))
@@ -624,6 +729,11 @@ final class LibraryTests: XCTestCase {
         }
 
         let beforeLoss = try LibraryStore.open(index)
+        let legacySidecar = URL(fileURLWithPath: assets[1].path).deletingLastPathComponent().appendingPathComponent("metadata.json")
+        var metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: legacySidecar)) as? [String: Any])
+        XCTAssertNil(metadata["shared"])
+        metadata["shared"] = true
+        try JSONSerialization.data(withJSONObject: metadata).write(to: legacySidecar)
         try FileManager.default.removeItem(at: index)
         let thumbnails = root.appendingPathComponent("thumbnails", isDirectory: true)
         try FileManager.default.removeItem(at: thumbnails)
@@ -636,11 +746,11 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(restored.assets.map(\.id), beforeLoss.assets.map(\.id))
         XCTAssertTrue(restored.assets.allSatisfy { restored.thumbnailURL(for: $0) != nil })
         XCTAssertEqual(restored.memberships.map(\.categoryID), [subcategory.id, subcategory.id, subcategory.id])
-        let shared = try XCTUnwrap(restored.assets.first { $0.id == assets[1].id })
-        XCTAssertEqual(shared.rating, 4)
-        XCTAssertEqual(shared.notes, "用作原型")
-        XCTAssertEqual(shared.tags, ["角色"])
-        XCTAssertTrue(shared.shared && shared.favorite)
+        let favorited = try XCTUnwrap(restored.assets.first { $0.id == assets[1].id })
+        XCTAssertEqual(favorited.rating, 4)
+        XCTAssertEqual(favorited.notes, "用作原型")
+        XCTAssertEqual(favorited.tags, ["角色"])
+        XCTAssertTrue(favorited.favorite)
         XCTAssertThrowsError(try LibraryStore.rebuildIndex(from: beforeLoss.vaultURL, to: index))
     }
 

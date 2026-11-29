@@ -34,7 +34,6 @@ function searchParams(params: URLSearchParams) {
     query: params.get('q') ?? undefined,
     reviewStatus: params.get('status') || undefined,
     favorite: booleanParam(params.get('favorite')),
-    shared: booleanParam(params.get('shared')),
     projectId: params.get('projectId') ?? undefined,
     categoryId: params.get('categoryId') ?? undefined,
     includeSubcategories: booleanParam(params.get('includeSubcategories')),
@@ -129,6 +128,7 @@ export function startHttpApi(library: Library, { token, port }: { token: string;
           return send(res, 409, { error: (error as Error).message });
         }
       }
+      if (url.searchParams.has('shared')) return send(res, 400, { error: 'invalid asset filter: shared' });
       const filters = searchParams(url.searchParams);
       if (!filters.success) {
         const keys = filters.error.issues.map(issue => issue.path.join('.')).join(', ');

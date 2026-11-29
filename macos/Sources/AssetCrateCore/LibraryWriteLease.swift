@@ -2,8 +2,8 @@ import Foundation
 import GRDB
 
 enum LibraryWriteLease {
-    // Electron holds the same transaction. This file stays in place so the lock
-    // survives SQLite's index replacement and the OS releases it after a crash.
+    // All writers lock this file independently of the index. The lock survives
+    // index replacement and the OS releases it after a crash.
     static let filename = ".assetcrate-writer.sqlite"
 
     static func withExclusiveAccess<T>(to index: URL, perform: () throws -> T) throws -> T {

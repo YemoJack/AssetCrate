@@ -85,12 +85,13 @@ test('searches the current WAL snapshot with combined filters and returns usable
   const { db, index, original, thumbnail, vault } = createLibrary(t);
   const library = openLibrary(index);
   const filters = searchInput.parse({
-    projectId: 'game', categoryId: 'scenes', shared: true, favorite: true, reviewStatus: 'approved',
+    projectId: 'game', categoryId: 'scenes', favorite: true, reviewStatus: 'approved',
     tags: ['E\u0301CORCE', '场景'], minRating: 5, format: '.PNG', query: '森林',
   });
   const { assets, total } = library.search(filters);
   assert.equal(total, 1);
   assert.equal(assets[0].id, 'forest');
+  assert.equal('shared' in assets[0], false);
   assert.equal(assets[0].filePath, original);
   assert.equal(assets[0].previewPath, thumbnail);
   assert.equal(assets[0].libraryPath, 'assets/forest/forest.png');
@@ -126,7 +127,7 @@ test('opens a legacy index with no project tables or managed columns', t => {
   assert.equal(library.getAsset('legacy').filePath, original);
   assert.equal(library.getAsset('legacy').storageMode, 'legacy_external');
   assert.equal(library.info().vaultPath, original + '-vault');
-  assert.equal(library.search(searchInput.parse({ shared: false })).total, 1);
+  assert.equal(library.search(searchInput.parse({})).total, 1);
   assert.equal(library.search(searchInput.parse({ projectId: 'game' })).total, 0);
   assert.deepEqual(library.projects(true), []);
   assert.deepEqual(library.categories('game'), []);
@@ -162,6 +163,10 @@ test('runs the executable as a stdio MCP server and calls all six read tools', {
     ['find_duplicates', 'get_asset', 'library_info', 'list_categories', 'list_projects', 'search_assets']);
   assert.deepEqual(tools.filter(tool => !tool.annotations?.readOnlyHint).map(tool => tool.name).sort(),
     ['apply_changes', 'propose_changes', 'sync_project_assets', 'undo_changes']);
+  for (const [name, key] of [['search_assets', 'shared'], ['propose_changes', 'shared'], ['sync_project_assets', 'includeShared']]) {
+    const tool = tools.find(tool => tool.name === name);
+    assert.equal(key in tool.inputSchema.properties, false);
+  }
 
   const call = async (name, args) => {
     const result = await client.callTool({ name, arguments: args });
@@ -202,7 +207,11 @@ test('binds the HTTP API to loopback and requires a token for every route', asyn
   assert.equal((await fetch(`${base}/assets/forest`, { headers })).status, 200);
   assert.equal((await fetch(`${base}/assets/absent`, { headers })).status, 404);
   assert.equal((await fetch(`${base}/assets?favorite=maybe`, { headers })).status, 400);
+  assert.equal((await fetch(`${base}/assets?shared=false`, { headers })).status, 400);
   assert.equal((await fetch(`${base}/assets/forest`, { method: 'PATCH', headers })).status, 400);
+  assert.equal((await fetch(`${base}/assets/forest`, {
+    method: 'PATCH', headers, body: JSON.stringify({ shared: true }),
+  })).status, 400);
   assert.equal((await fetch(`${base}/assets/forest`, { method: 'DELETE', headers })).status, 405);
 });
 

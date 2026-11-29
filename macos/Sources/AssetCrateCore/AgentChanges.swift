@@ -6,7 +6,6 @@ public struct AgentChangeRequest: Decodable, Sendable {
     public let addTags: [String]?
     public let tags: [String]?
     public let reviewStatus: AssetReview?
-    public let shared: Bool?
     public let favorite: Bool?
     public let rating: Int?
     public let notes: String?
@@ -26,7 +25,6 @@ public struct AgentBatch: Codable, Equatable, Identifiable, Sendable {
     public struct Fields: Codable, Equatable, Sendable {
         public var tags: [String]?
         public var reviewStatus: String?
-        public var shared: Bool?
         public var favorite: Bool?
         public var rating: Int?
         public var notes: String?
@@ -34,7 +32,6 @@ public struct AgentBatch: Codable, Equatable, Identifiable, Sendable {
         fileprivate func selecting(_ fields: Self) -> Self {
             Self(tags: fields.tags == nil ? nil : tags,
                  reviewStatus: fields.reviewStatus == nil ? nil : reviewStatus,
-                 shared: fields.shared == nil ? nil : shared,
                  favorite: fields.favorite == nil ? nil : favorite,
                  rating: fields.rating == nil ? nil : rating,
                  notes: fields.notes == nil ? nil : notes)
@@ -43,7 +40,6 @@ public struct AgentBatch: Codable, Equatable, Identifiable, Sendable {
         fileprivate mutating func removeUnchanged(from current: Self) {
             if tags == current.tags { tags = nil }
             if reviewStatus == current.reviewStatus { reviewStatus = nil }
-            if shared == current.shared { shared = nil }
             if favorite == current.favorite { favorite = nil }
             if rating == current.rating { rating = nil }
             if notes == current.notes { notes = nil }
@@ -53,9 +49,9 @@ public struct AgentBatch: Codable, Equatable, Identifiable, Sendable {
             let encodedTags = try tags.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
             try db.execute(sql: """
                 UPDATE assets SET tags_json = COALESCE(?, tags_json), review_status = COALESCE(?, review_status),
-                shared = COALESCE(?, shared), favorite = COALESCE(?, favorite), rating = COALESCE(?, rating),
+                favorite = COALESCE(?, favorite), rating = COALESCE(?, rating),
                 notes = COALESCE(?, notes) WHERE id = ?
-                """, arguments: [encodedTags, reviewStatus, shared, favorite, rating, notes, assetId])
+                """, arguments: [encodedTags, reviewStatus, favorite, rating, notes, assetId])
         }
     }
 
@@ -125,13 +121,14 @@ public struct AgentBatch: Codable, Equatable, Identifiable, Sendable {
 }
 
 enum AgentChangeError: LocalizedError {
-    case invalidRequest, noChanges, unknownBatch, staleReview, approvalRequired, conflict(String)
+    case invalidRequest, noChanges, unknownBatch, retiredBatch, staleReview, approvalRequired, conflict(String)
 
     var errorDescription: String? {
         switch self {
         case .invalidRequest: return "Invalid AssetCrate proposal. Choose 1–200 assets and valid metadata changes."
         case .noChanges: return "The requested changes already match the library."
         case .unknownBatch: return "AssetCrate batch not found."
+        case .retiredBatch: return "This batch contains only retired changes."
         case .staleReview: return "Batch status changed. Reopen the Agent approvals window."
         case .approvalRequired: return "Open Agent 提案与撤销 in the AssetCrate File menu to review and approve this batch."
         case .conflict(let detail): return "The library changed after this batch was prepared: \(detail). No changes were applied."
@@ -168,8 +165,8 @@ extension LibraryStore {
                     let asset = LibraryAsset(row: row)
                     let current = agentFields(asset)
                     let proposedTags = request.tags ?? request.addTags.map { asset.tags + $0 }
-                    var after = AgentBatch.Fields(tags: proposedTags.map(cleanAgentTags), reviewStatus: request.reviewStatus?.rawValue,
-                                                 shared: request.shared, favorite: request.favorite, rating: request.rating,
+                    var after = AgentBatch.Fields(tags: proposedTags.map(normalizedAssetTags), reviewStatus: request.reviewStatus?.rawValue,
+                                                 favorite: request.favorite, rating: request.rating,
                                                  notes: request.notes)
                     after.removeUnchanged(from: current)
                     var placement: AgentBatch.Placement?
@@ -215,7 +212,7 @@ extension LibraryStore {
                 SELECT id, proposal, status FROM assetcrate_agent_batches
                 WHERE status IN ('proposed', 'approved', 'applied', 'undoApproved')
                 ORDER BY created_at DESC
-                """).map(decodeAgentBatch)
+                """).map(decodeAgentBatch).filter { !$0.entries.isEmpty }
         }
     }
 
@@ -223,6 +220,7 @@ extension LibraryStore {
         try withWritableIndex(location, mirror: false) { _, queue in
             try queue.write { db in
                 let stored = try readAgentBatch(batch.id, db: db)
+                guard !stored.entries.isEmpty else { throw AgentChangeError.retiredBatch }
                 guard stored == batch else { throw AgentChangeError.staleReview }
                 switch stored.status {
                 case .proposed:
@@ -239,6 +237,7 @@ extension LibraryStore {
         try withWritableIndex(location, mirror: false) { index, queue in
             let completedBatch = try queue.write { db -> AgentBatch in
                 var batch = try readAgentBatch(id, db: db)
+                guard !batch.entries.isEmpty else { throw AgentChangeError.retiredBatch }
                 let completed: AgentBatch.Status = undo ? .undone : .applied
                 if batch.status == completed || (!undo && batch.status == .undoApproved) { return batch }
                 guard batch.status == (undo ? .undoApproved : .approved) else { throw AgentChangeError.approvalRequired }
@@ -286,14 +285,8 @@ extension LibraryStore {
     }
 }
 
-private func cleanAgentTags(_ tags: [String]) -> [String] {
-    var seen = Set<String>()
-    return tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { !$0.isEmpty && seen.insert($0).inserted }
-}
-
 private func agentFields(_ asset: LibraryAsset) -> AgentBatch.Fields {
-    .init(tags: asset.tags, reviewStatus: asset.reviewStatus, shared: asset.shared, favorite: asset.favorite,
+    .init(tags: asset.tags, reviewStatus: asset.reviewStatus, favorite: asset.favorite,
           rating: asset.rating, notes: asset.notes)
 }
 
@@ -319,11 +312,21 @@ private func readAgentBatch(_ id: String, db: Database) throws -> AgentBatch {
 
 private func decodeAgentBatch(_ row: Row) throws -> AgentBatch {
     let data: Data = row["proposal"]
-    var batch = try JSONDecoder().decode(AgentBatch.self, from: data)
+    let batch = try JSONDecoder().decode(AgentBatch.self, from: data)
     guard batch.id == (row["id"] as String), let status = AgentBatch.Status(rawValue: row["status"])
     else { throw AgentChangeError.unknownBatch }
-    batch.status = status
-    return batch
+    // Historical batches can contain the former shared flag. Decode and expose only actionable changes.
+    let entries = batch.entries.compactMap { entry -> AgentBatch.Entry? in
+        if entry.before != entry.after { return entry }
+        guard entry.placement != nil else { return nil }
+        return .init(assetId: entry.assetId, name: entry.name, before: entry.before, after: entry.after,
+                     placement: entry.placement, affectedProjectIds: nil)
+    }
+    let projectIDs = Set(entries.flatMap { ($0.affectedProjectIds ?? []) + [$0.placement?.projectId].compactMap { $0 } })
+    let hasUnrecordedScope = entries.contains { $0.before != $0.after && $0.affectedProjectIds == nil }
+    let projects = hasUnrecordedScope ? batch.projects : batch.projects.filter { projectIDs.contains($0.id) }
+    return AgentBatch(id: batch.id, createdAt: batch.createdAt, entries: entries, projects: projects,
+                      categories: batch.categories, status: status)
 }
 
 private func setAgentStatus(_ id: String, status: AgentBatch.Status, db: Database) throws {

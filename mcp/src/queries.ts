@@ -13,7 +13,6 @@ export const searchInput = pageInput.extend({
   projectId: identifier.optional(),
   categoryId: identifier.optional(),
   includeSubcategories: z.boolean().default(true),
-  shared: z.boolean().optional(),
   favorite: z.boolean().optional(),
   reviewStatus: reviewStatus.optional(),
   tags: z.array(z.string().trim().min(1).max(100)).max(50).optional(),
@@ -21,7 +20,7 @@ export const searchInput = pageInput.extend({
   mimeType: z.string().trim().min(1).max(256).optional(),
   format: z.string().regex(/^\.?[a-z\d]+$/i).max(16).optional(),
   sort: assetSort.default('recent'),
-});
+}).strict();
 
 export type SearchInput = z.infer<typeof searchInput>;
 export type PageInput = z.infer<typeof pageInput>;

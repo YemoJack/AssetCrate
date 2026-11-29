@@ -19,7 +19,7 @@ enum ImportError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .libraryInUse: return "素材库正在使用。请完全退出 Electron 或等待另一轮导入结束后重试。"
+        case .libraryInUse: return "素材库正在使用。请等待其他写入操作结束后重试。"
         case .unsupportedImage: return "无法读取这张图片。"
         case .unsupportedAsset: return "无法读取该素材，或文件格式与扩展名不符。"
         case .externalModelResources: return "GLB 含外部资源引用。请导出包含资源的独立 GLB 文件。"
@@ -51,7 +51,7 @@ extension LibraryStore {
             let importer = ManagedImporter(queue: queue, vault: vault, assets: assets, thumbnails: thumbnails)
             try importer.recover()
             let target = try queue.read { try ImportTarget(scope: scope, db: $0) }
-            return importer.run(sources, mode: mode, target: target, shared: scope == .shared, trash: trash)
+            return importer.run(sources, mode: mode, target: target, trash: trash)
         }
     }
 
@@ -79,7 +79,7 @@ extension LibraryStore {
                     let hash = try sha256(source)
                     guard try state.matches(source) else { throw ImportError.sourceChanged }
                     try importer.importOne(source, state: state, hash: hash, mime: mime,
-                                           target: nil, shared: asset.shared, legacyID: asset.id)
+                                           target: nil, legacyID: asset.id)
                     result.imported += 1
                     do { try removeUnusedThumbnail(for: asset, in: library, queue: queue) }
                     catch { result.messages.append("\(asset.name) · 旧缩略图仍在索引目录。\(error.localizedDescription)") }
@@ -140,7 +140,6 @@ extension LibraryStore {
             ("file_identity", "TEXT"), ("sha256", "TEXT"),
             ("storage_mode", "TEXT NOT NULL DEFAULT 'legacy_external'"),
             ("original_source_path", "TEXT"), ("file_status", "TEXT NOT NULL DEFAULT 'ok'"),
-            ("shared", "INTEGER NOT NULL DEFAULT 0"),
             ("generation_json", "TEXT"),
             ("duration_ms", "INTEGER"),
         ]
@@ -196,7 +195,7 @@ private struct ManagedImporter {
     let assets: URL
     let thumbnails: URL
 
-    func run(_ sources: [URL], mode: ImportMode, target: ImportTarget?, shared: Bool, trash: (URL) throws -> Void) -> ImportResult {
+    func run(_ sources: [URL], mode: ImportMode, target: ImportTarget?, trash: (URL) throws -> Void) -> ImportResult {
         var result = ImportResult()
         var seen: Set<String> = []
         func visit(_ input: URL, explicit: Bool) {
@@ -222,15 +221,14 @@ private struct ManagedImporter {
                 let hash = try sha256(canonical)
                 guard try state.matches(canonical) else { throw ImportError.sourceChanged }
                 if let duplicate = try findDuplicate(hash, target: target) {
-                    let linked = try queue.write { db in
-                        if shared { try db.execute(sql: "UPDATE assets SET shared = 1 WHERE id = ?", arguments: [duplicate]) }
-                        return try target?.attach(duplicate, db: db) ?? false
-                    }
+                    let linked = try target.map { target in
+                        try queue.write { db in try target.attach(duplicate, db: db) }
+                    } ?? false
                     if linked { result.linked += 1 }
                     else { result.skipped += 1 }
                     return
                 }
-                try importOne(canonical, state: state, hash: hash, mime: mime, target: target, shared: shared)
+                try importOne(canonical, state: state, hash: hash, mime: mime, target: target)
                 result.imported += 1
                 if mode == .move {
                     do {
@@ -275,7 +273,7 @@ private struct ManagedImporter {
     }
 
     func importOne(_ source: URL, state: FileState, hash: String, mime: String,
-                   target: ImportTarget?, shared: Bool, legacyID: String? = nil) throws {
+                   target: ImportTarget?, legacyID: String? = nil) throws {
         let extensionName = mime == "image/jpeg" ? "jpg" : "png"
         let file = StagedAsset(id: legacyID ?? newIdentifier(), filename: source.lastPathComponent,
                                suffix: legacyID == nil ? extensionName : "managed.\(extensionName)")
@@ -315,11 +313,11 @@ private struct ManagedImporter {
                     try db.execute(sql: """
                         INSERT INTO assets (
                             id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status, imported_at,
-                            file_identity, sha256, storage_mode, original_source_path, file_status, shared, generation_json, duration_ms
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?)
+                            file_identity, sha256, storage_mode, original_source_path, file_status, generation_json, duration_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?, ?, 'managed', ?, 'ok', ?, ?)
                         """, arguments: [
                             file.id, file.filename, destination.path, mime, state.size, dimensions.width, dimensions.height,
-                            thumbnailPath, nowMilliseconds(), FileState(copied).identity, hash, source.path, shared,
+                            thumbnailPath, nowMilliseconds(), FileState(copied).identity, hash, source.path,
                             generation, dimensions.durationMS,
                         ])
                 }

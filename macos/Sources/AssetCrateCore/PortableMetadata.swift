@@ -26,7 +26,6 @@ private struct PortableAsset: Codable {
     let reviewStatus: String
     let rating: Int
     let favorite: Bool
-    let shared: Bool
     let notes: String
     let memberships: [PortableMembership]
 }
@@ -176,7 +175,7 @@ func flushPortableMetadata(in index: URL, queue: DatabaseQueue) throws -> Portab
                 return (PortableAsset(assetId: id, filename: original.lastPathComponent, name: asset.name,
                                       sha256: row["sha256"], originalSourcePath: row["original_source_path"], importedAt: asset.importedAt,
                                       tags: asset.tags, reviewStatus: asset.reviewStatus, rating: asset.rating, favorite: asset.favorite,
-                                      shared: asset.shared, notes: asset.notes, memberships: memberships), original)
+                                      notes: asset.notes, memberships: memberships), original)
             }
             if let (metadata, original) = item {
                 let output = original.deletingLastPathComponent().appendingPathComponent(metadataName)
@@ -315,11 +314,11 @@ private func restorePortableAsset(_ item: PortableAsset, original: URL, mime: St
     let labels = String(decoding: try JSONEncoder().encode(item.tags), as: UTF8.self)
     try db.execute(sql: """
         INSERT INTO assets (id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status, imported_at,
-            file_identity, sha256, storage_mode, original_source_path, file_status, shared, favorite, rating, notes, tags_json,
+            file_identity, sha256, storage_mode, original_source_path, file_status, favorite, rating, notes, tags_json,
             generation_json, duration_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?, ?, ?, ?)
         """, arguments: [item.assetId, item.name, original.path, mime, state.size, derived.width, derived.height, thumbnailPath,
-                          item.reviewStatus, item.importedAt, state.identity, hash, item.originalSourcePath, item.shared,
+                          item.reviewStatus, item.importedAt, state.identity, hash, item.originalSourcePath,
                           item.favorite, item.rating, item.notes, labels, generation, derived.durationMS])
     var missing: [String] = []
     for membership in item.memberships {

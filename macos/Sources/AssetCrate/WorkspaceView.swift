@@ -3,13 +3,16 @@ import AssetCrateCore
 import SwiftUI
 
 struct WorkspaceView: View {
+    static let panelAnimationDuration = 0.26
     @ObservedObject var workspace: Workspace
     @State private var mode: GridMode = .grid
-    @State private var zoom: CGFloat = 185
+    @State private var zoom: CGFloat = 210
     @State private var preview: LibraryAsset?
     @State private var projectDraft: ProjectDraft?
     @State private var assignment: AssignmentDraft?
+    @State private var showsSidebar = true
     @State private var showsInspector = true
+    @State private var showsLayoutPopover = false
     @State private var review: AssetReview?
     @State private var format: String?
     @State private var tag: String?
@@ -18,7 +21,33 @@ struct WorkspaceView: View {
     @State private var sorting = AssetSort.recent
     @State private var showsSettings = false
     @State private var fileDropTarget = false
+    @State private var expandedProjects: Set<String> = []
+    @State private var expandedCategories: Set<String> = []
     @FocusState private var searching: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private let sidebarWidth: CGFloat = 224
+    private let inspectorWidth: CGFloat = 286
+    private var occupiedPanelWidth: CGFloat {
+        (showsSidebar ? sidebarWidth + 1 : 0) + (showsInspector ? inspectorWidth + 1 : 0)
+    }
+
+    private var sidebarFill: Color {
+        colorScheme == .dark ? Color(red: 0.10, green: 0.105, blue: 0.12) : Color(red: 0.968, green: 0.969, blue: 0.975)
+    }
+
+    private var canvasFill: Color {
+        colorScheme == .dark ? Color(red: 0.075, green: 0.08, blue: 0.09) : Color.white
+    }
+
+    private var pillFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.06) : Color.white
+    }
+
+    private var subtleBorder: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08)
+    }
 
     var body: some View {
         let assets = sorting.order(workspace.matchingAssets.filter { asset in
@@ -27,50 +56,34 @@ struct WorkspaceView: View {
                 && (tag == nil || asset.tags.contains(tag ?? ""))
                 && asset.rating >= rating && (!favoritesOnly || asset.favorite)
         })
-        NavigationSplitView {
-            sidebar
-                .navigationSplitViewColumnWidth(min: 175, ideal: 220)
-        } detail: {
-            HSplitView {
-                canvas(assets)
-                    .frame(minWidth: 380, idealWidth: 900, maxWidth: .infinity, maxHeight: .infinity)
-                    .layoutPriority(1)
-                if showsInspector {
-                    detail(assets)
-                        .frame(minWidth: 240, idealWidth: 300, maxWidth: 380, maxHeight: .infinity)
+        GeometryReader { window in
+            HStack(spacing: 0) {
+                collapsiblePanel(width: sidebarWidth + 1, visible: showsSidebar, alignment: .trailing) {
+                    sidebar
+                        .frame(width: sidebarWidth)
+                        .background(sidebarFill)
+                    Rectangle()
+                        .fill(subtleBorder)
+                        .frame(width: 1)
+                }
+                canvas(assets, collectionWidth: max(1, window.size.width - occupiedPanelWidth))
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                    .background(canvasFill)
+                    .clipped()
+                collapsiblePanel(width: inspectorWidth + 1, visible: showsInspector, alignment: .leading) {
+                    Rectangle()
+                        .fill(subtleBorder)
+                        .frame(width: 1)
+                    inspectorColumn(assets)
+                        .frame(width: inspectorWidth)
+                        .background(sidebarFill)
                 }
             }
         }
-        .navigationSplitViewStyle(.balanced)
-        .onChange(of: workspace.scope) { workspace.selection.removeAll() }
-        .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Button(action: workspace.chooseIndex) {
-                    Label("打开素材库索引", systemImage: "folder")
-                }
-                .disabled(workspace.loading)
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button { showsSettings = true } label: {
-                    Label("素材库设置", systemImage: "gearshape")
-                }
-                .keyboardShortcut(",")
-                .disabled(workspace.snapshot == nil)
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button { showsInspector.toggle() } label: {
-                    Label(showsInspector ? "隐藏详情" : "显示详情", systemImage: "sidebar.trailing")
-                }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    Button("复制导入…") { workspace.chooseImport(.copy) }
-                    Button("移入托管库…") { workspace.chooseImport(.move) }
-                } label: {
-                    Label("导入", systemImage: "square.and.arrow.down")
-                }
-                .disabled(workspace.snapshot == nil || workspace.loading)
-            }
+        .ignoresSafeArea(.all, edges: .top)
+        .onChange(of: workspace.scope) {
+            workspace.selection.removeAll()
+            if let projectID = workspace.scope.projectID { expandedProjects.insert(projectID) }
         }
         .sheet(item: $preview) { asset in
             if let snapshot = workspace.snapshot {
@@ -101,6 +114,22 @@ struct WorkspaceView: View {
         .alert(item: feedbackBinding(settings: false), content: alert)
     }
 
+    private func collapsiblePanel<Content: View>(width: CGFloat, visible: Bool, alignment: Alignment,
+                                                 @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 0, content: content)
+            .frame(width: width)
+            .frame(width: visible ? width : 0, alignment: alignment)
+            .clipped()
+            .accessibilityHidden(!visible)
+            .allowsHitTesting(visible)
+    }
+
+    private func togglePanel(_ visibility: Binding<Bool>) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: Self.panelAnimationDuration)) {
+            visibility.wrappedValue.toggle()
+        }
+    }
+
     private func feedbackBinding(settings: Bool) -> Binding<Workspace.Feedback?> {
         Binding(get: { showsSettings == settings ? workspace.feedback : nil }, set: { workspace.feedback = $0 })
     }
@@ -114,164 +143,398 @@ struct WorkspaceView: View {
         return Alert(title: Text(feedback.title), message: Text(feedback.message), dismissButton: .default(Text("好")))
     }
 
+    // MARK: - 左侧极简侧栏（参考 Sooty 风格）
+
     private var sidebar: some View {
-        List(selection: Binding<LibraryScope?>(
-            get: { workspace.scope },
-            set: { if let scope = $0 { workspace.scope = scope } }
-        )) {
-            Section("素材库") {
-                Label("全部素材", systemImage: "photo.on.rectangle").tag(LibraryScope.all)
-                Label("未归类", systemImage: "tray").tag(LibraryScope.unassigned)
-                Label("共享素材", systemImage: "person.2").tag(LibraryScope.shared)
-                Label("我的收藏", systemImage: "star").tag(LibraryScope.favorites)
-            }
-            if let snapshot = workspace.snapshot {
-                let active = snapshot.projects.filter { !$0.archived }
-                let archived = snapshot.projects.filter(\.archived)
-                if !active.isEmpty { projectSection("项目", projects: active, snapshot: snapshot) }
-                if !archived.isEmpty { projectSection("已归档项目", projects: archived, snapshot: snapshot) }
-            }
-        }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) {
-            if let snapshot = workspace.snapshot {
-                HStack {
-                    Button { projectDraft = .newProject } label: {
-                        Image(systemName: "plus")
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(workspace.loading)
-                    .accessibilityLabel("新建项目")
-                    .help("新建项目")
-                    if workspace.loading { ProgressView().controlSize(.small) }
-                    Spacer()
-                    Button {
-                        NSWorkspace.shared.open(snapshot.vaultURL)
-                    } label: {
-                        Image(systemName: "folder")
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("打开托管库文件夹")
-                    .help("打开托管库文件夹")
+        let snapshot = workspace.snapshot
+        let assignedIDs = Set(snapshot?.memberships.map(\.assetID) ?? [])
+        let totalCount = snapshot?.assets.count ?? 0
+        let unassignedCount = snapshot?.assets.filter { !assignedIDs.contains($0.id) }.count ?? 0
+        let favoriteCount = snapshot?.assets.filter(\.favorite).count ?? 0
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Spacer().frame(width: 68)
+                chromeIconButton("sidebar.leading", help: "收起侧栏") {
+                    togglePanel($showsSidebar)
                 }
-                .padding(12)
+                Menu {
+                    Button("复制导入素材…") { workspace.chooseImport(.copy) }
+                        .disabled(!workspace.canImport)
+                    Button("从剪贴板导入", action: workspace.importFromClipboard)
+                        .disabled(!workspace.canImport)
+                    Button("移入托管库…") { workspace.chooseImport(.move) }
+                        .disabled(!workspace.canImport)
+                    Divider()
+                    Button("新建项目…") { projectDraft = .newProject }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(workspace.snapshot == nil || workspace.loading)
+                .help("导入素材或新建项目")
+                Spacer()
+                chromeIconButton("gearshape", help: "素材库设置 (⌘,)") { showsSettings = true }
+                    .keyboardShortcut(",")
+                    .disabled(workspace.snapshot == nil)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 44)
+
+            if let snapshot {
+                Menu {
+                    Button("打开其他索引…") { workspace.chooseIndex() }
+                    Button("新建素材库…") { workspace.createIndex() }
+                    Divider()
+                    Button("在 Finder 中打开托管库") { NSWorkspace.shared.open(snapshot.vaultURL) }
+                    Button("重新读取素材库") { workspace.reload() }
+                } label: {
+                    HStack(spacing: 8) {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.primary.opacity(0.10))
+                            .frame(width: 22, height: 22)
+                            .overlay {
+                                Image(systemName: "shippingbox.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.primary)
+                            }
+                        Text(snapshot.projects.first { $0.id == workspace.scope.projectID }?.name ?? "AssetCrate")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer()
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .padding(.horizontal, 6)
+                .padding(.bottom, 6)
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    sidebarRow(title: "全部素材", symbol: "square.grid.2x2.fill", count: totalCount, scope: .all)
+                    sidebarRow(title: "未归类", symbol: "tray.fill", count: unassignedCount, scope: .unassigned)
+                    sidebarRow(title: "我的收藏", symbol: "star.fill", count: favoriteCount, scope: .favorites)
+
+                    if let snapshot {
+                        let active = snapshot.projects.filter { !$0.archived }
+                        projectSectionHeader
+                        if active.isEmpty {
+                            Button { projectDraft = .newProject } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "plus.circle")
+                                        .font(.system(size: 12))
+                                    Text("新建第一个项目")
+                                        .font(.system(size: 12.5))
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(workspace.loading)
+                        } else {
+                            projectTree(active, snapshot: snapshot)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+            }
+
+            if workspace.loading {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("正在处理…").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
             }
         }
     }
 
-    private func projectSection(_ title: String, projects: [LibraryProject], snapshot: LibrarySnapshot) -> some View {
+    private var projectSectionHeader: some View {
+        HStack {
+            Text("项目")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.tertiary)
+            Spacer()
+            Button { projectDraft = .newProject } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(workspace.loading)
+            .help("新建项目")
+            .accessibilityLabel("新建项目")
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 3)
+        .padding(.top, 16)
+        .padding(.bottom, 4)
+    }
+
+    private func sidebarRow(title: String, symbol: String, count: Int?, scope: LibraryScope) -> some View {
+        let selected = workspace.scope == scope
+        return Button {
+            workspace.scope = scope
+        } label: {
+            SidebarRowChrome(title: title, symbol: symbol, count: count, selected: selected, indent: 0, colorScheme: colorScheme)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func projectTree(_ projects: [LibraryProject], snapshot: LibrarySnapshot) -> some View {
         let categoriesByProject = Dictionary(grouping: snapshot.categories, by: \.projectID)
-        return Section(title) {
-            ForEach(projects) { project in
-                let categoriesByParent = Dictionary(grouping: categoriesByProject[project.id] ?? [], by: \.parentID)
-                DisclosureGroup {
-                    NavigationAssetTarget(title: "项目内未分类", symbol: "tray", acceptsDrop: !project.archived,
-                                          onDrop: { receive($0, into: ProjectPlacement(project.id)) }) {
+        let membersByProject = Dictionary(grouping: snapshot.memberships, by: \.projectID)
+        return ForEach(projects) { project in
+            let categoriesByParent = Dictionary(grouping: categoriesByProject[project.id] ?? [], by: \.parentID)
+            let projectMembers = membersByProject[project.id] ?? []
+            let uncategorizedCount = projectMembers.filter { $0.categoryID == nil }.count
+            let isExpanded = expandedProjects.contains(project.id)
+            VStack(alignment: .leading, spacing: 2) {
+                NavigationAssetTarget(
+                    title: project.name,
+                    symbol: isExpanded ? "folder.fill" : "folder",
+                    count: projectMembers.count,
+                    selected: workspace.scope == .project(project.id),
+                    indent: 0,
+                    disclosure: isExpanded,
+                    onToggleDisclosure: {
+                        if isExpanded { expandedProjects.remove(project.id) }
+                        else { expandedProjects.insert(project.id) }
+                    },
+                    onSelect: { workspace.scope = .project(project.id) },
+                    acceptsDrop: !project.archived,
+                    onDrop: { receive($0, into: ProjectPlacement(project.id)) }
+                ) {
+                    projectActions(project, snapshot: snapshot)
+                }
+                if isExpanded {
+                    NavigationAssetTarget(
+                        title: "项目内未分类",
+                        symbol: "tray",
+                        count: uncategorizedCount,
+                        selected: workspace.scope == .uncategorized(project.id),
+                        indent: 1,
+                        disclosure: nil,
+                        onToggleDisclosure: nil,
+                        onSelect: { workspace.scope = .uncategorized(project.id) },
+                        acceptsDrop: !project.archived,
+                        onDrop: { receive($0, into: ProjectPlacement(project.id)) }
+                    ) {
                         targetActions(.uncategorized(project.id), archived: project.archived)
                     }
-                        .tag(LibraryScope.uncategorized(project.id))
-                    CategoryRows(projectID: project.id, parent: nil, children: categoriesByParent,
-                                 acceptsDrop: !project.archived, drop: { category, providers in
-                        receive(providers, into: ProjectPlacement(project.id, category.id))
-                    }) { category in
-                        AnyView(categoryActions(category, archived: project.archived))
-                    }
-                } label: {
-                    NavigationAssetTarget(title: project.name, symbol: "folder", acceptsDrop: !project.archived,
-                                          onDrop: { receive($0, into: ProjectPlacement(project.id)) }) {
-                        projectActions(project, snapshot: snapshot)
-                    }
+                    CategoryTreeRows(
+                        projectID: project.id,
+                        parent: nil,
+                        indent: 1,
+                        children: categoriesByParent,
+                        members: projectMembers,
+                        selectedScope: workspace.scope,
+                        expanded: $expandedCategories,
+                        acceptsDrop: !project.archived,
+                        onSelect: { workspace.scope = $0 },
+                        drop: { category, providers in receive(providers, into: ProjectPlacement(project.id, category.id)) },
+                        actions: { category in AnyView(categoryActions(category, archived: project.archived)) }
+                    )
                 }
-                .tag(LibraryScope.project(project.id))
             }
         }
     }
 
-    private func receive(_ references: [AssetDragReference], into placement: ProjectPlacement) -> Bool {
-        guard let index = workspace.snapshot?.indexURL, !workspace.loading else { return false }
-        let ids = Set(references.filter { $0.indexPath == index.path }.map(\.id))
-        guard !ids.isEmpty else { return false }
-        // Let AppKit finish the drag before the first-write confirmation opens.
-        Task { workspace.change(.assign(assets: ids, to: [placement])) }
-        return true
+    // MARK: - 中栏画布 + 单层悬浮胶囊顶栏
+
+    private var activeFilterCount: Int {
+        (review != nil ? 1 : 0) + (format != nil ? 1 : 0) + (tag != nil ? 1 : 0) + (rating > 0 ? 1 : 0) + (favoritesOnly ? 1 : 0)
     }
 
-    private func canvas(_ assets: [LibraryAsset]) -> some View {
-        let selectedCount = assets.lazy.filter { workspace.selection.contains($0.id) }.count
+    private var scopeTitle: String {
+        guard let snapshot = workspace.snapshot else { return "AssetCrate" }
+        switch workspace.scope {
+        case .all: return "全部素材"
+        case .unassigned: return "未归类"
+        case .favorites: return "我的收藏"
+        case .project(let id):
+            return snapshot.projects.first { $0.id == id }?.name ?? "项目"
+        case .uncategorized(let id):
+            let name = snapshot.projects.first { $0.id == id }?.name ?? "项目"
+            return "\(name) · 未分类"
+        case .category(let projectID, let categoryID):
+            let projectName = snapshot.projects.first { $0.id == projectID }?.name ?? "项目"
+            let categoryName = snapshot.categories.first { $0.id == categoryID }?.name ?? "分类"
+            return "\(projectName) / \(categoryName)"
+        }
+    }
+
+    private func canvas(_ assets: [LibraryAsset], collectionWidth: CGFloat) -> some View {
+        let scopedTotal = workspace.matchingAssets.count
+
         return VStack(spacing: 0) {
-            HStack {
-                Button { searching = true } label: { Image(systemName: "magnifyingglass") }
-                    .buttonStyle(.borderless)
+            HStack(spacing: 10) {
+                if !showsSidebar {
+                    Spacer().frame(width: 68)
+                    chromeIconButton("sidebar.leading", help: "展开侧栏") {
+                        togglePanel($showsSidebar)
+                    }
+                }
+
+                // 合并「当前视图 + 数量 + 搜索框」为单颗 Sooty 风格悬浮胶囊
+                HStack(spacing: 8) {
+                    Text(scopeTitle)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(assets.count == scopedTotal ? "\(assets.count)" : "\(assets.count)/\(scopedTotal)")
+                        .font(.system(size: 12, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Rectangle()
+                        .fill(subtleBorder)
+                        .frame(width: 1, height: 14)
+                        .padding(.horizontal, 2)
+                    Button { searching = true } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
                     .keyboardShortcut("k")
                     .accessibilityLabel("聚焦素材搜索")
-                TextField("搜索文件名、标签和备注", text: $workspace.query)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($searching)
-                filters
+                    TextField("搜索文件名、标签、备注或提示词", text: $workspace.query)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .focused($searching)
+                    if !workspace.query.isEmpty {
+                        Button { workspace.query = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 34)
+                .frame(maxWidth: 460)
+                .background(pillFill, in: Capsule())
+                .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.04), radius: 4, y: 1)
+
+                Spacer(minLength: 8)
+
                 if let project = workspace.scope.projectID,
                    workspace.snapshot?.projects.first(where: { $0.id == project })?.archived == false {
                     Button {
                         assignment = AssignmentDraft(assets: nil, target: placement(workspace.scope))
-                    } label: { Label("从素材库添加", systemImage: "plus") }
+                    } label: {
+                        Label("从库添加", systemImage: "plus")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 11)
+                            .frame(height: 32)
+                            .background(pillFill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
                     .disabled(workspace.loading)
                 }
-                if mode == .grid {
-                    Slider(value: $zoom, in: 105...310)
-                        .frame(width: 90)
-                        .accessibilityLabel("缩略图大小")
-                }
-                Picker("显示方式", selection: $mode) {
-                    ForEach(GridMode.allCases) { mode in
-                        Label(mode.title, systemImage: mode.symbol).tag(mode)
+
+                // 右侧「筛选 | 视图与缩放」分组胶囊
+                HStack(spacing: 0) {
+                    filters
+                        .padding(.horizontal, 10)
+                    Rectangle()
+                        .fill(subtleBorder)
+                        .frame(width: 1, height: 14)
+                    Button { showsLayoutPopover.toggle() } label: {
+                        Image(systemName: mode.symbol)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("显示方式与缩略图大小")
+                    .popover(isPresented: $showsLayoutPopover, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Picker("显示方式", selection: $mode) {
+                                ForEach(GridMode.allCases) { item in
+                                    Label(item.title, systemImage: item.symbol).tag(item)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            if mode == .grid {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text("缩略图大小").font(.caption).foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text("\(Int(zoom)) pt").font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+                                    }
+                                    Slider(value: $zoom, in: 120...320)
+                                        .controlSize(.small)
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .frame(width: 210)
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-            .padding(12)
-            Divider()
-            if let snapshot = workspace.snapshot, !assets.isEmpty {
-                AssetCollection(snapshot: snapshot, assets: assets, loader: workspace.loader,
-                                mode: mode, tileWidth: zoom, selection: $workspace.selection, onPreview: { preview = $0 },
-                                onDelete: { workspace.delete(selectedIDs(assets)) },
-                                onRating: { workspace.edit([.rating($0)], ids: selectedIDs(assets)) })
-                    .overlay(alignment: .bottom) {
-                        let ids = selectedIDs(assets)
-                        if ids.count > 1 { bulkActions(ids).padding(9) }
-                    }
-                Divider()
-                HStack {
-                    Text("\(assets.count) 项")
-                    Spacer()
-                    if selectedCount > 0 { Text("已选 \(selectedCount) 项") }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .frame(height: 26)
-            } else if workspace.loading {
-                ProgressView("正在读取素材库")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if workspace.snapshot == nil {
-                ContentUnavailableView {
-                    Label("打开素材库", systemImage: "photo.on.rectangle")
-                } description: {
-                    Text("选择现有 AssetCrate 素材库的 SQLite 索引。")
-                } actions: {
-                    Button("打开索引…", action: workspace.chooseIndex)
-                    Button("新建素材库…", action: workspace.createIndex)
-                }
-            } else {
-                ContentUnavailableView {
-                    Label("没有素材", systemImage: "magnifyingglass")
-                } actions: {
-                    if let place = placement(workspace.scope),
-                       workspace.snapshot?.projects.first(where: { $0.id == place.projectID })?.archived == false {
-                        Button("从素材库添加") { assignment = AssignmentDraft(assets: nil, target: place) }
+                .frame(height: 32)
+                .background(pillFill, in: Capsule())
+                .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.04), radius: 4, y: 1)
+
+                if !showsInspector {
+                    chromeIconButton("sidebar.trailing", help: "显示详情栏") {
+                        togglePanel($showsInspector)
                     }
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+
+            ZStack(alignment: .topLeading) {
+                if let snapshot = workspace.snapshot {
+                    AssetCollection(snapshot: snapshot, assets: assets, loader: workspace.loader,
+                                    mode: mode, tileWidth: zoom, scope: workspace.scope,
+                                    panelWidth: occupiedPanelWidth,
+                                    reduceMotion: reduceMotion, selection: $workspace.selection, onPreview: { preview = $0 },
+                                    onDelete: { workspace.delete(selectedIDs(assets)) },
+                                    onRating: { workspace.edit([.rating($0)], ids: selectedIDs(assets)) })
+                        .frame(width: collectionWidth)
+                        .transaction { $0.animation = nil }
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        .accessibilityHidden(assets.isEmpty)
+                        .overlay(alignment: .bottom) {
+                            let ids = selectedIDs(assets)
+                            if ids.count > 1 { bulkActions(ids).padding(14) }
+                        }
+                }
+                if assets.isEmpty {
+                    canvasPlaceholder
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .dropDestination(for: URL.self) { urls, _ in
             guard !workspace.loading, let snapshot = workspace.snapshot,
@@ -284,26 +547,172 @@ struct WorkspaceView: View {
         } isTargeted: { fileDropTarget = $0 && workspace.snapshot != nil }
         .overlay {
             if fileDropTarget {
-                RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor, lineWidth: 2)
-                    .padding(3)
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.accentColor, lineWidth: 2)
+                    .padding(6)
                     .allowsHitTesting(false)
             }
         }
     }
 
-    private func detail(_ assets: [LibraryAsset]) -> some View {
+    @ViewBuilder
+    private var canvasPlaceholder: some View {
+        if workspace.loading {
+            ProgressView("正在读取素材库")
+        } else if workspace.snapshot == nil {
+            ContentUnavailableView {
+                Label("打开素材库", systemImage: "photo.on.rectangle")
+            } description: {
+                Text("选择现有 AssetCrate 素材库的 SQLite 索引，或新建一个托管库。")
+            } actions: {
+                Button("打开索引…", action: workspace.chooseIndex)
+                Button("新建素材库…", action: workspace.createIndex)
+            }
+        } else {
+            ContentUnavailableView {
+                Label("这里还没有素材", systemImage: "photo.on.rectangle.angled")
+            } description: {
+                Text("可直接把图片、音频或 3D 模型拖入此窗口。")
+            } actions: {
+                if let place = placement(workspace.scope),
+                   workspace.snapshot?.projects.first(where: { $0.id == place.projectID })?.archived == false {
+                    Button("从素材库添加") { assignment = AssignmentDraft(assets: nil, target: place) }
+                }
+                Button("导入素材…") { workspace.chooseImport(.copy) }
+                    .disabled(!workspace.canImport)
+                Button("从剪贴板导入", action: workspace.importFromClipboard)
+                    .disabled(!workspace.canImport)
+            }
+        }
+    }
+
+    // MARK: - 右侧全高详情栏（含空态概览卡片）
+
+    private func inspectorColumn(_ assets: [LibraryAsset]) -> some View {
         let selected = assets.first { workspace.selection.contains($0.id) }
-        return Group {
+        return VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                chromeIconButton("sidebar.trailing", help: "隐藏详情栏") {
+                    togglePanel($showsInspector)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 44)
+
             if let snapshot = workspace.snapshot, let asset = selected {
                 AssetInspector(snapshot: snapshot, asset: asset, loader: workspace.loader, workspace: workspace,
                                onPreview: { preview = asset },
                                onAssign: { assignment = AssignmentDraft(assets: [asset.id], target: nil) })
                     .id(asset.id)
             } else {
-                ContentUnavailableView("选择素材", systemImage: "info.circle")
+                scopeOverview(assets)
             }
         }
     }
+
+    private func scopeOverview(_ assets: [LibraryAsset]) -> some View {
+        let approved = assets.filter { $0.reviewStatus == AssetReview.approved.rawValue }.count
+        let inbox = assets.filter { $0.reviewStatus == AssetReview.inbox.rawValue }.count
+        let archived = assets.filter { $0.reviewStatus == AssetReview.archived.rawValue }.count
+        let totalSize = assets.reduce(Int64(0)) { $0 + $1.size }
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(scopeTitle)
+                        .font(.system(size: 16, weight: .semibold))
+                    Text("\(assets.count) 项素材 · \(ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("审核进度").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        statPill("已采纳", count: approved, color: .green)
+                        statPill("待筛选", count: inbox, color: .orange)
+                        statPill("已归档", count: archived, color: .secondary)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(pillFill, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(subtleBorder, lineWidth: 1))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("快捷操作").font(.caption).foregroundStyle(.secondary)
+                    Button {
+                        workspace.chooseImport(.copy)
+                    } label: {
+                        Label("导入素材到当前位置…", systemImage: "square.and.arrow.down")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .background(pillFill, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(subtleBorder, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!workspace.canImport)
+
+                    if let projectID = workspace.scope.projectID,
+                       workspace.snapshot?.projects.first(where: { $0.id == projectID })?.archived == false {
+                        Button {
+                            workspace.syncApprovedAssets(workspace.scope)
+                        } label: {
+                            Label("同步已采纳素材到工程…", systemImage: "arrow.triangle.2.circlepath")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .background(pillFill, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(subtleBorder, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(workspace.loading || approved == 0)
+                    }
+                }
+
+                Text("单击任意素材查看详情，双击或按空格打开原图预览。")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 4)
+            }
+            .padding(16)
+        }
+    }
+
+    private func statPill(_ label: String, count: Int, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Circle().fill(color).frame(width: 6, height: 6)
+                Text(label).font(.caption2).foregroundStyle(.secondary)
+            }
+            Text("\(count)")
+                .font(.system(size: 15, weight: .semibold, design: .rounded).monospacedDigit())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func chromeIconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13.5, weight: .regular))
+                .foregroundStyle(.secondary)
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
+    }
+
+    private func receive(_ references: [AssetDragReference], into placement: ProjectPlacement) -> Bool {
+        guard let index = workspace.snapshot?.indexURL, !workspace.loading else { return false }
+        let ids = Set(references.filter { $0.indexPath == index.path }.map(\.id))
+        guard !ids.isEmpty else { return false }
+        Task { workspace.change(.assign(assets: ids, to: [placement])) }
+        return true
+    }
+
     private func selectedIDs(_ assets: [LibraryAsset]) -> Set<String> {
         workspace.selection.intersection(assets.lazy.map(\.id))
     }
@@ -334,22 +743,41 @@ struct WorkspaceView: View {
             Picker("排序方式", selection: $sorting) {
                 ForEach(AssetSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
-            Button("清除筛选") {
-                review = nil
-                format = nil
-                tag = nil
-                rating = 0
-                favoritesOnly = false
+            if activeFilterCount > 0 {
+                Divider()
+                Button("清除全部筛选") {
+                    review = nil
+                    format = nil
+                    tag = nil
+                    rating = 0
+                    favoritesOnly = false
+                }
             }
         } label: {
-            Label("筛选与排序", systemImage: "line.3.horizontal.decrease.circle")
+            HStack(spacing: 4) {
+                Image(systemName: activeFilterCount > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(activeFilterCount > 0 ? Color.accentColor : .secondary)
+                if activeFilterCount > 0 {
+                    Text("\(activeFilterCount)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .frame(height: 32)
+            .contentShape(Rectangle())
         }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
+        .help("筛选与排序")
     }
 
     private func bulkActions(_ ids: Set<String>) -> some View {
-        HStack {
-            Text("已选 \(ids.count) 项").font(.caption)
+        HStack(spacing: 8) {
+            Text("已选 \(ids.count) 项")
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .padding(.horizontal, 4)
             Button("归类") { assignment = AssignmentDraft(assets: ids, target: nil) }
             Menu("审核") {
                 ForEach(AssetReview.allCases) { status in
@@ -359,7 +787,7 @@ struct WorkspaceView: View {
             Button("收藏") { workspace.edit([.favorite(true)], ids: ids) }
             if let project = workspace.scope.projectID,
                workspace.snapshot?.projects.first(where: { $0.id == project })?.archived == false {
-                Button("解除当前项目归属") { workspace.change(.unassign(assets: ids, project: project)) }
+                Button("移出项目") { workspace.change(.unassign(assets: ids, project: project)) }
             }
             Button("导出") { workspace.export(ids, scope: workspace.scope) }
             Button(role: .destructive) { workspace.delete(ids) } label: {
@@ -367,12 +795,19 @@ struct WorkspaceView: View {
             }
             .help("移到废纸篓")
             .accessibilityLabel("移到废纸篓")
-            Button("取消选择") { workspace.selection.removeAll() }
+            Button { workspace.selection.removeAll() } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.borderless)
+            .help("取消选择")
         }
+        .controlSize(.small)
         .disabled(workspace.loading)
-        .padding(9)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
-        .shadow(radius: 4)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1))
+        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
     }
 
     @ViewBuilder
@@ -416,8 +851,7 @@ struct WorkspaceView: View {
         if !archived {
             Button("从素材库添加…") { assignment = AssignmentDraft(assets: nil, target: placement(scope)) }
         }
-        Button("导出（包含共享素材）…") { workspace.export(nil, scope: scope) }
-        Button("导出（排除共享素材）…") { workspace.export(nil, scope: scope, includeShared: false) }
+        Button("导出…") { workspace.export(nil, scope: scope) }
         switch scope {
         case .project, .category: Button("同步已采纳素材到工程…") { workspace.syncApprovedAssets(scope) }
         default: EmptyView()
@@ -440,7 +874,52 @@ struct WorkspaceView: View {
         alert.addButton(withTitle: "取消")
         return alert.runModal() == .alertFirstButtonReturn
     }
+}
 
+private struct SidebarRowChrome: View {
+    let title: String
+    let symbol: String
+    let count: Int?
+    let selected: Bool
+    let indent: Int
+    let colorScheme: ColorScheme
+    @State private var hovered = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 13))
+                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                .frame(width: 16)
+            Text(title)
+                .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                .foregroundStyle(.primary)
+                .opacity(selected ? 1 : 0.85)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if let count {
+                Text("\(count)")
+                    .font(.system(size: 11.5, design: .rounded).monospacedDigit())
+                    .foregroundStyle(selected ? .primary : .tertiary)
+                    .opacity(selected ? 0.75 : 1)
+            }
+        }
+        .padding(.leading, CGFloat(indent) * 14 + 10)
+        .padding(.trailing, 10)
+        .padding(.vertical, 6.5)
+        .background {
+            if selected {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.11) : Color.white)
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 3, y: 1)
+            } else if hovered {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .onHover { hovered = $0 }
+    }
 }
 
 private enum AssetSort: String, CaseIterable {
@@ -466,23 +945,32 @@ private enum AssetSort: String, CaseIterable {
 private struct LibrarySettings: View {
     @ObservedObject var workspace: Workspace
     @Environment(\.dismiss) private var dismiss
+    @State private var projectToDelete: LibraryProject?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             Text("素材库设置").font(.title2)
-            if let library = workspace.snapshot {
-                LabeledContent("索引", value: library.indexURL.path).textSelection(.enabled)
-                LabeledContent("托管库", value: library.vaultURL.path).textSelection(.enabled)
-                LabeledContent("旧外链", value: "\(library.assets.filter { $0.storageMode == "legacy_external" }.count) 项")
-                HStack {
-                    Button("搬迁托管库…", action: workspace.relocateVault)
-                    Button("迁入旧外链", action: workspace.migrateLegacyAssets)
-                        .disabled(!library.assets.contains { $0.storageMode == "legacy_external" })
-                    if library.hasPendingVaultMove {
-                        Button("重试搬迁恢复", action: workspace.finishVaultMove)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 13) {
+                    if let library = workspace.snapshot {
+                        LabeledContent("索引", value: library.indexURL.path).textSelection(.enabled)
+                        LabeledContent("托管库", value: library.vaultURL.path).textSelection(.enabled)
+                        LabeledContent("旧外链", value: "\(library.assets.filter { $0.storageMode == "legacy_external" }.count) 项")
+                        HStack {
+                            Button("搬迁托管库…", action: workspace.relocateVault)
+                            Button("迁入旧外链", action: workspace.migrateLegacyAssets)
+                                .disabled(!library.assets.contains { $0.storageMode == "legacy_external" })
+                            if library.hasPendingVaultMove {
+                                Button("重试搬迁恢复", action: workspace.finishVaultMove)
+                            }
+                        }
+                        .disabled(workspace.loading)
+                        Divider()
+                        archivedProjects(library)
                     }
                 }
-                .disabled(workspace.loading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 4)
             }
             HStack {
                 if workspace.loading { ProgressView().controlSize(.small) }
@@ -491,67 +979,200 @@ private struct LibrarySettings: View {
             }
         }
         .padding(20)
-        .frame(width: 580)
-    }
-}
-
-private struct CategoryRows: View {
-    let projectID: String
-    let parent: String?
-    let children: [String?: [LibraryCategory]]
-    var ancestors: Set<String> = []
-    let acceptsDrop: Bool
-    let drop: (LibraryCategory, [AssetDragReference]) -> Bool
-    let actions: (LibraryCategory) -> AnyView
-
-    var body: some View {
-        ForEach((children[parent] ?? []).filter { !ancestors.contains($0.id) }) { category in
-            if children[category.id]?.isEmpty == false {
-                DisclosureGroup {
-                    CategoryRows(projectID: projectID, parent: category.id, children: children,
-                                 ancestors: ancestors.union([category.id]), acceptsDrop: acceptsDrop,
-                                 drop: drop, actions: actions)
-                } label: {
-                    row(category)
-                }
-                .tag(LibraryScope.category(projectID, category.id))
-            } else {
-                row(category)
-                    .tag(LibraryScope.category(projectID, category.id))
-            }
+        .frame(width: 580, height: 360)
+        .alert("删除归档项目", isPresented: Binding(
+            get: { projectToDelete != nil },
+            set: { if !$0 { projectToDelete = nil } }
+        ), presenting: projectToDelete) { project in
+            Button("删除项目", role: .destructive) { workspace.deleteArchivedProject(project) }
+            Button("取消", role: .cancel) {}
+        } message: { project in
+            Text("将删除「\(project.name)」及其分类，并将只属于该项目的素材原文件移到废纸篓。仍属于其他项目的素材会保留。")
         }
     }
 
-    private func row(_ category: LibraryCategory) -> some View {
-        NavigationAssetTarget(title: category.name, symbol: "folder", acceptsDrop: acceptsDrop,
-                              onDrop: { drop(category, $0) }) { actions(category) }
+    private func archivedProjects(_ library: LibrarySnapshot) -> some View {
+        let projects = library.projects.filter(\.archived)
+        return DisclosureGroup("已归档项目（\(projects.count)）") {
+            if projects.isEmpty {
+                Text("暂无归档项目").foregroundStyle(.secondary)
+                    .padding(.top, 8)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(projects) { project in
+                        HStack {
+                            Text(project.name).lineLimit(1)
+                            Spacer()
+                            Button("恢复") {
+                                workspace.change(.archive(project: project.id, archived: false))
+                            }
+                            .accessibilityLabel("恢复归档项目 \(project.name)")
+                            Button("删除…", role: .destructive) { projectToDelete = project }
+                                .accessibilityLabel("删除归档项目 \(project.name)")
+                        }
+                    }
+                }
+                .padding(.vertical, 8)
+                .disabled(workspace.loading)
+            }
+        }
+    }
+}
+
+private struct CategoryTreeRows: View {
+    let projectID: String
+    let parent: String?
+    let indent: Int
+    let children: [String?: [LibraryCategory]]
+    let members: [LibraryMembership]
+    let selectedScope: LibraryScope
+    @Binding var expanded: Set<String>
+    var ancestors: Set<String> = []
+    let acceptsDrop: Bool
+    let onSelect: (LibraryScope) -> Void
+    let drop: (LibraryCategory, [AssetDragReference]) -> Bool
+    let actions: (LibraryCategory) -> AnyView
+
+    private func subtreeCount(for categoryID: String) -> Int {
+        var ids: Set<String> = [categoryID]
+        var stack = [categoryID]
+        while let current = stack.popLast() {
+            for child in children[current] ?? [] where ids.insert(child.id).inserted {
+                stack.append(child.id)
+            }
+        }
+        return members.filter { $0.categoryID.map(ids.contains) == true }.count
+    }
+
+    var body: some View {
+        ForEach((children[parent] ?? []).filter { !ancestors.contains($0.id) }) { category in
+            let hasChildren = children[category.id]?.isEmpty == false
+            let isExpanded = expanded.contains(category.id)
+            let scope = LibraryScope.category(projectID, category.id)
+            VStack(alignment: .leading, spacing: 2) {
+                NavigationAssetTarget(
+                    title: category.name,
+                    symbol: hasChildren && isExpanded ? "folder.fill" : "folder",
+                    count: subtreeCount(for: category.id),
+                    selected: selectedScope == scope,
+                    indent: indent,
+                    disclosure: hasChildren ? isExpanded : nil,
+                    onToggleDisclosure: hasChildren ? {
+                        if isExpanded { expanded.remove(category.id) }
+                        else { expanded.insert(category.id) }
+                    } : nil,
+                    onSelect: { onSelect(scope) },
+                    acceptsDrop: acceptsDrop,
+                    onDrop: { drop(category, $0) },
+                    actions: { actions(category) }
+                )
+                if hasChildren && isExpanded {
+                    CategoryTreeRows(
+                        projectID: projectID,
+                        parent: category.id,
+                        indent: indent + 1,
+                        children: children,
+                        members: members,
+                        selectedScope: selectedScope,
+                        expanded: $expanded,
+                        ancestors: ancestors.union([category.id]),
+                        acceptsDrop: acceptsDrop,
+                        onSelect: onSelect,
+                        drop: drop,
+                        actions: actions
+                    )
+                }
+            }
+        }
     }
 }
 
 private struct NavigationAssetTarget<Actions: View>: View {
     let title: String
     let symbol: String
+    let count: Int?
+    let selected: Bool
+    let indent: Int
+    let disclosure: Bool?
+    let onToggleDisclosure: (() -> Void)?
+    let onSelect: () -> Void
     let acceptsDrop: Bool
     let onDrop: ([AssetDragReference]) -> Bool
     @ViewBuilder let actions: () -> Actions
     @State private var hovered = false
     @State private var targeted = false
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        HStack {
-            Label(title, systemImage: symbol).lineLimit(1)
-            Spacer(minLength: 2)
+        HStack(spacing: 4) {
+            if let disclosure, let onToggleDisclosure {
+                Button(action: onToggleDisclosure) {
+                    Image(systemName: disclosure ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 14, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Spacer().frame(width: 14)
+            }
+
+            Button(action: onSelect) {
+                HStack(spacing: 7) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                        .frame(width: 15)
+                    Text(title)
+                        .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(.primary)
+                        .opacity(selected ? 1 : 0.85)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if !hovered, let count {
+                        Text("\(count)")
+                            .font(.system(size: 11.5, design: .rounded).monospacedDigit())
+                            .foregroundStyle(selected ? .primary : .tertiary)
+                            .opacity(selected ? 0.75 : 1)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
             if hovered {
-                Menu(content: actions) { Image(systemName: "ellipsis") }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .accessibilityLabel("\(title) 操作")
+                Menu(content: actions) {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 18)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("\(title) 操作")
             }
         }
-        .contentShape(Rectangle())
+        .padding(.leading, CGFloat(indent) * 14 + 4)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .background {
+            if targeted {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.accentColor.opacity(0.16))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor, lineWidth: 1))
+            } else if selected {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.11) : Color.white)
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 3, y: 1)
+            } else if hovered {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 8))
         .onHover { hovered = $0 }
-        .background(targeted ? Color.accentColor.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 4))
         .contextMenu(menuItems: actions)
         .overlay {
             if acceptsDrop { AssetAssignmentDrop(isTargeted: $targeted, receive: onDrop) }

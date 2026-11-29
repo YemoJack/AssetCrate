@@ -19,7 +19,7 @@ export function createMcpServer(library: Library) {
 
   server.registerTool('search_assets', {
     description: 'Search AssetCrate assets by project, category (including descendants by default), keyword, exact tags, '
-      + 'review status, shared/favorite flags, rating, MIME type or file extension. Returns paginated assets and local file paths.',
+      + 'review status, favorite flag, rating, MIME type or file extension. Returns paginated assets and local file paths.',
     annotations: readOnly,
     inputSchema: searchInput,
   }, input => result(library.search(input)));
@@ -81,7 +81,7 @@ export function createMcpServer(library: Library) {
 
   server.registerTool('sync_project_assets', {
     description: 'Copy approved project/category assets into an existing local engineering directory, '
-      + 'optionally excluding shared assets or generating a JSON, TypeScript, or Swift manifest. '
+      + 'optionally generating a JSON, TypeScript, or Swift manifest. '
       + 'Existing files with different contents are preserved.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: syncInput,
