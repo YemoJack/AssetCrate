@@ -3,8 +3,10 @@ import AssetCrateCore
 import SwiftUI
 
 struct WorkspaceView: View {
-    static let panelAnimationDuration = 0.26
+    static let panelAnimationDuration = 0.24
     @ObservedObject var workspace: Workspace
+    @Binding var appearance: AppearancePreference
+    @Binding var showsSettings: Bool
     @State private var mode: GridMode = .grid
     @State private var zoom: CGFloat = 210
     @State private var preview: LibraryAsset?
@@ -12,6 +14,7 @@ struct WorkspaceView: View {
     @State private var assignment: AssignmentDraft?
     @State private var showsSidebar = true
     @State private var showsInspector = true
+    @State private var showsLibraryActions = false
     @State private var showsLayoutPopover = false
     @State private var review: AssetReview?
     @State private var format: String?
@@ -19,19 +22,12 @@ struct WorkspaceView: View {
     @State private var rating = 0
     @State private var favoritesOnly = false
     @State private var sorting = AssetSort.recent
-    @State private var showsSettings = false
     @State private var fileDropTarget = false
     @State private var expandedProjects: Set<String> = []
     @State private var expandedCategories: Set<String> = []
     @FocusState private var searching: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private let sidebarWidth: CGFloat = 224
-    private let inspectorWidth: CGFloat = 286
-    private var occupiedPanelWidth: CGFloat {
-        (showsSidebar ? sidebarWidth + 1 : 0) + (showsInspector ? inspectorWidth + 1 : 0)
-    }
 
     private var sidebarFill: Color {
         colorScheme == .dark ? Color(red: 0.10, green: 0.105, blue: 0.12) : Color(red: 0.968, green: 0.969, blue: 0.975)
@@ -56,30 +52,26 @@ struct WorkspaceView: View {
                 && (tag == nil || asset.tags.contains(tag ?? ""))
                 && asset.rating >= rating && (!favoritesOnly || asset.favorite)
         })
-        GeometryReader { window in
-            HStack(spacing: 0) {
-                collapsiblePanel(width: sidebarWidth + 1, visible: showsSidebar, alignment: .trailing) {
-                    sidebar
-                        .frame(width: sidebarWidth)
-                        .background(sidebarFill)
-                    Rectangle()
-                        .fill(subtleBorder)
-                        .frame(width: 1)
-                }
-                canvas(assets, collectionWidth: max(1, window.size.width - occupiedPanelWidth))
-                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+        WorkspaceSplitContainer(
+            showsSidebar: $showsSidebar,
+            showsInspector: $showsInspector,
+            reduceMotion: reduceMotion,
+            sidebar: {
+                sidebar
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(sidebarFill)
+            },
+            content: {
+                canvas(assets)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(canvasFill)
-                    .clipped()
-                collapsiblePanel(width: inspectorWidth + 1, visible: showsInspector, alignment: .leading) {
-                    Rectangle()
-                        .fill(subtleBorder)
-                        .frame(width: 1)
-                    inspectorColumn(assets)
-                        .frame(width: inspectorWidth)
-                        .background(sidebarFill)
-                }
+            },
+            inspector: {
+                inspectorColumn(assets)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(sidebarFill)
             }
-        }
+        )
         .ignoresSafeArea(.all, edges: .top)
         .onChange(of: workspace.scope) {
             workspace.selection.removeAll()
@@ -108,26 +100,14 @@ struct WorkspaceView: View {
             }
         }
         .sheet(isPresented: $showsSettings) {
-            LibrarySettings(workspace: workspace)
+            WorkspaceSettings(workspace: workspace, appearance: $appearance)
                 .alert(item: feedbackBinding(settings: true), content: alert)
         }
         .alert(item: feedbackBinding(settings: false), content: alert)
     }
 
-    private func collapsiblePanel<Content: View>(width: CGFloat, visible: Bool, alignment: Alignment,
-                                                 @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 0, content: content)
-            .frame(width: width)
-            .frame(width: visible ? width : 0, alignment: alignment)
-            .clipped()
-            .accessibilityHidden(!visible)
-            .allowsHitTesting(visible)
-    }
-
     private func togglePanel(_ visibility: Binding<Bool>) {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: Self.panelAnimationDuration)) {
-            visibility.wrappedValue.toggle()
-        }
+        visibility.wrappedValue.toggle()
     }
 
     private func feedbackBinding(settings: Bool) -> Binding<Workspace.Feedback?> {
@@ -153,76 +133,7 @@ struct WorkspaceView: View {
         let favoriteCount = snapshot?.assets.filter(\.favorite).count ?? 0
 
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Spacer().frame(width: 68)
-                chromeIconButton("sidebar.leading", help: "收起侧栏") {
-                    togglePanel($showsSidebar)
-                }
-                Menu {
-                    Button("复制导入素材…") { workspace.chooseImport(.copy) }
-                        .disabled(!workspace.canImport)
-                    Button("从剪贴板导入", action: workspace.importFromClipboard)
-                        .disabled(!workspace.canImport)
-                    Button("移入托管库…") { workspace.chooseImport(.move) }
-                        .disabled(!workspace.canImport)
-                    Divider()
-                    Button("新建项目…") { projectDraft = .newProject }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .disabled(workspace.snapshot == nil || workspace.loading)
-                .help("导入素材或新建项目")
-                Spacer()
-                chromeIconButton("gearshape", help: "素材库设置 (⌘,)") { showsSettings = true }
-                    .keyboardShortcut(",")
-                    .disabled(workspace.snapshot == nil)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 44)
-
-            if let snapshot {
-                Menu {
-                    Button("打开其他索引…") { workspace.chooseIndex() }
-                    Button("新建素材库…") { workspace.createIndex() }
-                    Divider()
-                    Button("在 Finder 中打开托管库") { NSWorkspace.shared.open(snapshot.vaultURL) }
-                    Button("重新读取素材库") { workspace.reload() }
-                } label: {
-                    HStack(spacing: 8) {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(Color.primary.opacity(0.10))
-                            .frame(width: 22, height: 22)
-                            .overlay {
-                                Image(systemName: "shippingbox.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.primary)
-                            }
-                        Text(snapshot.projects.first { $0.id == workspace.scope.projectID }?.name ?? "AssetCrate")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer()
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .padding(.horizontal, 6)
-                .padding(.bottom, 6)
-            }
+            sidebarHeader(snapshot)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
@@ -265,7 +176,73 @@ struct WorkspaceView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
             }
+
+            Divider().overlay(subtleBorder)
+            Button {
+                showsSettings = true
+            } label: {
+                SidebarRowChrome(title: "设置", symbol: "gearshape", count: nil,
+                                 selected: false, indent: 0, colorScheme: colorScheme)
+            }
+            .buttonStyle(.plain)
+            .help("打开设置（⌘,）")
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
         }
+    }
+
+    private func sidebarHeader(_ snapshot: LibrarySnapshot?) -> some View {
+        let name = snapshot?.projects.first { $0.id == workspace.scope.projectID }?.name ?? "AssetCrate"
+        let branding = HStack(spacing: 8) {
+            Image(systemName: "shippingbox.fill")
+                .font(.system(size: 16.25))
+                .frame(width: 16)
+                .accessibilityHidden(true)
+            Text(name)
+                .font(.system(size: 16.25, weight: .semibold))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .foregroundStyle(.primary)
+        .frame(height: 32)
+        .contentShape(Rectangle())
+
+        return HStack(spacing: 8) {
+            if let snapshot {
+                Button { showsLibraryActions.toggle() } label: { branding }
+                    .buttonStyle(.plain)
+                    .help("素材库操作")
+                    .popover(isPresented: $showsLibraryActions, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            libraryAction("打开其他索引…", action: workspace.chooseIndex)
+                            libraryAction("新建素材库…", action: workspace.createIndex)
+                            Divider()
+                            libraryAction("在 Finder 中打开托管库") { NSWorkspace.shared.open(snapshot.vaultURL) }
+                            libraryAction("重新读取素材库", action: workspace.reload)
+                        }
+                        .padding(12)
+                        .frame(width: 210)
+                    }
+            } else {
+                branding
+            }
+            Spacer(minLength: 0)
+            chromeIconButton("sidebar.leading", help: "收起侧栏") {
+                togglePanel($showsSidebar)
+            }
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 10)
+        .frame(height: 44)
+    }
+
+    private func libraryAction(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title) {
+            showsLibraryActions = false
+            DispatchQueue.main.async(execute: action)
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var projectSectionHeader: some View {
@@ -385,16 +362,16 @@ struct WorkspaceView: View {
         }
     }
 
-    private func canvas(_ assets: [LibraryAsset], collectionWidth: CGFloat) -> some View {
+    private func canvas(_ assets: [LibraryAsset]) -> some View {
         let scopedTotal = workspace.matchingAssets.count
 
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if !showsSidebar {
-                    Spacer().frame(width: 68)
                     chromeIconButton("sidebar.leading", help: "展开侧栏") {
                         togglePanel($showsSidebar)
                     }
+                    .transition(.opacity)
                 }
 
                 // 合并「当前视图 + 数量 + 搜索框」为单颗 Sooty 风格悬浮胶囊
@@ -440,24 +417,11 @@ struct WorkspaceView: View {
 
                 Spacer(minLength: 8)
 
-                if let project = workspace.scope.projectID,
-                   workspace.snapshot?.projects.first(where: { $0.id == project })?.archived == false {
-                    Button {
-                        assignment = AssignmentDraft(assets: nil, target: placement(workspace.scope))
-                    } label: {
-                        Label("从库添加", systemImage: "plus")
-                            .font(.system(size: 12, weight: .medium))
-                            .padding(.horizontal, 11)
-                            .frame(height: 32)
-                            .background(pillFill, in: Capsule())
-                            .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(workspace.loading)
-                }
-
-                // 右侧「筛选 | 视图与缩放」分组胶囊
                 HStack(spacing: 0) {
+                    addMenu
+                    Rectangle()
+                        .fill(subtleBorder)
+                        .frame(width: 1, height: 14)
                     filters
                         .padding(.horizontal, 10)
                     Rectangle()
@@ -506,23 +470,24 @@ struct WorkspaceView: View {
                     chromeIconButton("sidebar.trailing", help: "显示详情栏") {
                         togglePanel($showsInspector)
                     }
+                    .transition(.opacity)
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.leading, showsSidebar ? 16 : 82)
+            .padding(.trailing, 16)
             .padding(.top, 10)
             .padding(.bottom, 8)
+            .animation(reduceMotion ? nil : .easeInOut(duration: Self.panelAnimationDuration), value: showsSidebar)
+            .animation(reduceMotion ? nil : .easeInOut(duration: Self.panelAnimationDuration), value: showsInspector)
 
             ZStack(alignment: .topLeading) {
                 if let snapshot = workspace.snapshot {
                     AssetCollection(snapshot: snapshot, assets: assets, loader: workspace.loader,
                                     mode: mode, tileWidth: zoom, scope: workspace.scope,
-                                    panelWidth: occupiedPanelWidth,
                                     reduceMotion: reduceMotion, selection: $workspace.selection, onPreview: { preview = $0 },
                                     onDelete: { workspace.delete(selectedIDs(assets)) },
                                     onRating: { workspace.edit([.rating($0)], ids: selectedIDs(assets)) })
-                        .frame(width: collectionWidth)
-                        .transaction { $0.animation = nil }
-                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .accessibilityHidden(assets.isEmpty)
                         .overlay(alignment: .bottom) {
                             let ids = selectedIDs(assets)
@@ -553,6 +518,34 @@ struct WorkspaceView: View {
                     .allowsHitTesting(false)
             }
         }
+    }
+
+    private var addMenu: some View {
+        Menu {
+            Button("复制导入素材…") { workspace.chooseImport(.copy) }
+                .disabled(!workspace.canImport)
+            Button("从剪贴板导入", action: workspace.importFromClipboard)
+                .disabled(!workspace.canImport)
+            Button("移入托管库…") { workspace.chooseImport(.move) }
+                .disabled(!workspace.canImport)
+            if let target = placement(workspace.scope),
+               workspace.snapshot?.projects.first(where: { $0.id == target.projectID })?.archived == false {
+                Button("从素材库添加…") { assignment = AssignmentDraft(assets: nil, target: target) }
+            }
+            Divider()
+            Button("新建项目…") { projectDraft = .newProject }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .frame(width: 34, height: 32)
+        .disabled(workspace.snapshot == nil || workspace.loading)
+        .accessibilityLabel("添加")
+        .help("导入素材或新建项目")
     }
 
     @ViewBuilder
@@ -876,7 +869,7 @@ struct WorkspaceView: View {
     }
 }
 
-private struct SidebarRowChrome: View {
+struct SidebarRowChrome: View {
     let title: String
     let symbol: String
     let count: Int?
@@ -938,83 +931,6 @@ private enum AssetSort: String, CaseIterable {
         case .nameDescending: return assets.sorted { $0.name.localizedStandardCompare($1.name) == .orderedDescending }
         case .rating: return assets.sorted { $0.rating > $1.rating }
         case .size: return assets.sorted { $0.size > $1.size }
-        }
-    }
-}
-
-private struct LibrarySettings: View {
-    @ObservedObject var workspace: Workspace
-    @Environment(\.dismiss) private var dismiss
-    @State private var projectToDelete: LibraryProject?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Text("素材库设置").font(.title2)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 13) {
-                    if let library = workspace.snapshot {
-                        LabeledContent("索引", value: library.indexURL.path).textSelection(.enabled)
-                        LabeledContent("托管库", value: library.vaultURL.path).textSelection(.enabled)
-                        LabeledContent("旧外链", value: "\(library.assets.filter { $0.storageMode == "legacy_external" }.count) 项")
-                        HStack {
-                            Button("搬迁托管库…", action: workspace.relocateVault)
-                            Button("迁入旧外链", action: workspace.migrateLegacyAssets)
-                                .disabled(!library.assets.contains { $0.storageMode == "legacy_external" })
-                            if library.hasPendingVaultMove {
-                                Button("重试搬迁恢复", action: workspace.finishVaultMove)
-                            }
-                        }
-                        .disabled(workspace.loading)
-                        Divider()
-                        archivedProjects(library)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, 4)
-            }
-            HStack {
-                if workspace.loading { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("完成", action: { dismiss() }).keyboardShortcut(.cancelAction)
-            }
-        }
-        .padding(20)
-        .frame(width: 580, height: 360)
-        .alert("删除归档项目", isPresented: Binding(
-            get: { projectToDelete != nil },
-            set: { if !$0 { projectToDelete = nil } }
-        ), presenting: projectToDelete) { project in
-            Button("删除项目", role: .destructive) { workspace.deleteArchivedProject(project) }
-            Button("取消", role: .cancel) {}
-        } message: { project in
-            Text("将删除「\(project.name)」及其分类，并将只属于该项目的素材原文件移到废纸篓。仍属于其他项目的素材会保留。")
-        }
-    }
-
-    private func archivedProjects(_ library: LibrarySnapshot) -> some View {
-        let projects = library.projects.filter(\.archived)
-        return DisclosureGroup("已归档项目（\(projects.count)）") {
-            if projects.isEmpty {
-                Text("暂无归档项目").foregroundStyle(.secondary)
-                    .padding(.top, 8)
-            } else {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(projects) { project in
-                        HStack {
-                            Text(project.name).lineLimit(1)
-                            Spacer()
-                            Button("恢复") {
-                                workspace.change(.archive(project: project.id, archived: false))
-                            }
-                            .accessibilityLabel("恢复归档项目 \(project.name)")
-                            Button("删除…", role: .destructive) { projectToDelete = project }
-                                .accessibilityLabel("删除归档项目 \(project.name)")
-                        }
-                    }
-                }
-                .padding(.vertical, 8)
-                .disabled(workspace.loading)
-            }
         }
     }
 }
@@ -1217,6 +1133,139 @@ private struct AssetAssignmentDrop: NSViewRepresentable {
                 }
             }
             return receive?(references) ?? false
+        }
+    }
+}
+
+private struct WorkspaceSplitContainer<Sidebar: View, Content: View, Inspector: View>: NSViewControllerRepresentable {
+    @Binding var showsSidebar: Bool
+    @Binding var showsInspector: Bool
+    let reduceMotion: Bool
+    @ViewBuilder let sidebar: () -> Sidebar
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let inspector: () -> Inspector
+
+    func makeNSViewController(context: Context) -> Controller {
+        let controller = Controller(sidebar: sidebar(), content: content(), inspector: inspector())
+        controller.onVisibilityChange = { sidebarVisible, inspectorVisible in
+            if showsSidebar != sidebarVisible { showsSidebar = sidebarVisible }
+            if showsInspector != inspectorVisible { showsInspector = inspectorVisible }
+        }
+        return controller
+    }
+
+    func updateNSViewController(_ controller: Controller, context: Context) {
+        controller.sidebarHost.rootView = sidebar()
+        controller.contentHost.rootView = content()
+        controller.inspectorHost.rootView = inspector()
+        controller.onVisibilityChange = { sidebarVisible, inspectorVisible in
+            if showsSidebar != sidebarVisible { showsSidebar = sidebarVisible }
+            if showsInspector != inspectorVisible { showsInspector = inspectorVisible }
+        }
+        controller.updateVisibility(sidebar: showsSidebar, inspector: showsInspector, animated: !reduceMotion)
+    }
+
+    final class Controller: NSSplitViewController {
+        let sidebarHost: NSHostingController<Sidebar>
+        let contentHost: NSHostingController<Content>
+        let inspectorHost: NSHostingController<Inspector>
+        let sidebarItem: NSSplitViewItem
+        let contentItem: NSSplitViewItem
+        let inspectorItem: NSSplitViewItem
+        var onVisibilityChange: ((Bool, Bool) -> Void)?
+        private var didApplyInitialWidths = false
+        private var changingVisibility = false
+        private var requestedVisibility: (sidebar: Bool, inspector: Bool, animated: Bool)?
+
+        init(sidebar: Sidebar, content: Content, inspector: Inspector) {
+            sidebarHost = NSHostingController(rootView: sidebar)
+            contentHost = NSHostingController(rootView: content)
+            inspectorHost = NSHostingController(rootView: inspector)
+            sidebarHost.sizingOptions = []
+            contentHost.sizingOptions = []
+            inspectorHost.sizingOptions = []
+
+            sidebarItem = NSSplitViewItem(viewController: sidebarHost)
+            sidebarItem.canCollapse = true
+            sidebarItem.minimumThickness = 190
+            sidebarItem.maximumThickness = 320
+            sidebarItem.holdingPriority = NSLayoutConstraint.Priority(260)
+            sidebarItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
+
+            contentItem = NSSplitViewItem(viewController: contentHost)
+            contentItem.canCollapse = false
+            contentItem.minimumThickness = 360
+            contentItem.holdingPriority = NSLayoutConstraint.Priority(200)
+
+            inspectorItem = NSSplitViewItem(viewController: inspectorHost)
+            inspectorItem.canCollapse = true
+            inspectorItem.minimumThickness = 250
+            inspectorItem.maximumThickness = 380
+            inspectorItem.holdingPriority = NSLayoutConstraint.Priority(260)
+            inspectorItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
+
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            splitView.isVertical = true
+            splitView.dividerStyle = .thin
+            addSplitViewItem(sidebarItem)
+            addSplitViewItem(contentItem)
+            addSplitViewItem(inspectorItem)
+        }
+
+        override func viewDidLayout() {
+            super.viewDidLayout()
+            guard !didApplyInitialWidths, splitView.bounds.width >= 600 else { return }
+            didApplyInitialWidths = true
+            let total = splitView.bounds.width
+            splitView.setPosition(224, ofDividerAt: 0)
+            splitView.setPosition(max(224 + 360, total - 286), ofDividerAt: 1)
+        }
+
+        override func splitViewDidResizeSubviews(_ notification: Notification) {
+            super.splitViewDidResizeSubviews(notification)
+            guard didApplyInitialWidths, !changingVisibility else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !changingVisibility else { return }
+                onVisibilityChange?(!sidebarItem.isCollapsed, !inspectorItem.isCollapsed)
+            }
+        }
+
+        func updateVisibility(sidebar: Bool, inspector: Bool, animated: Bool) {
+            requestedVisibility = (sidebar, inspector, animated)
+            applyRequestedVisibility()
+        }
+
+        private func applyRequestedVisibility() {
+            guard !changingVisibility, let visibility = requestedVisibility else { return }
+            requestedVisibility = nil
+            let changes = [(sidebarItem, !visibility.sidebar), (inspectorItem, !visibility.inspector)]
+                .filter { $0.0.isCollapsed != $0.1 }
+            guard !changes.isEmpty else { return }
+            changingVisibility = true
+            if visibility.animated && didApplyInitialWidths {
+                NSAnimationContext.runAnimationGroup({ context in
+                    context.duration = WorkspaceView.panelAnimationDuration
+                    context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    context.allowsImplicitAnimation = true
+                    for (item, collapsed) in changes { item.animator().isCollapsed = collapsed }
+                }, completionHandler: { [weak self] in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.changingVisibility = false
+                        self.applyRequestedVisibility()
+                    }
+                })
+            } else {
+                for (item, collapsed) in changes { item.isCollapsed = collapsed }
+                changingVisibility = false
+            }
         }
     }
 }

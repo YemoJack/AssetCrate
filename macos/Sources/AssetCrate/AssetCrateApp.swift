@@ -6,12 +6,17 @@ import UniformTypeIdentifiers
 @main
 struct AssetCrateApp: App {
     @StateObject private var workspace = Workspace()
+    @AppStorage("appearancePreference") private var appearance: AppearancePreference = .system
+    @State private var showsSettings = false
     @State private var showingAgentReview = false
 
     var body: some Scene {
         Window("AssetCrate", id: "workspace") {
-            WorkspaceView(workspace: workspace)
+            WorkspaceView(workspace: workspace, appearance: $appearance, showsSettings: $showsSettings)
                 .frame(minWidth: 900, minHeight: 560)
+                .onChange(of: appearance, initial: true) {
+                    NSApp.appearance = appearance.appKitAppearance
+                }
                 .task { await workspace.openDefault() }
                 .sheet(isPresented: $showingAgentReview) {
                     if let index = workspace.snapshot?.indexURL { AgentReviewSheet(index: index) }
@@ -20,6 +25,10 @@ struct AssetCrateApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 868)
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("设置…") { showsSettings = true }
+                    .keyboardShortcut(",")
+            }
             CommandGroup(replacing: .newItem) {
                 Button("新建素材库…", action: workspace.createIndex)
                     .keyboardShortcut("n")

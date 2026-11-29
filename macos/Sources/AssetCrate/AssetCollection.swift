@@ -17,7 +17,6 @@ struct AssetCollection: NSViewRepresentable {
     let mode: GridMode
     let tileWidth: CGFloat
     let scope: LibraryScope
-    let panelWidth: CGFloat
     let reduceMotion: Bool
     @Binding var selection: Set<String>
     let onPreview: (LibraryAsset) -> Void
@@ -64,11 +63,11 @@ struct AssetCollection: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, NSCollectionViewDelegateFlowLayout {
+    final class Coordinator: NSObject, NSCollectionViewDelegate {
         static let identifier = NSUserInterfaceItemIdentifier("LibraryAsset")
         var input: AssetCollection
         let collection = CollectionView()
-        let layout = NSCollectionViewFlowLayout()
+        let layout = AssetGridLayout()
         lazy var dataSource = NSCollectionViewDiffableDataSource<Int, String>(collectionView: collection) {
             [weak self] collection, path, id in
             guard let self, let asset = self.assetsByID[id] else { return nil }
@@ -82,24 +81,10 @@ struct AssetCollection: NSViewRepresentable {
         private var loaded = false
         private var draggingOriginal = false
         private var draggingCompatibilityFile = false
-        private var reflowStart: [String: CardGeometry]?
         private let promises = AssetFilePromises()
-
-        private struct CardGeometry {
-            let position: CGPoint
-            let size: CGSize
-
-            init(_ layer: CALayer) {
-                position = layer.position
-                size = CGSize(width: layer.bounds.width * layer.transform.m11,
-                              height: layer.bounds.height * layer.transform.m22)
-            }
-        }
 
         init(_ input: AssetCollection) {
             self.input = input
-            layout.sectionInset = NSEdgeInsets(top: 10, left: 16, bottom: 20, right: 16)
-            layout.minimumInteritemSpacing = 12
         }
 
         func update(_ next: AssetCollection, scroll: NSScrollView) {
@@ -111,12 +96,10 @@ struct AssetCollection: NSViewRepresentable {
             let libraryChanged = previous.snapshot.indexURL != next.snapshot.indexURL
             let cardChanged = assetsChanged || previous.loader !== next.loader ||
                 previous.snapshot.projectCountByAsset != next.snapshot.projectCountByAsset
-            let sizeChanged = input.tileWidth != next.tileWidth
             let editedInPlace = positionChanged && !firstLoad && !libraryChanged && previous.scope == next.scope &&
                 previous.snapshot.assets != next.snapshot.assets
-            if previous.panelWidth != next.panelWidth, !positionChanged, !next.reduceMotion {
-                animateReflow(afterResizing: scroll)
-            }
+            layout.configure(mode: next.mode, tileWidth: next.tileWidth, reduceMotion: next.reduceMotion)
+            if positionChanged { layout.finishTransition() }
             if positionChanged && !editedInPlace { scroll.contentView.scroll(to: .zero) }
             input = next
             if assetsChanged {
@@ -127,11 +110,6 @@ struct AssetCollection: NSViewRepresentable {
                     assetsByID = updated
                 }
             }
-            if viewChanged || firstLoad {
-                layout.minimumLineSpacing = input.mode == .grid ? 12 : 6
-            }
-            if viewChanged || sizeChanged { layout.invalidateLayout() }
-
             if positionChanged {
                 loaded = true
                 var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
@@ -153,55 +131,6 @@ struct AssetCollection: NSViewRepresentable {
             }
         }
 
-        private func animateReflow(afterResizing scroll: NSScrollView) {
-            guard reflowStart == nil else { return }
-            reflowStart = Dictionary(uniqueKeysWithValues: visibleCardLayers().map { id, layer in
-                (id, CardGeometry(layer.presentation() ?? layer))
-            })
-            // SwiftUI assigns the AppKit view's destination size after updateNSView.
-            DispatchQueue.main.async { [weak self, weak scroll] in
-                guard let self, let start = self.reflowStart else { return }
-                self.reflowStart = nil
-                guard let scroll, !self.input.reduceMotion, self.pendingSnapshots == 0 else { return }
-                scroll.layoutSubtreeIfNeeded()
-                self.collection.layoutSubtreeIfNeeded()
-                for (id, layer) in self.visibleCardLayers() {
-                    guard let previous = start[id] else { continue }
-                    self.animateCard(layer, from: previous)
-                }
-            }
-        }
-
-        private func visibleCardLayers() -> [(String, CALayer)] {
-            collection.visibleItems().compactMap { item in
-                guard let path = collection.indexPath(for: item),
-                      let id = dataSource.itemIdentifier(for: path),
-                      let layer = item.view.layer else { return nil }
-                return (id, layer)
-            }
-        }
-
-        private func animateCard(_ layer: CALayer, from previous: CardGeometry) {
-            let size = layer.bounds.size
-            guard size.width > 0, size.height > 0,
-                  previous.position != layer.position || previous.size != size else { return }
-            let move = CABasicAnimation(keyPath: "position")
-            move.fromValue = NSValue(point: previous.position)
-            move.toValue = NSValue(point: layer.position)
-            let resize = CABasicAnimation(keyPath: "transform")
-            resize.fromValue = NSValue(caTransform3D: CATransform3DMakeScale(previous.size.width / size.width,
-                                                                          previous.size.height / size.height, 1))
-            resize.toValue = NSValue(caTransform3D: layer.transform)
-            let duration = WorkspaceView.panelAnimationDuration
-            move.duration = duration
-            resize.duration = duration
-            let transition = CAAnimationGroup()
-            transition.animations = [move, resize]
-            transition.duration = duration
-            transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            layer.add(transition, forKey: "panelReflow")
-        }
-
         private func syncSelection() {
             applyingSelection = true
             defer { applyingSelection = false }
@@ -218,15 +147,6 @@ struct AssetCollection: NSViewRepresentable {
                 guard let path = collection.indexPath(for: item), let asset = asset(at: path) else { continue }
                 item.configure(asset, mode: input.mode, snapshot: input.snapshot, loader: input.loader)
             }
-        }
-
-        func collectionView(_ collectionView: NSCollectionView, layout: NSCollectionViewLayout,
-                            sizeForItemAt indexPath: IndexPath) -> NSSize {
-            let width = max(1, (collectionView.enclosingScrollView?.contentSize.width ?? collectionView.bounds.width) - 32)
-            if input.mode == .list { return NSSize(width: width, height: 56) }
-            let columns = max(1, floor((width + 12) / (input.tileWidth + 12)))
-            let cellWidth = floor((width - (columns - 1) * 12) / columns)
-            return NSSize(width: cellWidth, height: floor(cellWidth * 0.78))
         }
 
         func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
@@ -341,7 +261,12 @@ struct AssetCollection: NSViewRepresentable {
         override func setFrameSize(_ newSize: NSSize) {
             let widthChanged = frame.width != newSize.width
             super.setFrameSize(newSize)
-            if widthChanged { collectionViewLayout?.invalidateLayout() }
+            if widthChanged { (collectionViewLayout as? AssetGridLayout)?.viewportResized() }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil { (collectionViewLayout as? AssetGridLayout)?.finishTransition() }
         }
     }
 }
@@ -595,7 +520,6 @@ private final class AssetItem: NSCollectionViewItem {
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        view.layer?.removeAnimation(forKey: "panelReflow")
         loading?.cancel()
         imageSource = nil
         configuration = nil
