@@ -2,6 +2,7 @@
 node_modules/
 
 # Build output and Vite cache
+/build/
 dist/
 .vite/
 *.tsbuildinfo

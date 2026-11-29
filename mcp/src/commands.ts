@@ -38,8 +38,8 @@ function executable() {
   const configured = process.env.ASSETCRATE_LIBRARY_CLI;
   const paths = configured === undefined ? [
     '/Applications/AssetCrate.app/Contents/Helpers/assetcrate-library',
-    fileURLToPath(new URL('../../macos/.build/AssetCrate.app/Contents/Helpers/assetcrate-library', import.meta.url)),
-    fileURLToPath(new URL('../../macos/.build/debug/assetcrate-library', import.meta.url)),
+    fileURLToPath(new URL('../../build/AssetCrate.app/Contents/Helpers/assetcrate-library', import.meta.url)),
+    fileURLToPath(new URL('../../build/debug/assetcrate-library', import.meta.url)),
   ] : [configured];
   for (const path of paths) {
     if (!isAbsolute(path)) continue;

@@ -2,7 +2,8 @@
 set -euo pipefail
 
 project="$(cd "$(dirname "$0")" && pwd)"
-bundle="${ASSETCRATE_APP:-$project/.build/AssetCrate.app}"
+build_directory="$(dirname "$project")/build"
+bundle="${ASSETCRATE_APP:-$build_directory/AssetCrate.app}"
 dpr="${1:-1}"
 settle="${ASSETCRATE_BENCH_SETTLE_SECONDS:-30}"
 

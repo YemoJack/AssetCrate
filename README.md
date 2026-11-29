@@ -21,7 +21,7 @@ macOS 桌面版使用 SwiftUI 和 AppKit。构建需要 macOS 14 或更新版本
 ./macos/build-app.sh --archive
 ```
 
-构建生成 `macos/.build/AssetCrate.app`。`--archive` 同时生成本机架构的本地签名 ZIP。用 `ASSETCRATE_SIGN_IDENTITY` 选择本机的签名身份。
+Swift 构建缓存和打包产物位于项目根目录的 `build/`。构建生成 `build/AssetCrate.app`。`--archive` 同时生成本机架构的本地签名 ZIP。用 `ASSETCRATE_SIGN_IDENTITY` 选择本机的签名身份。
 
 应用按 AssetCrate、dev-asset-vault、Electron 的顺序查找 Application Support 中的索引。用 `⌘O` 打开其他索引，`⌘N` 新建素材库，`⌘R` 重读，`⌘,` 打开设置。从旧桌面版迁移时，先退出使用同一索引的旧进程。
 
@@ -86,9 +86,9 @@ npm --prefix mcp run api
 ## 质量检查
 
 ```bash
-swift test --package-path macos
-swift build --package-path macos --product assetcrate-library
-ASSETCRATE_LIBRARY_CLI="$PWD/macos/.build/debug/assetcrate-library" npm --prefix mcp test
+swift test --package-path macos --scratch-path build
+swift build --package-path macos --scratch-path build --product assetcrate-library
+ASSETCRATE_LIBRARY_CLI="$PWD/build/debug/assetcrate-library" npm --prefix mcp test
 ```
 
 在具有辅助功能权限的图形会话中运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2`，可采样签名包的启动和物理内存。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐测试窗口。显示器支持 HiDPI 时，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 临时切换倍率。验收记录见 [阶段性计划](phase-1-plan.md)。

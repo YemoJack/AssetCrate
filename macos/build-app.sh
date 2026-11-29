@@ -2,6 +2,7 @@
 set -euo pipefail
 
 project="$(cd "$(dirname "$0")" && pwd)"
+build_directory="$(dirname "$project")/build"
 configuration=release
 launch=false
 archive=false
@@ -13,14 +14,15 @@ for argument in "$@"; do
     esac
 done
 
-swift build --package-path "$project" --configuration "$configuration"
-binary_directory="$(swift build --package-path "$project" --configuration "$configuration" --show-bin-path)"
-bundle="$project/.build/AssetCrate.app"
+swift_build=(swift build --package-path "$project" --scratch-path "$build_directory" --configuration "$configuration")
+"${swift_build[@]}"
+binary_directory="$("${swift_build[@]}" --show-bin-path)"
+bundle="$build_directory/AssetCrate.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$bundle/Contents/Helpers" "$bundle/Contents/Frameworks"
 install -m 755 "$binary_directory/AssetCrate" "$bundle/Contents/MacOS/AssetCrate"
 install -m 755 "$binary_directory/assetcrate-library" "$bundle/Contents/Helpers/assetcrate-library"
 install -m 644 "$project/Info.plist" "$bundle/Contents/Info.plist"
-staging="$(mktemp -d "$project/.build/assetcrate-package.XXXXXX")"
+staging="$(mktemp -d "$build_directory/assetcrate-package.XXXXXX")"
 trap 'rm -rf "$staging"' EXIT
 framework="GLTFKit2.framework"
 framework_binary="$framework/Versions/A/GLTFKit2"
@@ -31,9 +33,9 @@ install -m 755 "$staging/GLTFKit2" "$bundle/Contents/Frameworks/$framework_binar
 /usr/bin/install_name_tool -change "@rpath/$framework_binary" "@executable_path/../Frameworks/$framework_binary" "$bundle/Contents/MacOS/AssetCrate"
 licenses="$bundle/Contents/Resources/Licenses"
 mkdir -p "$licenses"
-install -m 644 "$project/.build/checkouts/GRDB.swift/LICENSE" "$licenses/GRDB.txt"
-install -m 644 "$project/.build/checkouts/GLTFKit2/LICENSE" "$licenses/GLTFKit2.txt"
-install -m 644 "$project/.build/checkouts/GLTFKit2/GLTFKit2/deps/cgltf/LICENSE" "$licenses/cgltf.txt"
+install -m 644 "$build_directory/checkouts/GRDB.swift/LICENSE" "$licenses/GRDB.txt"
+install -m 644 "$build_directory/checkouts/GLTFKit2/LICENSE" "$licenses/GLTFKit2.txt"
+install -m 644 "$build_directory/checkouts/GLTFKit2/GLTFKit2/deps/cgltf/LICENSE" "$licenses/cgltf.txt"
 iconset="$staging/AssetCrate.iconset"
 mkdir "$iconset"
 icon="$project/Resources/AppIcon.png"
@@ -55,7 +57,7 @@ fi
 touch -m "$bundle"
 printf '%s\n' "$bundle"
 if $archive; then
-    output="$project/.build/AssetCrate-macOS-$(uname -m).zip"
+    output="$build_directory/AssetCrate-macOS-$(uname -m).zip"
     staged="$staging/AssetCrate.zip"
     /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$bundle" "$staged"
     mv -f "$staged" "$output"
