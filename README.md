@@ -20,6 +20,26 @@ AssetCrate 是一款本地图片素材管理桌面应用。它把图片保存在
 
 ## 开发启动
 
+### macOS 原生版
+
+macOS 桌面版使用 SwiftUI 和 AppKit。构建需要 macOS 14 或更新版本，以及带 Swift 5.10 或更新版本的完整 Xcode。
+
+```bash
+./macos/build-app.sh --run
+./macos/build-app.sh --archive
+swift test --package-path macos
+```
+
+构建生成 `macos/.build/AssetCrate.app`。`--archive` 同时生成本机架构的 ZIP，默认使用临时签名供本地运行。可设置 `ASSETCRATE_SIGN_IDENTITY` 选择本机的签名身份。
+
+应用按 AssetCrate、dev-asset-vault、Electron 的顺序查找 Application Support 中的素材索引。用 `⌘O` 打开其他现有索引，`⌘N` 新建素材库，`⌘R` 重读，`⌘,` 打开素材库设置。项目管理、详情编辑、导出、旧外链迁入和托管库搬迁可以在原生版内执行。普通拖拽用于侧栏归类，按住 Option 拖拽可向 Finder 等支持文件承诺的应用交付原图副本。向 Godot 等只接收文件地址的编辑器拖出时，按住 Option + Shift 生成短期副本。
+
+首次用原生版写入素材库前，请完全退出使用同一索引的旧版 Electron。两套实现共享写入锁，原生写入采用 SQLite WAL。Electron 重新启动时会先完成 SQLite 检查点，再读取索引。本地 HTTP API 继续由 Electron 提供。
+
+在具有辅助功能权限的图形会话中，运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2` 可用签名后的生产应用生成四组 `phys_footprint` 样本。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐两个倍率的测试窗口。若当前显示器支持 HiDPI 模式，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 在采样进程内临时切换。
+
+### Electron 版
+
 ```bash
 npm install
 npm run dev
@@ -37,9 +57,9 @@ npm run dev
 | `userData/config.json` | 首次启动时可读取托管库绝对路径 `vaultPath`，默认为 `userData/vault`。之后由应用同步索引中记录的位置 |
 | `<vaultPath>/assets/<assetId>/<filename>` | 托管原图 |
 | `userData/thumbnails/` | PNG 缩略图 |
-| `userData/drag-cache/` | 拖出时生成的临时副本 |
+| `userData/drag-cache/` | Electron 版拖出时生成的临时副本 |
 
-SQLite 沿用原有数据库文件和临时文件替换写入方式。备份素材库时保留数据库、配置、托管原图与缩略图。更改已有库的位置时，请在设置中选择新文件夹，确保其 `assets` 子目录为空或尚未创建。
+原生版沿用原有 SQLite 文件和托管目录。关闭应用后备份素材库时，保留数据库、配置、托管原图与缩略图。更改库位置时，请在设置中选择新文件夹，确保其 `assets` 子目录为空或尚未创建。
 
 ## 本地素材 API
 

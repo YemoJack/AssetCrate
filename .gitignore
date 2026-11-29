@@ -5,6 +5,8 @@ node_modules/
 dist/
 .vite/
 *.tsbuildinfo
+/macos/.build/
+/macos/.swiftpm/
 
 # Package manager caches
 .pnpm-store/

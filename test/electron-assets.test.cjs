@@ -73,10 +73,11 @@ async function openLibrary(userData, appData = path.dirname(userData)) {
     return requireFromMain(id);
   };
   mockRequire.resolve = requireFromMain.resolve;
-  runMain(mockRequire, path.dirname(mainPath), { env: {} });
+  let release;
+  runMain(mockRequire, path.dirname(mainPath), { env: {}, once: (_event, callback) => { release = callback; } });
   await startup;
   return {
-    appName, clipboard, dialog, revealed,
+    appName, clipboard, dialog, revealed, close: () => release(),
     invoke: (channel, ...args) => handlers.get(channel)(event, ...args),
     fetchProtocol: (url) => protocolHandler({ method: 'GET', url }),
     drag: (id) => {
@@ -131,8 +132,10 @@ test('Electron routes export, thumbnails and reveal through the managed library 
   fs.rmSync(target, { recursive: true });
   const unavailable = await library.invoke('assets:export', [asset.id]);
   assert.equal(unavailable.data.errors[0].code, 'FILE_NOT_FOUND');
+  library.close();
   const restarted = await openLibrary(userData);
   assert.deepEqual((await restarted.invoke('assets:load')).map(withoutToken), [withoutToken(asset)]);
+  restarted.close();
 });
 
 test('AssetCrate keeps opening the previous profile and prefers a populated current profile', async (t) => {
@@ -145,16 +148,20 @@ test('AssetCrate keeps opening the previous profile and prefers a populated curr
   const previous = await openLibrary(previousPath);
   previous.dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [external] });
   const { data } = await previous.invoke('assets:import');
+  previous.close();
 
   const renamed = await openLibrary(currentPath);
   assert.equal(renamed.appName, 'AssetCrate');
   assert.deepEqual((await renamed.invoke('assets:load')).map(withoutToken), data.assets.map(withoutToken));
   assert.equal(fs.existsSync(currentPath), false);
+  renamed.close();
 
   const separate = await openLibrary(currentPath, path.join(root, 'other-app-data'));
   assert.deepEqual(await separate.invoke('assets:load'), []);
+  separate.close();
   const current = await openLibrary(currentPath);
   assert.deepEqual(await current.invoke('assets:load'), []);
+  current.close();
 });
 
 test('Image decoder destroys its hidden window after idle timeout', async (t) => {

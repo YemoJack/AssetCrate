@@ -1,0 +1,164 @@
+import Darwin
+import Foundation
+import GRDB
+
+public struct DeliveryResult: Sendable {
+    public fileprivate(set) var completed = 0
+    public fileprivate(set) var problems: [String] = []
+}
+
+extension LibraryStore {
+    public static func exportAssets(_ ids: Set<String>?, scope: LibraryScope = .all, includeShared: Bool = true,
+                                    in location: URL, to destination: URL) throws -> DeliveryResult {
+        let library = try open(location)
+        guard let root = canonicalFileURL(destination),
+              (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+            throw MutationError.unsafeDirectory
+        }
+        let project = scope.projectID.flatMap { id in library.projects.first { $0.id == id } }
+        if scope.projectID != nil && project == nil { throw ImportError.invalidTarget }
+        let categories = Dictionary(library.categories.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let placements = Dictionary(
+            library.memberships.filter { $0.projectID == project?.id }.map { ($0.assetID, $0) },
+            uniquingKeysWith: { first, _ in first })
+        let assets = library.matching(scope, query: "").filter {
+            (ids?.contains($0.id) ?? true) && (includeShared || !$0.shared)
+        }
+        guard !assets.isEmpty else { throw MutationError.noExport }
+        var result = DeliveryResult()
+        for asset in assets {
+            do {
+                guard let source = library.originalURL(for: asset) else { throw CocoaError(.fileNoSuchFile) }
+                var directory = root
+                if let project {
+                    var path: [String] = []
+                    var search = placements[asset.id]?.categoryID
+                    var seen: Set<String> = []
+                    while let id = search {
+                        guard seen.insert(id).inserted, let category = categories[id],
+                              category.projectID == project.id else { throw MutationError.invalidCategory }
+                        path.append(category.name)
+                        search = category.parentID
+                    }
+                    for name in [project.name] + path.reversed() {
+                        directory = directory.appendingPathComponent(filename(name), isDirectory: true)
+                        if !FileManager.default.fileExists(atPath: directory.path) {
+                            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+                        }
+                        guard canonicalFileURL(directory)?.path == directory.path,
+                              (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+                            throw MutationError.unsafeDirectory
+                        }
+                    }
+                }
+                try copyWithoutReplacing(source, name: filename(asset.name), into: directory)
+                result.completed += 1
+            } catch {
+                result.problems.append("\(asset.name) · \(error.localizedDescription)")
+            }
+        }
+        return result
+    }
+
+    public static func deleteAssets(_ ids: Set<String>, in location: URL) throws -> DeliveryResult {
+        try deleteAssets(ids, in: location) { url in
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        }
+    }
+
+    static func deleteAssets(_ ids: Set<String>, in location: URL, trash: (URL) throws -> Void) throws -> DeliveryResult {
+        try withWritableIndex(location) { index, queue in
+            try queue.read { try checkAssets(ids, db: $0) }
+            let library = try queue.read { try snapshot(db: $0, index: index) }
+            let selected = library.assets.filter { ids.contains($0.id) }
+            guard !selected.isEmpty else { throw MutationError.invalidAssets }
+            var result = DeliveryResult()
+            for asset in selected {
+                do {
+                    let original = asset.storageMode == "managed" ? library.originalURL(for: asset) : nil
+                    if asset.storageMode == "managed", original == nil { throw CocoaError(.fileNoSuchFile) }
+                    var verifiedState: FileState?
+                    if let original {
+                        guard let stat = try statIfPresent(original) else { throw CocoaError(.fileNoSuchFile) }
+                        let state = FileState(stat)
+                        let expectedHash = try sha256(original)
+                        let staging = original.deletingLastPathComponent()
+                            .appendingPathComponent(".assetcrate-trash-\(newIdentifier())", isDirectory: true)
+                        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+                        defer { _ = rmdir(staging.path) }
+                        let staged = staging.appendingPathComponent(original.lastPathComponent)
+                        defer { try? removeStagedFile(staged) }
+                        try FileManager.default.copyItem(at: original, to: staged)
+                        guard try sha256(staged) == expectedHash, try state.matches(original) else {
+                            throw ImportError.sourceChanged
+                        }
+                        // Preserve the indexed original until the verified trash copy has been accepted.
+                        try trash(staged)
+                        verifiedState = state
+                    }
+                    try queue.write { db in
+                        try db.execute(sql: "DELETE FROM assets WHERE id = ?", arguments: [asset.id])
+                    }
+                    result.completed += 1
+                    if let original, let verifiedState {
+                        do {
+                            guard try verifiedState.matches(original) else { throw ImportError.sourceChanged }
+                            try removeStagedFile(original)
+                            _ = rmdir(original.deletingLastPathComponent().path)
+                        } catch {
+                            result.problems.append("\(asset.name) 已从索引移除，托管副本需要手动清理。\(error.localizedDescription)")
+                        }
+                    }
+                    try removeUnusedThumbnail(for: asset, in: library, queue: queue)
+                } catch {
+                    result.problems.append("\(asset.name) · \(error.localizedDescription)")
+                }
+            }
+            return result
+        }
+    }
+}
+
+func removeUnusedThumbnail(for asset: LibraryAsset, in library: LibrarySnapshot, queue: DatabaseQueue) throws {
+    guard let thumbnail = library.thumbnailURL(for: asset), thumbnail.path == asset.thumbnailPath else { return }
+    let referenced = try queue.read { db in
+        try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM assets WHERE thumbnail_path = ?)",
+                          arguments: [thumbnail.path]) == true
+    }
+    if !referenced { try removeStagedFile(thumbnail) }
+}
+
+extension LibraryScope {
+    public var projectID: String? {
+        switch self {
+        case .project(let id), .uncategorized(let id), .category(let id, _): return id
+        default: return nil
+        }
+    }
+}
+
+private func filename(_ name: String) -> String {
+    let safe = name.replacingOccurrences(of: #"[<>:"/\\|?*\x00-\x1f]"#, with: "_", options: .regularExpression)
+        .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+    if safe.range(of: #"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)"#, options: [.regularExpression, .caseInsensitive]) != nil {
+        return "_" + safe
+    }
+    return safe.isEmpty ? "素材" : safe
+}
+
+private func copyWithoutReplacing(_ source: URL, name: String, into directory: URL) throws {
+    let extensionName = (name as NSString).pathExtension
+    let stem = (name as NSString).deletingPathExtension
+    for number in 0..<10_000 {
+        let suffix = number == 0 ? "" : " (\(number))"
+        let candidate = stem + suffix + (extensionName.isEmpty ? "" : "." + extensionName)
+        let target = directory.appendingPathComponent(candidate)
+        do {
+            try FileManager.default.copyItem(at: source, to: target)
+            return
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
+            continue
+        }
+    }
+    throw CocoaError(.fileWriteFileExists)
+}

@@ -7,6 +7,7 @@ const { startAssetApi } = require('./api.cjs');
 const { createAssetService, DB_NAME } = require('./asset-service.cjs');
 const { productName } = require('../package.json');
 const { createImageDecoder } = require('./image-decoder.cjs');
+const { takeLibraryWriter } = require('./library-writer.cjs');
 const { appError, mapFsError, sanitizeFilename } = require('./fs-utils.cjs');
 
 const rendererHtml = path.join(__dirname, '..', 'dist', 'index.html');
@@ -231,6 +232,8 @@ function getLibraryProfile() {
 
 app.whenReady().then(async () => {
   const userData = getLibraryProfile();
+  const releaseLibraryWriter = takeLibraryWriter(userData, DB_NAME);
+  process.once('exit', releaseLibraryWriter);
   app.setName(productName);
   const previewToken = randomUUID();
   const service = await createAssetService({
@@ -274,7 +277,7 @@ app.whenReady().then(async () => {
   });
 }).catch((error) => {
   console.error('Unable to open the asset vault', error);
-  dialog.showErrorBox('无法打开素材库', appError('DB_ERROR').message);
+  dialog.showErrorBox('无法打开素材库', error.messageForUser ? error.message : appError('DB_ERROR').message);
   app.quit();
 });
 
