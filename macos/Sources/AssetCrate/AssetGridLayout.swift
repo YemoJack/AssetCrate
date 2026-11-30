@@ -11,6 +11,12 @@ final class AssetGridLayout: NSCollectionViewLayout {
     private var tileWidth: CGFloat = 210
     private var reduceMotion = false
 
+    static func firstViewportItemCount(size: CGSize, mode: GridMode, tileWidth: CGFloat, total: Int) -> Int {
+        guard size.width > 0, size.height > 0 else { return 0 }
+        let metrics = Metrics(width: size.width, mode: mode, tileWidth: tileWidth)
+        return metrics.indices(in: CGRect(origin: .zero, size: size), count: total).upperBound
+    }
+
     func configure(mode: GridMode, tileWidth: CGFloat, reduceMotion: Bool) {
         self.reduceMotion = reduceMotion
         if reduceMotion { finishTransition() }

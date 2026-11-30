@@ -1,17 +1,19 @@
 # AssetCrate
 
-AssetCrate 是一款面向开发者的 macOS 素材管理应用。图片、音频和 3D 模型保存在本机托管库中，可按项目整理、检索和交付到工程目录。
+AssetCrate 是一款面向开发者的 macOS 素材管理应用。图片、视频、音频、PDF、字体和 3D 模型保存在本机托管库中，可按项目整理、检索和交付到工程目录。
 
 ## 桌面工作台
 
 - **布局**。左栏顶部显示 Logo 和当前项目名，全库视图显示 AssetCrate。点击名称可打开素材库操作。两侧栏可独立收放，素材卡片随布局平滑移动和缩放，并按当前排序排列。「添加」、筛选和视图按钮在素材工具栏右侧，空页面的工具栏也固定在顶部。
-- **导入**。从工具栏的「添加」复制或移入文件和文件夹，也可用「从剪贴板导入」（`⌘⇧V`）把图片或已复制的文件和文件夹导入当前位置。支持 PNG、JPEG、WebP、GIF，WAV、MP3、M4A、AAC、AIFF、FLAC、CAF，以及 GLB、USDZ、OBJ。导入按 SHA-256 去重。移入库时会先校验托管副本并保存索引，再尝试将源文件移到废纸篓。
-- **整理与审核**。可按文件名、标签、备注和 PNG 生图参数搜索，并按格式、收藏、审核状态、标签或最低评分筛选。审核变更在后台保存，网格局部更新。详情栏点「＋」添加标签，可用逗号分隔并回车提交。点标签旁的「×」逐个移除，备注单独保存。已有 PNG 可用「文件 → 索引已有 PNG 的生图参数」补录。用 `⌘K` 聚焦搜索，`⌘A` 选中当前结果，按 `1`–`5` 评分。
+- **导入**。从工具栏的「添加」复制或移入文件和文件夹，也可用「从剪贴板导入」（`⌘⇧V`）把图片或已复制的文件和文件夹导入当前位置。支持 PNG、JPEG、WebP、GIF、HEIC/HEIF、TIFF、BMP、ICO、PSD、SVG，WAV、MP3、M4A、AAC、AIFF、FLAC、CAF，MP4、MOV、M4V，PDF，TTF、OTF、TTC，以及 GLB、USDZ、OBJ。导入按 SHA-256 去重。移入库时会先校验托管副本并保存索引，再尝试将源文件移到废纸篓。处理期间可在侧栏或「文件 → 取消导入或重建」取消，已提交的素材会保留。
+- **整理与审核**。可按文件名、标签、备注和 PNG 生图参数搜索，并按媒体大类、具体格式、收藏、审核状态、标签或最低评分筛选。审核变更在后台保存，网格局部更新。详情栏点「＋」添加标签，可用逗号分隔并回车提交。点标签旁的「×」逐个移除，备注单独保存。已有 PNG 可用「文件 → 索引已有 PNG 的生图参数」补录。用 `⌘K` 聚焦搜索，`⌘A` 选中当前结果，按 `1`–`5` 评分。
 - **项目与分类**。可新建项目并建立可移动的多级分类。归档项目从侧栏移入「设置 → 归档项目」，可恢复或删除。删除归档项目时，独有素材移入废纸篓，其他项目仍在使用的素材及其归属会保留。删除活跃项目会将素材留在库中。同一素材可加入多个项目，各项目独立选择分类并共用托管原文件。可通过拖拽归类或用底部操作栏批量整理。
-- **预览**。双击或按空格打开预览。图片支持适窗、100% 缩放、棋盘格和方向键切换。音频使用波形缩略图，可播放、暂停和定位。3D 模型可旋转和缩放。GLB 需内嵌资源，OBJ 支持单文件几何体预览。
+- **预览**。在「设置 → 格式设置」为每个媒体大类配置空格快看和双击打开的默认方式。单独添加的格式例外优先，空格和双击可以各自沿用大类默认。大类选用内置规则时，PDF、PSD、多页 TIFF 和 USDZ 默认用 Quick Look 快看，PDF 默认双击交给 macOS「预览」。点击详情缩略图沿用双击设置，`⌘↩` 直接用系统默认应用打开所选原件。应用内图片预览支持适窗、100% 缩放、棋盘格和方向键切换。音频和视频支持播放、暂停和定位，视频还可静音。字体支持自定义样张与字号。应用内 3D 模型可旋转和缩放，GLB 需内嵌资源，OBJ 支持单文件几何体预览。
 - **使用素材**。可导出原文件、复制透明 PNG 或绝对路径，以及在 Finder 定位。按住 Option 拖拽可向 Finder 交付文件副本，Option + Shift 可向仅接收文件路径的编辑器交付副本。
 - **删除与迁移**。删除素材时会显示受影响的项目，托管文件会移到系统废纸篓。旧外链素材可在详情栏重新关联，或通过「设置 → 素材库 → 迁入旧外链」复制入库并保留 ID 和标注。
-- **设置与外观**。从左栏底部或按 `⌘,` 打开设置。左侧在「素材库」「外观」「归档项目」之间切换，右侧显示对应选项。外观支持跟随系统、浅色和深色，切换立即作用于主窗口和设置页，偏好在重启后保留。「素材库」页可搬迁托管库，应用会复制并校验托管素材，切换索引后再清理旧副本。
+- **设置与外观**。从左栏底部或按 `⌘,` 打开独立的设置窗口。左侧在「素材库」「外观」「格式设置」「归档项目」之间切换，右侧显示对应选项。外观支持跟随系统、浅色和深色，切换立即作用于两个窗口，偏好在重启后保留。「素材库」页可搬迁托管库，应用会复制并校验托管素材，切换索引后再清理旧副本。
+
+受密码保护的 PDF 在详情栏显示锁定提示，解锁由系统阅读器处理。超出本地静态渲染范围的 SVG 或缺少兼容解码器的视频会显示占位状态，仍可管理和交付原件。PSD 在素材库内使用合成图，TTC 预览首个字体面。第五阶段在 macOS 27.2 arm64 实测，macOS 14 的视频编码和 Quick Look 验证仍待完成。阶段验收见 [第五阶段计划](docs/plans/phase-5-asset-types-plan.md)。
 
 ## 开发启动
 
@@ -61,7 +63,7 @@ args = ["/absolute/path/to/DevAssetVault/mcp/dist/index.js"]
 ASSETCRATE_INDEX = "/absolute/path/to/dev-asset-vault.sqlite"
 ```
 
-先用 `list_projects` 和 `list_categories` 取得 ID，再用 `search_assets` 组合筛选。项目分类默认包含子分类，多个标签需要全部匹配。素材结果包含可用原文件和预览路径，`find_duplicates` 按索引中已有的 SHA-256 分组。用 `sync_project_assets` 将已采纳素材交付到指定的本地工程目录。
+先用 `list_projects` 和 `list_categories` 取得 ID，再用 `search_assets` 组合筛选。可叠加媒体大类 `mediaKind`（`image`、`audio`、`model`、`video`、`document`、`font`）、扩展名 `format` 和 `mimeType`。项目分类默认包含子分类，多个标签需要全部匹配。素材结果包含媒体大类及可用的原文件和预览路径，`find_duplicates` 按索引中已有的 SHA-256 分组。用 `sync_project_assets` 将已采纳素材交付到指定的本地工程目录。
 
 写入和同步使用签名 App 包内的 `Contents/Helpers/assetcrate-library`，也可用 `ASSETCRATE_LIBRARY_CLI` 指定它的绝对路径。Agent 写入流程如下。
 
@@ -80,7 +82,7 @@ export ASSETCRATE_API_TOKEN="$(openssl rand -hex 32)"
 npm --prefix mcp run api
 ```
 
-每个请求都需要 `Authorization: Bearer <token>`。查询沿用原先的 `/api/health`、`/api/assets`、`/api/assets/:id`，列表仍返回 `assets`、`total`、`limit` 和 `offset`。查询支持 `q`、`status`、`favorite`、`minRating`、`projectId`、`categoryId`、`includeSubcategories`、`format` 和可重复的 `tag`。使用 `filePath` 或 `previewPath` 获取可用的本地路径。
+每个请求都需要 `Authorization: Bearer <token>`。查询沿用原先的 `/api/health`、`/api/assets`、`/api/assets/:id`，列表仍返回 `assets`、`total`、`limit` 和 `offset`。查询支持 `q`、`status`、`favorite`、`minRating`、`projectId`、`categoryId`、`includeSubcategories`、`mediaKind`、`format`、`mimeType` 和可重复的 `tag`。使用 `filePath` 或 `previewPath` 获取可用的本地路径。
 
 从旧 HTTP 写入工作流迁移时，`PATCH /api/assets/:id` 的标注请求会返回 `202` 和批次 ID。原生 App 审批后，按响应的 `Location` 向 `POST /api/changes/:id/apply` 提交。撤销在原生 App 审批后向 `POST /api/changes/:id/undo` 提交。旧 `DELETE` 调用收到 `405`，删除工作流由原生 App 的废纸篓确认处理。
 

@@ -19,7 +19,7 @@ struct AssetCollection: NSViewRepresentable {
     let scope: LibraryScope
     let reduceMotion: Bool
     @Binding var selection: Set<String>
-    let onPreview: (LibraryAsset) -> Void
+    let onOpen: (LibraryAsset, AssetOpenAction) -> Void
     let onDelete: () -> Void
     let onRating: (Int) -> Void
 
@@ -46,9 +46,9 @@ struct AssetCollection: NSViewRepresentable {
         collection.onSelectionChanged = { [weak coordinator] in coordinator?.publishSelection() }
         collection.onDelete = { [weak coordinator] in coordinator?.input.onDelete() }
         collection.onRating = { [weak coordinator] in coordinator?.input.onRating($0) }
-        collection.onPreview = { [weak coordinator] path in
+        collection.onOpen = { [weak coordinator] path, action in
             guard let coordinator, let asset = coordinator.asset(at: path) else { return }
-            coordinator.input.onPreview(asset)
+            coordinator.input.onOpen(asset, action)
         }
         let doubleClick = NSClickGestureRecognizer(target: collection, action: #selector(CollectionView.previewClickedItem(_:)))
         doubleClick.numberOfClicksRequired = 2
@@ -116,7 +116,8 @@ struct AssetCollection: NSViewRepresentable {
                 snapshot.appendSections([0])
                 snapshot.appendItems(next.assets.map(\.id))
                 pendingSnapshots += 1
-                dataSource.apply(snapshot, animatingDifferences: editedInPlace && !next.reduceMotion) { [weak self] in
+                let useDiff = !firstLoad && !libraryChanged
+                let completion = { [weak self] in
                     guard let self else { return }
                     self.pendingSnapshots -= 1
                     if self.pendingSnapshots == 0 {
@@ -124,6 +125,16 @@ struct AssetCollection: NSViewRepresentable {
                         self.refreshVisibleItems()
                         self.syncSelection()
                     }
+                }
+                let apply = { self.dataSource.apply(snapshot, animatingDifferences: useDiff, completion: completion) }
+                if useDiff && (!editedInPlace || next.reduceMotion) {
+                    // AppKit reloads every item when animatingDifferences is false.
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0
+                        apply()
+                    }
+                } else {
+                    apply()
                 }
             } else if pendingSnapshots == 0 {
                 if cardChanged || viewChanged { refreshVisibleItems() }
@@ -187,14 +198,14 @@ struct AssetCollection: NSViewRepresentable {
     }
 
     final class CollectionView: NSCollectionView {
-        var onPreview: ((IndexPath) -> Void)?
+        var onOpen: ((IndexPath, AssetOpenAction) -> Void)?
         var onSelectionChanged: (() -> Void)?
         var onDelete: (() -> Void)?
         var onRating: ((Int) -> Void)?
 
         @objc func previewClickedItem(_ gesture: NSClickGestureRecognizer) {
             if let path = indexPathForItem(at: gesture.location(in: self)) {
-                onPreview?(path)
+                onOpen?(path, .open)
             }
         }
 
@@ -211,7 +222,7 @@ struct AssetCollection: NSViewRepresentable {
             } else if modifiers.isEmpty, !selectionIndexPaths.isEmpty, let key, let score = Int(key), (1...5).contains(score) {
                 onRating?(score)
             } else if modifiers.isEmpty, key == " ", let path = selectionIndexPaths.min() {
-                onPreview?(path)
+                onOpen?(path, .quickPreview)
             } else {
                 super.keyDown(with: event)
             }
@@ -407,11 +418,8 @@ private final class AssetItem: NSCollectionViewItem {
     }
 
     private struct ImageSource: Equatable {
-        let id: String
-        let original: String
-        let thumbnail: String
+        let thumbnail: ImageLoader.ThumbnailSource
         let loader: ObjectIdentifier
-        let media: AssetMediaKind
     }
     private var hovered = false
     private var reviewColor: NSColor = .systemOrange
@@ -541,8 +549,8 @@ private final class AssetItem: NSCollectionViewItem {
         view.setAccessibilityLabel(asset.name)
         view.setAccessibilityIdentifier(asset.name)
         view.toolTip = "拖到侧栏归类 · Option 拖出原图 · Option+Shift 兼容编辑器"
-        let dimensions: String? = asset.mediaKind == .image ? "\(asset.width)×\(asset.height)" : nil
-        let duration = asset.durationMS.map { playbackTime(Double($0) / 1000) }
+        let dimensions: String? = [.image, .video].contains(asset.mediaKind) && asset.width > 0 && asset.height > 0 ? "\(asset.width)×\(asset.height)" : nil
+        let duration = asset.durationMS.map(assetDuration)
         let size = ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file)
         let format = asset.mimeType.components(separatedBy: "/").last?.uppercased() ?? ""
         let stars = asset.rating > 0 ? String(repeating: "★", count: asset.rating) : nil
@@ -558,26 +566,40 @@ private final class AssetItem: NSCollectionViewItem {
         overlayDot.toolTip = review.label
         listDot.toolTip = review.label
         refreshAppearance()
-        let source = ImageSource(id: asset.id, original: asset.path, thumbnail: asset.thumbnailPath,
-                                 loader: next.loader, media: asset.mediaKind)
+        let source = ImageSource(thumbnail: .init(asset), loader: next.loader)
         guard source != imageSource else { return }
         imageSource = source
         loading?.cancel()
-        picture.image = nil
+        if let image = loader.cachedThumbnail(for: source.thumbnail) {
+            showThumbnail(image)
+            return
+        }
         stage.checkered = false
-        if asset.mediaKind != .image {
-            picture.image = NSImage(systemSymbolName: asset.mediaKind.symbol, accessibilityDescription: nil)
-            picture.contentTintColor = .secondaryLabelColor
-        } else {
-            picture.contentTintColor = nil
+        guard ImageLoader.canLoadThumbnail(for: asset) else {
+            showMissingThumbnail(for: asset.mediaKind)
+            return
         }
+        picture.image = nil
         loading = Task { [weak self] in
-            guard asset.mediaKind != .model else { return }
             let image = await loader.thumbnail(for: asset, in: snapshot)
-            guard !Task.isCancelled, let image else { return }
-            self?.stage.checkered = [.first, .last, .premultipliedFirst, .premultipliedLast].contains(image.alphaInfo)
-            self?.picture.image = NSImage(cgImage: image, size: .zero)
+            guard !Task.isCancelled, let self, self.imageSource == source else { return }
+            if let image {
+                self.showThumbnail(image)
+            } else {
+                self.showMissingThumbnail(for: asset.mediaKind)
+            }
         }
+    }
+
+    private func showMissingThumbnail(for kind: AssetMediaKind) {
+        picture.contentTintColor = .secondaryLabelColor
+        picture.image = NSImage(systemSymbolName: kind.symbol, accessibilityDescription: nil)
+    }
+
+    private func showThumbnail(_ image: CGImage) {
+        stage.checkered = [.first, .last, .premultipliedFirst, .premultipliedLast].contains(image.alphaInfo)
+        picture.contentTintColor = nil
+        picture.image = NSImage(cgImage: image, size: .zero)
     }
 
     private func addBadge(_ symbol: String, _ label: String, _ color: NSColor) {

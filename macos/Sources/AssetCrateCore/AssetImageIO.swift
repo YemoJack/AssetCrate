@@ -3,6 +3,10 @@ import ImageIO
 import UniformTypeIdentifiers
 
 public enum AssetImageIO {
+    public static func imageCount(_ url: URL) -> Int? {
+        autoreleasepool { imageSource(url).map(CGImageSourceGetCount) }
+    }
+
     public static func thumbnail(_ url: URL, maxPixels: Int) -> CGImage? {
         autoreleasepool {
             imageSource(url).flatMap { thumbnail(source: $0, maxPixels: maxPixels) }
@@ -25,27 +29,38 @@ public enum AssetImageIO {
         }
     }
 
-    static func writeThumbnail(from sourceURL: URL, to destination: URL, jpeg: Bool) throws -> (width: Int, height: Int) {
+    static func prepare(_ url: URL, mime: String) throws -> PreparedMedia {
         try autoreleasepool {
-            guard let source = imageSource(sourceURL),
-                  let type = CGImageSourceGetType(source),
-                  [UTType.png, .jpeg, .webP, .gif].contains(where: { $0.identifier == type as String }),
+            let identifiers: [String: Set<String>] = [
+                "image/png": ["public.png"], "image/jpeg": ["public.jpeg"], "image/webp": ["org.webmproject.webp"],
+                "image/gif": ["com.compuserve.gif"], "image/tiff": ["public.tiff"],
+                "image/bmp": ["com.microsoft.bmp"], "image/vnd.microsoft.icon": ["com.microsoft.ico"],
+                "image/vnd.adobe.photoshop": ["com.adobe.photoshop-image"],
+                "image/heic": ["public.heic", "public.heif"], "image/heif": ["public.heic", "public.heif"],
+            ]
+            guard let source = imageSource(url), let type = CGImageSourceGetType(source),
+                  identifiers[mime]?.contains(type as String) == true,
                   let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 0,
                   let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0,
-                  let image = thumbnail(source: source, maxPixels: 400) else {
+                  let image = thumbnail(source: source, maxPixels: 400),
+                  CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
                 throw ImportError.unsupportedImage
             }
-            let typeID = jpeg ? UTType.jpeg.identifier : UTType.png.identifier
-            guard let target = CGImageDestinationCreateWithURL(destination as CFURL, typeID as CFString, 1, nil) else {
-                throw ImportError.thumbnailWrite
-            }
-            let options = jpeg ? [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary : nil
-            CGImageDestinationAddImage(target, image, options)
-            guard CGImageDestinationFinalize(target) else { throw ImportError.thumbnailWrite }
             let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
-            return (5...8).contains(orientation) ? (height, width) : (width, height)
+            let rotated = (5...8).contains(orientation)
+            return PreparedMedia(width: rotated ? height : width, height: rotated ? width : height,
+                                 thumbnail: encoded(image, jpeg: mime == "image/jpeg"))
         }
+    }
+
+    static func encoded(_ image: CGImage, jpeg: Bool = false) -> Data? {
+        let data = NSMutableData()
+        let type = jpeg ? UTType.jpeg : .png
+        guard let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else { return nil }
+        let options = jpeg ? [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary : nil
+        CGImageDestinationAddImage(destination, image, options)
+        return CGImageDestinationFinalize(destination) ? data as Data : nil
     }
 
     private static func imageSource(_ url: URL) -> CGImageSource? {

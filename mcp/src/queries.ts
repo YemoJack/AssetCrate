@@ -8,6 +8,8 @@ export const pageInput = z.object({
   offset: z.number().int().nonnegative().default(0),
 });
 
+export const mediaKind = z.enum(['image', 'audio', 'model', 'video', 'document', 'font']);
+
 export const searchInput = pageInput.extend({
   query: z.string().trim().max(1000).optional(),
   projectId: identifier.optional(),
@@ -17,6 +19,7 @@ export const searchInput = pageInput.extend({
   reviewStatus: reviewStatus.optional(),
   tags: z.array(z.string().trim().min(1).max(100)).max(50).optional(),
   minRating: z.number().int().min(0).max(5).default(0),
+  mediaKind: mediaKind.optional(),
   mimeType: z.string().trim().min(1).max(256).optional(),
   format: z.string().regex(/^\.?[a-z\d]+$/i).max(16).optional(),
   sort: assetSort.default('recent'),

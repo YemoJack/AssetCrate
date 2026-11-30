@@ -116,6 +116,38 @@ test('searches the current WAL snapshot with combined filters and returns usable
   assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
 });
 
+test('queries new media kinds over the library and local HTTP API', async t => {
+  const { db, index, profile } = createLibrary(t, { legacy: true });
+  const insert = db.prepare("INSERT INTO assets VALUES (?, ?, ?, ?, 10, 20, 30, '', 'inbox', 0, 0, '', '[]', 100)");
+  for (const [id, filename, mime] of [
+    ['camera', 'camera.heif', 'image/heif'], ['guide', 'guide.pdf', 'application/pdf'],
+    ['clip', 'clip.mov', 'video/quicktime'], ['sample', 'sample.ttf', 'font/ttf'],
+  ]) {
+    const path = join(profile, filename);
+    writeFileSync(path, 'original');
+    insert.run(id, filename, path, mime);
+  }
+  const library = openLibrary(index);
+  const document = library.getAsset('guide');
+  assert.equal(document.type, 'application');
+  assert.equal(document.mediaKind, 'document');
+  assert.equal(document.previewPath, null);
+  assert.equal(document.filePath, join(profile, 'guide.pdf'));
+  assert.equal(library.search(searchInput.parse({ mediaKind: 'image', format: 'heif' })).total, 1);
+  assert.equal(library.search(searchInput.parse({ mediaKind: 'video', mimeType: 'application/pdf' })).total, 0);
+  assert.equal(library.getAsset('sample').mediaKind, 'font');
+  const server = startHttpApi(library, { port: 0, token: 'local-fixture-token' });
+  if (!server.listening) await once(server, 'listening');
+  t.after(() => server.close());
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/api/assets?mediaKind=video&format=mov`, {
+    headers: { Authorization: 'Bearer local-fixture-token' },
+  });
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.total, 1);
+  assert.equal(result.assets[0].mediaKind, 'video');
+});
+
 test('opens a legacy index with no project tables or managed columns', t => {
   const { db, index, profile } = createLibrary(t, { legacy: true });
   const original = join(profile, 'legacy.png');
@@ -175,9 +207,10 @@ test('runs the executable as a stdio MCP server and calls all six read tools', {
     return result.structuredContent;
   };
   const found = await call('search_assets', {
-    projectId: 'game', categoryId: 'scenes', reviewStatus: 'approved', tags: ['场景'],
+    projectId: 'game', categoryId: 'scenes', reviewStatus: 'approved', tags: ['场景'], mediaKind: 'image',
   });
   assert.equal(found.total, 1);
+  assert.equal(found.assets[0].mediaKind, 'image');
   assert.equal(found.assets[0].filePath, original);
   assert.equal((await call('get_asset', { id: 'forest' })).asset.previewPath, thumbnail);
   assert.equal((await call('list_projects', {})).projects.length, 2);

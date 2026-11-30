@@ -5,11 +5,13 @@ import SwiftUI
 struct WorkspaceView: View {
     static let panelAnimationDuration = 0.24
     @ObservedObject var workspace: Workspace
-    @Binding var appearance: AppearancePreference
-    @Binding var showsSettings: Bool
+    @Environment(\.openSettings) private var openSettings
     @State private var mode: GridMode = .grid
     @State private var zoom: CGFloat = 210
-    @State private var preview: LibraryAsset?
+    @State private var preview: PreviewRequest?
+    @State private var opening: Task<Void, Never>?
+    @State private var scopeNavigation: Task<Void, Never>?
+    @State private var canvasSize = CGSize.zero
     @State private var projectDraft: ProjectDraft?
     @State private var assignment: AssignmentDraft?
     @State private var showsSidebar = true
@@ -18,6 +20,7 @@ struct WorkspaceView: View {
     @State private var showsLayoutPopover = false
     @State private var review: AssetReview?
     @State private var format: String?
+    @State private var mediaKind: AssetMediaKind?
     @State private var tag: String?
     @State private var rating = 0
     @State private var favoritesOnly = false
@@ -28,6 +31,12 @@ struct WorkspaceView: View {
     @FocusState private var searching: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct PreviewRequest: Identifiable {
+        let asset: LibraryAsset
+        let action: AssetOpenAction
+        var id: String { asset.id }
+    }
 
     private var sidebarFill: Color {
         colorScheme == .dark ? Color(red: 0.10, green: 0.105, blue: 0.12) : Color(red: 0.968, green: 0.969, blue: 0.975)
@@ -46,16 +55,12 @@ struct WorkspaceView: View {
     }
 
     var body: some View {
-        let assets = sorting.order(workspace.matchingAssets.filter { asset in
-            (review == nil || asset.reviewStatus == review?.rawValue)
-                && (format == nil || asset.mimeType == format)
-                && (tag == nil || asset.tags.contains(tag ?? ""))
-                && asset.rating >= rating && (!favoritesOnly || asset.favorite)
-        })
+        let assets = assets(in: workspace.scope)
         WorkspaceSplitContainer(
             showsSidebar: $showsSidebar,
             showsInspector: $showsInspector,
             reduceMotion: reduceMotion,
+            quickLook: workspace.quickLook,
             sidebar: {
                 sidebar
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -77,11 +82,18 @@ struct WorkspaceView: View {
             workspace.selection.removeAll()
             if let projectID = workspace.scope.projectID { expandedProjects.insert(projectID) }
         }
-        .sheet(item: $preview) { asset in
+        .sheet(item: $preview) { request in
             if let snapshot = workspace.snapshot {
+                let asset = request.asset
                 if asset.mediaKind == .image {
-                    AssetPreview(snapshot: snapshot, placeholder: asset, assets: assets.filter { $0.mediaKind == .image },
-                                 loader: workspace.loader)
+                    AssetPreview(snapshot: snapshot, placeholder: asset, assets: assets.filter {
+                        guard $0.mediaKind == .image else { return false }
+                        let strategy = workspace.effectiveOpeningPreference(for: $0.mimeType, action: request.action)
+                            ?? request.action.strategy(in: AssetMedia.previewPolicy(for: $0.mimeType))
+                        return strategy == .inApp
+                    }, loader: workspace.loader, canPreview: {
+                        await workspace.openingStrategy(for: $0, action: request.action, in: snapshot) == .inApp
+                    })
                 } else {
                     MediaPreview(snapshot: snapshot, asset: asset, loader: workspace.loader)
                 }
@@ -99,19 +111,61 @@ struct WorkspaceView: View {
                 }
             }
         }
-        .sheet(isPresented: $showsSettings) {
-            WorkspaceSettings(workspace: workspace, appearance: $appearance)
-                .alert(item: feedbackBinding(settings: true), content: alert)
+        .alert(item: $workspace.feedback, content: alert)
+    }
+
+    private func assets(in scope: LibraryScope) -> [LibraryAsset] {
+        let matching = workspace.snapshot?.matching(scope, query: workspace.query) ?? []
+        return sorting.order(matching.filter { asset in
+            (review == nil || asset.reviewStatus == review?.rawValue)
+                && (format == nil || asset.mimeType == format)
+                && (mediaKind == nil || asset.mediaKind == mediaKind)
+                && (tag == nil || asset.tags.contains(tag ?? ""))
+                && asset.rating >= rating && (!favoritesOnly || asset.favorite)
+        })
+    }
+
+    private func selectScope(_ scope: LibraryScope) {
+        scopeNavigation?.cancel()
+        let currentScope = workspace.scope
+        guard currentScope != scope else { return }
+        guard let snapshot = workspace.snapshot else {
+            workspace.scope = scope
+            return
         }
-        .alert(item: feedbackBinding(settings: false), content: alert)
+        let target = assets(in: scope)
+        let count = AssetGridLayout.firstViewportItemCount(size: canvasSize, mode: mode, tileWidth: zoom, total: target.count)
+        let firstViewport = target.prefix(count)
+        let loader = workspace.loader
+        guard firstViewport.contains(where: {
+            ImageLoader.canLoadThumbnail(for: $0) && loader.cachedThumbnail(for: .init($0)) == nil
+        }) else {
+            workspace.scope = scope
+            return
+        }
+        scopeNavigation = Task {
+            await loader.prepareThumbnails(for: firstViewport, in: snapshot)
+            guard !Task.isCancelled, workspace.scope == currentScope, workspace.loader === loader else { return }
+            workspace.scope = scope
+        }
     }
 
     private func togglePanel(_ visibility: Binding<Bool>) {
         visibility.wrappedValue.toggle()
     }
 
-    private func feedbackBinding(settings: Bool) -> Binding<Workspace.Feedback?> {
-        Binding(get: { showsSettings == settings ? workspace.feedback : nil }, set: { workspace.feedback = $0 })
+    private func openAsset(_ asset: LibraryAsset, action: AssetOpenAction) {
+        guard let snapshot = workspace.snapshot else { return }
+        opening?.cancel()
+        opening = Task {
+            let strategy = await workspace.openingStrategy(for: asset, action: action, in: snapshot)
+            guard !Task.isCancelled, snapshot.indexURL == workspace.snapshot?.indexURL else { return }
+            if strategy == .inApp {
+                preview = PreviewRequest(asset: asset, action: action)
+            } else {
+                await workspace.openFile(asset, in: snapshot, using: strategy)
+            }
+        }
     }
 
     private func alert(_ feedback: Workspace.Feedback) -> Alert {
@@ -172,6 +226,7 @@ struct WorkspaceView: View {
                     ProgressView().controlSize(.mini)
                     Text("正在处理…").font(.caption).foregroundStyle(.secondary)
                     Spacer()
+                    if workspace.canCancelMediaOperation { Button("取消", action: workspace.cancelMediaWork) }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
@@ -179,7 +234,7 @@ struct WorkspaceView: View {
 
             Divider().overlay(subtleBorder)
             Button {
-                showsSettings = true
+                openSettings()
             } label: {
                 SidebarRowChrome(title: "设置", symbol: "gearshape", count: nil,
                                  selected: false, indent: 0, colorScheme: colorScheme)
@@ -272,7 +327,7 @@ struct WorkspaceView: View {
     private func sidebarRow(title: String, symbol: String, count: Int?, scope: LibraryScope) -> some View {
         let selected = workspace.scope == scope
         return Button {
-            workspace.scope = scope
+            selectScope(scope)
         } label: {
             SidebarRowChrome(title: title, symbol: symbol, count: count, selected: selected, indent: 0, colorScheme: colorScheme)
         }
@@ -299,7 +354,7 @@ struct WorkspaceView: View {
                         if isExpanded { expandedProjects.remove(project.id) }
                         else { expandedProjects.insert(project.id) }
                     },
-                    onSelect: { workspace.scope = .project(project.id) },
+                    onSelect: { selectScope(.project(project.id)) },
                     acceptsDrop: !project.archived,
                     onDrop: { receive($0, into: ProjectPlacement(project.id)) }
                 ) {
@@ -314,7 +369,7 @@ struct WorkspaceView: View {
                         indent: 1,
                         disclosure: nil,
                         onToggleDisclosure: nil,
-                        onSelect: { workspace.scope = .uncategorized(project.id) },
+                        onSelect: { selectScope(.uncategorized(project.id)) },
                         acceptsDrop: !project.archived,
                         onDrop: { receive($0, into: ProjectPlacement(project.id)) }
                     ) {
@@ -329,7 +384,7 @@ struct WorkspaceView: View {
                         selectedScope: workspace.scope,
                         expanded: $expandedCategories,
                         acceptsDrop: !project.archived,
-                        onSelect: { workspace.scope = $0 },
+                        onSelect: selectScope,
                         drop: { category, providers in receive(providers, into: ProjectPlacement(project.id, category.id)) },
                         actions: { category in AnyView(categoryActions(category, archived: project.archived)) }
                     )
@@ -341,7 +396,7 @@ struct WorkspaceView: View {
     // MARK: - 中栏画布 + 单层悬浮胶囊顶栏
 
     private var activeFilterCount: Int {
-        (review != nil ? 1 : 0) + (format != nil ? 1 : 0) + (tag != nil ? 1 : 0) + (rating > 0 ? 1 : 0) + (favoritesOnly ? 1 : 0)
+        (review != nil ? 1 : 0) + (format != nil ? 1 : 0) + (mediaKind != nil ? 1 : 0) + (tag != nil ? 1 : 0) + (rating > 0 ? 1 : 0) + (favoritesOnly ? 1 : 0)
     }
 
     private var scopeTitle: String {
@@ -484,7 +539,7 @@ struct WorkspaceView: View {
                 if let snapshot = workspace.snapshot {
                     AssetCollection(snapshot: snapshot, assets: assets, loader: workspace.loader,
                                     mode: mode, tileWidth: zoom, scope: workspace.scope,
-                                    reduceMotion: reduceMotion, selection: $workspace.selection, onPreview: { preview = $0 },
+                                    reduceMotion: reduceMotion, selection: $workspace.selection, onOpen: openAsset,
                                     onDelete: { workspace.delete(selectedIDs(assets)) },
                                     onRating: { workspace.edit([.rating($0)], ids: selectedIDs(assets)) })
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -500,16 +555,11 @@ struct WorkspaceView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: CGSize.self, of: { $0.size }) { canvasSize = $0 }
         }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard !workspace.loading, let snapshot = workspace.snapshot,
-                  !urls.isEmpty, urls.allSatisfy(\.isFileURL),
-                  !snapshot.projects.contains(where: { $0.id == workspace.scope.projectID && $0.archived }) else {
-                return false
-            }
-            workspace.importFiles(urls, mode: .copy)
-            return true
-        } isTargeted: { fileDropTarget = $0 && workspace.snapshot != nil }
+        .overlay {
+            FileImportDrop(isTargeted: $fileDropTarget, allowed: workspace.canImport, receive: acceptFileDrop)
+        }
         .overlay {
             if fileDropTarget {
                 RoundedRectangle(cornerRadius: 12)
@@ -518,6 +568,12 @@ struct WorkspaceView: View {
                     .allowsHitTesting(false)
             }
         }
+    }
+
+    private func acceptFileDrop(_ urls: [URL]) -> Bool {
+        guard workspace.canImport, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+        workspace.importFiles(urls, mode: .copy)
+        return true
     }
 
     private var addMenu: some View {
@@ -595,7 +651,7 @@ struct WorkspaceView: View {
 
             if let snapshot = workspace.snapshot, let asset = selected {
                 AssetInspector(snapshot: snapshot, asset: asset, loader: workspace.loader, workspace: workspace,
-                               onPreview: { preview = asset },
+                               onPreview: { openAsset(asset, action: .open) },
                                onAssign: { assignment = AssignmentDraft(assets: [asset.id], target: nil) })
                     .id(asset.id)
             } else {
@@ -664,7 +720,7 @@ struct WorkspaceView: View {
                     }
                 }
 
-                Text("单击任意素材查看详情，双击或按空格打开原图预览。")
+                Text("单击查看详情，按空格快看，双击打开。")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .padding(.top, 4)
@@ -716,6 +772,12 @@ struct WorkspaceView: View {
                 Text("全部").tag(AssetReview?.none)
                 ForEach(AssetReview.allCases) { review in Text(review.label).tag(Optional(review)) }
             }
+            Picker("素材类型", selection: $mediaKind) {
+                Text("全部").tag(AssetMediaKind?.none)
+                ForEach(AssetMediaKind.allCases, id: \.self) { kind in
+                    Text(kind.label).tag(Optional(kind))
+                }
+            }
             Picker("格式", selection: $format) {
                 Text("全部").tag(String?.none)
                 ForEach(Set(workspace.matchingAssets.map(\.mimeType)).sorted(), id: \.self) { mime in
@@ -741,6 +803,7 @@ struct WorkspaceView: View {
                 Button("清除全部筛选") {
                     review = nil
                     format = nil
+                    mediaKind = nil
                     tag = nil
                     rating = 0
                     favoritesOnly = false
@@ -1096,6 +1159,55 @@ private struct NavigationAssetTarget<Actions: View>: View {
     }
 }
 
+private struct FileImportDrop: NSViewRepresentable {
+    @Binding var isTargeted: Bool
+    let allowed: Bool
+    let receive: ([URL]) -> Bool
+
+    func makeNSView(context: Context) -> Target {
+        let view = Target()
+        view.registerForDraggedTypes([.fileURL])
+        return view
+    }
+
+    func updateNSView(_ view: Target, context: Context) {
+        view.allowed = allowed
+        view.highlight = { isTargeted = $0 }
+        view.receive = receive
+    }
+
+    final class Target: NSView {
+        var allowed = false
+        var highlight: ((Bool) -> Void)?
+        var receive: (([URL]) -> Bool)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+            draggingUpdated(sender)
+        }
+
+        override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+            let accepted = allowed && sender.draggingSource == nil
+                && sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self],
+                                                          options: [.urlReadingFileURLsOnly: true])
+            highlight?(accepted)
+            return accepted ? .copy : []
+        }
+
+        override func draggingExited(_ sender: NSDraggingInfo?) { highlight?(false) }
+
+        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            highlight?(false)
+            guard allowed, sender.draggingSource == nil,
+                  let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                                                 options: [.urlReadingFileURLsOnly: true]) as? [URL]
+            else { return false }
+            return receive?(urls) == true
+        }
+    }
+}
+
 private struct AssetAssignmentDrop: NSViewRepresentable {
     @Binding var isTargeted: Bool
     let receive: ([AssetDragReference]) -> Bool
@@ -1141,12 +1253,13 @@ private struct WorkspaceSplitContainer<Sidebar: View, Content: View, Inspector: 
     @Binding var showsSidebar: Bool
     @Binding var showsInspector: Bool
     let reduceMotion: Bool
+    let quickLook: AssetQuickLook
     @ViewBuilder let sidebar: () -> Sidebar
     @ViewBuilder let content: () -> Content
     @ViewBuilder let inspector: () -> Inspector
 
     func makeNSViewController(context: Context) -> Controller {
-        let controller = Controller(sidebar: sidebar(), content: content(), inspector: inspector())
+        let controller = Controller(sidebar: sidebar(), content: content(), inspector: inspector(), quickLook: quickLook)
         controller.onVisibilityChange = { sidebarVisible, inspectorVisible in
             if showsSidebar != sidebarVisible { showsSidebar = sidebarVisible }
             if showsInspector != inspectorVisible { showsInspector = inspectorVisible }
@@ -1172,12 +1285,14 @@ private struct WorkspaceSplitContainer<Sidebar: View, Content: View, Inspector: 
         let sidebarItem: NSSplitViewItem
         let contentItem: NSSplitViewItem
         let inspectorItem: NSSplitViewItem
+        let quickLook: AssetQuickLook
         var onVisibilityChange: ((Bool, Bool) -> Void)?
         private var didApplyInitialWidths = false
         private var changingVisibility = false
         private var requestedVisibility: (sidebar: Bool, inspector: Bool, animated: Bool)?
 
-        init(sidebar: Sidebar, content: Content, inspector: Inspector) {
+        init(sidebar: Sidebar, content: Content, inspector: Inspector, quickLook: AssetQuickLook) {
+            self.quickLook = quickLook
             sidebarHost = NSHostingController(rootView: sidebar)
             contentHost = NSHostingController(rootView: content)
             inspectorHost = NSHostingController(rootView: inspector)
@@ -1217,6 +1332,16 @@ private struct WorkspaceSplitContainer<Sidebar: View, Content: View, Inspector: 
             addSplitViewItem(sidebarItem)
             addSplitViewItem(contentItem)
             addSplitViewItem(inspectorItem)
+        }
+
+        override func viewDidAppear() {
+            super.viewDidAppear()
+            quickLook.attach(to: view.window)
+        }
+
+        override func viewDidDisappear() {
+            quickLook.attach(to: nil)
+            super.viewDidDisappear()
         }
 
         override func viewDidLayout() {

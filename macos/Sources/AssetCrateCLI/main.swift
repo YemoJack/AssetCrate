@@ -19,7 +19,7 @@ func output(_ value: some Encodable) throws {
     FileHandle.standardOutput.write(Data("\n".utf8))
 }
 
-func run() throws {
+func run() async throws {
     let args = CommandLine.arguments
     guard args.count >= 3, args[2].hasPrefix("/") else { throw CommandError() }
     let index = URL(fileURLWithPath: args[2])
@@ -33,14 +33,14 @@ func run() throws {
     case ("mirror", 3):
         try output(LibraryStore.refreshPortableMetadata(in: index))
     case ("rebuild", 4) where args[3].hasPrefix("/"):
-        try output(LibraryStore.rebuildIndex(from: URL(fileURLWithPath: args[3]), to: index))
+        try await output(LibraryStore.rebuildIndex(from: URL(fileURLWithPath: args[3]), to: index))
     default:
         throw CommandError()
     }
 }
 
 do {
-    try run()
+    try await run()
 } catch {
     FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
     exit(1)

@@ -7,12 +7,11 @@ import UniformTypeIdentifiers
 struct AssetCrateApp: App {
     @StateObject private var workspace = Workspace()
     @AppStorage("appearancePreference") private var appearance: AppearancePreference = .system
-    @State private var showsSettings = false
     @State private var showingAgentReview = false
 
     var body: some Scene {
         Window("AssetCrate", id: "workspace") {
-            WorkspaceView(workspace: workspace, appearance: $appearance, showsSettings: $showsSettings)
+            WorkspaceView(workspace: workspace)
                 .frame(minWidth: 900, minHeight: 560)
                 .onChange(of: appearance, initial: true) {
                     NSApp.appearance = appearance.appKitAppearance
@@ -25,10 +24,6 @@ struct AssetCrateApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 868)
         .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button("设置…") { showsSettings = true }
-                    .keyboardShortcut(",")
-            }
             CommandGroup(replacing: .newItem) {
                 Button("新建素材库…", action: workspace.createIndex)
                     .keyboardShortcut("n")
@@ -44,8 +39,16 @@ struct AssetCrateApp: App {
                 Button("从剪贴板导入", action: workspace.importFromClipboard)
                     .keyboardShortcut("v", modifiers: [.command, .shift])
                     .disabled(!workspace.canImport)
+                Button("取消导入或重建", action: workspace.cancelMediaWork)
+                    .disabled(!workspace.canCancelMediaOperation)
                 Button("移入托管库…") { workspace.chooseImport(.move) }
                     .disabled(!workspace.canImport)
+                Divider()
+                Button("用默认应用打开") {
+                    if let asset = workspace.singleSelectedAsset { workspace.openWithDefaultApp(asset) }
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(workspace.singleSelectedAsset == nil || showingAgentReview)
                 Divider()
                 Button("Agent 提案与撤销…") { showingAgentReview = true }
                     .disabled(workspace.snapshot == nil || workspace.loading)
@@ -57,6 +60,15 @@ struct AssetCrateApp: App {
                     .disabled(workspace.loading)
             }
         }
+        Settings {
+            WorkspaceSettings(workspace: workspace, appearance: $appearance)
+                .alert(item: $workspace.settingsFeedback) { feedback in
+                    Alert(title: Text(feedback.title), message: Text(feedback.message), dismissButton: .default(Text("好")))
+                }
+                .onChange(of: appearance, initial: true) {
+                    NSApp.appearance = appearance.appKitAppearance
+                }
+        }
     }
 }
 
@@ -66,15 +78,31 @@ final class Workspace: ObservableObject {
     @Published private(set) var loader = ImageLoader()
     @Published private(set) var loading = false
     @Published var feedback: Feedback?
+    @Published var settingsFeedback: Feedback?
     @Published var scope: LibraryScope = .all
     @Published var query = ""
     @Published var selection: Set<String> = []
+    @Published private var openingPreferences = UserDefaults.standard.dictionary(forKey: "assetOpeningPreferences")
+        as? [String: [String: String]] ?? [:]
+    @Published private var categoryOpeningPreferences = UserDefaults.standard.dictionary(forKey: "assetCategoryOpeningPreferences")
+        as? [String: [String: String]] ?? [:]
+    let quickLook = AssetQuickLook()
     private var attemptedDefault = false
     private var request: UUID?
     private var pendingEdits: Task<Void, Never>?
+    @Published private var cancelMediaOperation: (() -> Void)?
+    var canCancelMediaOperation: Bool { cancelMediaOperation != nil }
+
+    func cancelMediaWork() {
+        cancelMediaOperation?()
+    }
     private let savedIndexKey = "lastLibraryIndex"
 
     var matchingAssets: [LibraryAsset] { snapshot?.matching(scope, query: query) ?? [] }
+    var singleSelectedAsset: LibraryAsset? {
+        guard selection.count == 1 else { return nil }
+        return snapshot?.assets.first { selection.contains($0.id) }
+    }
     var canImport: Bool { !loading && acceptsImport(into: scope) }
 
     struct Feedback: Identifiable {
@@ -159,11 +187,16 @@ final class Workspace: ObservableObject {
         Task {
             await pendingEdits?.value
             do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try LibraryStore.rebuildIndex(from: vault, to: destination)
-                }.value
+                let task = Task.detached(priority: .userInitiated) {
+                    try await LibraryStore.rebuildIndex(from: vault, to: destination)
+                }
+                cancelMediaOperation = { task.cancel() }
+                defer { cancelMediaOperation = nil }
+                let result = try await task.value
                 await open(destination, remember: true)
                 if feedback == nil { presentPortable(result, title: "索引重建完成") }
+            } catch is CancellationError {
+                loading = false
             } catch {
                 feedback = .init(title: "无法重建素材索引", message: error.localizedDescription)
                 loading = false
@@ -193,19 +226,18 @@ final class Workspace: ObservableObject {
         guard !sources.isEmpty, !loading, acceptsImport(into: target) else { return }
         guard mode != .move || confirmMoveImport() else { return }
         runImport(into: target) { index in
-            try LibraryStore.importFiles(sources, into: index, mode: mode, scope: target)
+            try await LibraryStore.importFiles(sources, into: index, mode: mode, scope: target)
         }
     }
 
     func importFromClipboard() {
         guard canImport else { return }
         let clipboard = NSPasteboard.general
-        let supported = Set(AssetMedia.importTypes)
         let urls = (clipboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
             .filter { url in
                 var directory = ObjCBool(false)
                 guard url.isFileURL, FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) else { return false }
-                return directory.boolValue || (UTType(filenameExtension: url.pathExtension.lowercased()).map(supported.contains) ?? false)
+                return directory.boolValue || AssetMedia.mimeType(forExtension: url.pathExtension) != nil
             }
         if !urls.isEmpty {
             importFiles(urls, mode: .copy)
@@ -223,7 +255,7 @@ final class Workspace: ObservableObject {
             defer { try? manager.removeItem(at: directory) }
             let source = directory.appendingPathComponent("剪贴板图片").appendingPathExtension(image.format)
             try image.data.write(to: source)
-            return try LibraryStore.importFiles([source], into: index, mode: .copy, scope: target)
+            return try await LibraryStore.importFiles([source], into: index, mode: .copy, scope: target)
         }
     }
 
@@ -244,20 +276,21 @@ final class Workspace: ObservableObject {
         return snapshot.projects.contains { $0.id == project && !$0.archived }
     }
 
-    private func runImport(into target: LibraryScope, operation: @escaping @Sendable (URL) throws -> ImportResult) {
+    private func runImport(into target: LibraryScope, operation: @escaping @Sendable (URL) async throws -> ImportResult) {
         guard !loading, acceptsImport(into: target), let index = snapshot?.indexURL else { return }
         loading = true
         Task {
             await pendingEdits?.value
             do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try operation(index)
-                }.value
+                let task = Task.detached(priority: .userInitiated) { try await operation(index) }
+                cancelMediaOperation = { task.cancel() }
+                defer { cancelMediaOperation = nil }
+                let result = try await task.value
                 await open(index)
                 if feedback == nil {
                     let summary = "导入 \(result.imported) 项，加入项目 \(result.linked) 项，跳过 \(result.skipped) 项，失败 \(result.failed) 项。"
                     let detail = result.messages.prefix(5).joined(separator: "\n")
-                    feedback = Feedback(title: "导入结果", message: [summary, detail].filter { !$0.isEmpty }.joined(separator: "\n"))
+                    feedback = Feedback(title: result.cancelled ? "导入已取消" : "导入结果", message: [summary, detail].filter { !$0.isEmpty }.joined(separator: "\n"))
                 }
             } catch {
                 feedback = Feedback(title: "无法导入素材", message: error.localizedDescription)
@@ -276,28 +309,30 @@ final class Workspace: ObservableObject {
     }
 
     func perform<T: Sendable>(_ title: String, reload: Bool = true,
-                              operation: @escaping @Sendable (URL) throws -> T,
+                              feedbackAt destination: ReferenceWritableKeyPath<Workspace, Feedback?>? = nil,
+                              operation: @escaping @Sendable (URL) async throws -> T,
                               completed: @escaping (T) -> Void = { _ in }) {
         guard !loading, let index = snapshot?.indexURL else { return }
-        feedback = nil
+        let feedbackPath = destination ?? \.feedback
+        self[keyPath: feedbackPath] = nil
         loading = true
         Task {
             await pendingEdits?.value
             do {
-                let result = try await Task.detached(priority: .userInitiated) { try operation(index) }.value
-                if reload { await open(index) }
+                let result = try await Task.detached(priority: .userInitiated) { try await operation(index) }.value
+                if reload { await open(index, feedbackAt: destination) }
                 else { loading = false }
-                if feedback == nil { completed(result) }
+                if self[keyPath: feedbackPath] == nil { completed(result) }
             } catch {
-                if reload { await open(index) }
-                feedback = Feedback(title: title, message: error.localizedDescription)
+                if reload { await open(index, feedbackAt: destination) }
+                self[keyPath: feedbackPath] = Feedback(title: title, message: error.localizedDescription)
                 loading = false
             }
         }
     }
 
-    func change(_ change: ProjectChange, navigate: Bool = false) {
-        perform("无法保存项目") { index in
+    func change(_ change: ProjectChange, navigate: Bool = false, fromSettings: Bool = false) {
+        perform("无法保存项目", feedbackAt: fromSettings ? \.settingsFeedback : \.feedback) { index in
             try LibraryStore.changeProject(change, in: index)
         } completed: { [weak self] destination in
             guard let self else { return }
@@ -371,7 +406,7 @@ final class Workspace: ObservableObject {
         alert.addButton(withTitle: "搬迁")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        perform("无法搬迁托管库") { index in
+        perform("无法搬迁托管库", feedbackAt: \.settingsFeedback) { index in
             try LibraryStore.relocateVault(in: index, to: destination)
         } completed: { [weak self] result in
             self?.presentMove(result, summary: "已搬迁 \(result.copied) 项原图。")
@@ -379,16 +414,108 @@ final class Workspace: ObservableObject {
     }
 
     func finishVaultMove() {
-        perform("无法恢复托管库搬迁") { try LibraryStore.finishVaultMove(in: $0) } completed: { [weak self] result in
+        perform("无法恢复托管库搬迁", feedbackAt: \.settingsFeedback) {
+            try LibraryStore.finishVaultMove(in: $0)
+        } completed: { [weak self] result in
             self?.presentMove(result, summary: result.problems.isEmpty ? "搬迁恢复完成。" : "搬迁恢复结果")
         }
     }
 
     func migrateLegacyAssets() {
-        perform("无法迁入旧外链") { try LibraryStore.migrateLegacyAssets(in: $0) } completed: { [weak self] result in
+        perform("无法迁入旧外链", feedbackAt: \.settingsFeedback) {
+            try await LibraryStore.migrateLegacyAssets(in: $0)
+        } completed: { [weak self] result in
             let summary = "已迁入 \(result.imported) 项，找不到原图 \(result.missing) 项，失败 \(result.failed) 项。"
             let message = ([summary] + result.messages.prefix(5)).joined(separator: "\n")
-            self?.feedback = Feedback(title: "迁入旧外链结果", message: message)
+            self?.settingsFeedback = Feedback(title: "迁入旧外链结果", message: message)
+        }
+    }
+
+    func openingPreference(for mime: String, action: AssetOpenAction) -> AssetPreviewStrategy? {
+        guard let rawValue = openingPreferences[mime.lowercased()]?[action.rawValue],
+              let choice = AssetPreviewStrategy(rawValue: rawValue),
+              AssetPreviewStrategy.choices(for: mime).contains(choice) else { return nil }
+        return choice
+    }
+
+    func setOpeningPreference(_ choice: AssetPreviewStrategy?, for mime: String, action: AssetOpenAction) {
+        let key = mime.lowercased()
+        var choices = openingPreferences[key] ?? [:]
+        choices[action.rawValue] = choice?.rawValue
+        openingPreferences[key] = choices.isEmpty ? nil : choices
+        UserDefaults.standard.set(openingPreferences, forKey: "assetOpeningPreferences")
+    }
+
+    func removeOpeningExceptions(for mime: String) {
+        openingPreferences.removeValue(forKey: mime.lowercased())
+        UserDefaults.standard.set(openingPreferences, forKey: "assetOpeningPreferences")
+    }
+
+    func categoryOpeningPreference(for kind: AssetMediaKind, action: AssetOpenAction) -> AssetPreviewStrategy? {
+        guard let rawValue = categoryOpeningPreferences[kind.rawValue]?[action.rawValue],
+              let choice = AssetPreviewStrategy(rawValue: rawValue),
+              AssetPreviewStrategy.choices(for: kind).contains(choice) else { return nil }
+        return choice
+    }
+
+    func setCategoryOpeningPreference(_ choice: AssetPreviewStrategy?, for kind: AssetMediaKind, action: AssetOpenAction) {
+        var choices = categoryOpeningPreferences[kind.rawValue] ?? [:]
+        choices[action.rawValue] = choice?.rawValue
+        categoryOpeningPreferences[kind.rawValue] = choices.isEmpty ? nil : choices
+        UserDefaults.standard.set(categoryOpeningPreferences, forKey: "assetCategoryOpeningPreferences")
+    }
+
+    func effectiveOpeningPreference(for mime: String, action: AssetOpenAction) -> AssetPreviewStrategy? {
+        if let choice = openingPreference(for: mime, action: action) { return choice }
+        let kind = AssetMediaKind(mimeType: mime)
+        guard let choice = categoryOpeningPreference(for: kind, action: action),
+              AssetPreviewStrategy.choices(for: mime).contains(choice) else { return nil }
+        return choice
+    }
+
+    func openingStrategy(for asset: LibraryAsset, action: AssetOpenAction,
+                         in snapshot: LibrarySnapshot) async -> AssetPreviewStrategy {
+        let mime = asset.mimeType.lowercased()
+        if let choice = effectiveOpeningPreference(for: mime, action: action) { return choice }
+        let isMultipage = mime == "image/tiff" ? await Task.detached {
+            let count = snapshot.originalURL(for: asset).flatMap(AssetImageIO.imageCount)
+            return (count ?? 0) > 1
+        }.value : false
+        return action.strategy(in: AssetMedia.previewPolicy(for: mime, isMultipageTIFF: isMultipage))
+    }
+
+    func openWithDefaultApp(_ asset: LibraryAsset) {
+        guard let snapshot else { return }
+        Task { await openFile(asset, in: snapshot, using: .defaultApp) }
+    }
+
+    func openFile(_ asset: LibraryAsset, in snapshot: LibrarySnapshot, using strategy: AssetPreviewStrategy) async {
+        let original = await Task.detached { snapshot.originalURL(for: asset) }.value
+        guard !Task.isCancelled else { return }
+        guard let original else {
+            feedback = Feedback(title: "无法打开素材", message: "找不到 \(asset.name) 的原文件。")
+            return
+        }
+        do {
+            let system = NSWorkspace.shared
+            switch strategy {
+            case .quickLook:
+                if !quickLook.show(original) {
+                    feedback = Feedback(title: "无法打开 Quick Look", message: "可用默认应用打开 \(asset.name)。")
+                }
+            case .systemPreview:
+                guard let app = system.urlForApplication(withBundleIdentifier: "com.apple.Preview") else {
+                    feedback = Feedback(title: "无法打开素材", message: "找不到 macOS 的「预览」应用。")
+                    return
+                }
+                _ = try await system.open([original], withApplicationAt: app, configuration: .init())
+            case .defaultApp:
+                _ = try await system.open(original, configuration: .init())
+            case .inApp:
+                break
+            }
+        } catch {
+            feedback = Feedback(title: "无法打开素材", message: error.localizedDescription)
         }
     }
 
@@ -397,18 +524,18 @@ final class Workspace: ObservableObject {
             try LibraryStore.locateLegacyOriginal(asset.id, in: index)
         } completed: { [weak self] original in
             if let original { NSWorkspace.shared.activateFileViewerSelecting([original]) }
-            else { self?.feedback = Feedback(title: "未找到原图", message: "可以手动选择移位后的原图。") }
+            else { self?.feedback = Feedback(title: "未找到原图", message: "可以手动选择移位后的原文件。") }
         }
     }
 
     func relinkLegacyOriginal(_ asset: LibraryAsset) {
         guard !loading else { return }
         let panel = NSOpenPanel()
-        panel.message = "请选择要关联给 \(asset.name) 的原图。"
-        panel.allowedContentTypes = [.png, .jpeg, .webP, .gif]
+        panel.message = "请选择要关联给 \(asset.name) 的原文件。"
+        panel.allowedContentTypes = AssetMedia.importTypes
         panel.directoryURL = URL(fileURLWithPath: asset.path).deletingLastPathComponent()
         guard panel.runModal() == .OK, let source = panel.url else { return }
-        perform("无法重新关联原图") { try LibraryStore.relinkLegacyOriginal(asset.id, to: source, in: $0) }
+        perform("无法重新关联原文件") { try await LibraryStore.relinkLegacyOriginal(asset.id, to: source, in: $0) }
     }
 
     func delete(_ ids: Set<String>) {
@@ -430,14 +557,14 @@ final class Workspace: ObservableObject {
     }
 
     func deleteArchivedProject(_ project: LibraryProject) {
-        perform("无法删除归档项目") { index in
+        perform("无法删除归档项目", feedbackAt: \.settingsFeedback) { index in
             try LibraryStore.deleteArchivedProject(project.id, in: index)
         } completed: { [weak self] result in
             guard let self, !result.problems.isEmpty else { return }
             let summary = "已移除 \(result.completed) 项独有素材。"
             let title = self.snapshot?.projects.contains { $0.id == project.id } == true
                 ? "归档项目未删完，可以重试" : "归档项目已删除，部分文件需要清理"
-            self.feedback = Feedback(title: title, message: ([summary] + result.problems.prefix(5)).joined(separator: "\n"))
+            self.settingsFeedback = Feedback(title: title, message: ([summary] + result.problems.prefix(5)).joined(separator: "\n"))
         }
     }
 
@@ -449,7 +576,7 @@ final class Workspace: ObservableObject {
 
     private func presentMove(_ result: VaultMoveResult, summary: String) {
         let message = ([summary] + result.problems.prefix(5)).joined(separator: "\n")
-        feedback = Feedback(title: "托管库搬迁", message: message)
+        settingsFeedback = Feedback(title: "托管库搬迁", message: message)
     }
 
     private func chooseDirectory(_ message: String) -> URL? {
@@ -461,11 +588,13 @@ final class Workspace: ObservableObject {
         return picker.runModal() == .OK ? picker.url : nil
     }
 
-    func open(_ index: URL, remember: Bool = false, refreshImages: Bool = false) async {
+    func open(_ index: URL, remember: Bool = false, refreshImages: Bool = false,
+              feedbackAt destination: ReferenceWritableKeyPath<Workspace, Feedback?>? = nil) async {
         let id = UUID()
         request = id
         loading = true
-        feedback = nil
+        let feedbackPath = destination ?? \.feedback
+        self[keyPath: feedbackPath] = nil
         defer { if request == id { loading = false } }
         await pendingEdits?.value
         do {
@@ -477,7 +606,7 @@ final class Workspace: ObservableObject {
             if remember { UserDefaults.standard.set(result.indexURL.path, forKey: savedIndexKey) }
         } catch {
             guard request == id else { return }
-            feedback = Feedback(title: "无法打开素材库", message: error.localizedDescription)
+            self[keyPath: feedbackPath] = Feedback(title: "无法打开素材库", message: error.localizedDescription)
         }
     }
 

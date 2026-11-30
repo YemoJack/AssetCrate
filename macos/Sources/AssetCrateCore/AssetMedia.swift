@@ -4,51 +4,156 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-public enum AssetMediaKind: String, Sendable {
-    case image, audio, model
+public enum AssetMediaKind: String, CaseIterable, Sendable {
+    case image, audio, model, video, document, font
 
     public init(mimeType: String) {
-        if mimeType.hasPrefix("audio/") { self = .audio }
-        else if mimeType.hasPrefix("model/") { self = .model }
-        else { self = .image }
+        self = AssetMedia.kind(for: mimeType)
     }
 }
 
+public enum AssetPreviewStrategy: String, CaseIterable, Sendable {
+    case inApp, quickLook, defaultApp, systemPreview
+}
+
+public struct AssetPreviewPolicy: Sendable {
+    public let quickPreview: AssetPreviewStrategy
+    public let open: AssetPreviewStrategy
+
+    init(quickPreview: AssetPreviewStrategy = .inApp, open: AssetPreviewStrategy = .inApp) {
+        self.quickPreview = quickPreview
+        self.open = open
+    }
+}
+
+struct AssetTypeHandler: Sendable {
+    let kind: AssetMediaKind
+    let formats: [String: String]
+    let raster: Bool
+    let thumbnailExtension: String?
+    let previewPolicy: AssetPreviewPolicy
+    let prepare: @Sendable (URL, String) async throws -> PreparedMedia
+
+    init(_ kind: AssetMediaKind, _ formats: [String: String], raster: Bool = false, thumbnail: String? = "png",
+         preview: AssetPreviewPolicy = .init(),
+         prepare: @escaping @Sendable (URL, String) async throws -> PreparedMedia) {
+        self.kind = kind
+        self.formats = formats
+        self.raster = raster
+        self.thumbnailExtension = thumbnail
+        self.previewPolicy = preview
+        self.prepare = prepare
+    }
+}
+
+struct AssetTypeRegistry: Sendable {
+    private let extensions: [String: AssetTypeHandler]
+    private let mimes: [String: AssetTypeHandler]
+    let formats: [String: String]
+
+    init(_ handlers: [AssetTypeHandler]) {
+        extensions = Dictionary(uniqueKeysWithValues: handlers.flatMap { handler in handler.formats.keys.map { ($0, handler) } })
+        mimes = Dictionary(uniqueKeysWithValues: handlers.flatMap { handler in Set(handler.formats.values).map { ($0, handler) } })
+        formats = Dictionary(uniqueKeysWithValues: handlers.flatMap { $0.formats.map { ($0.key, $0.value) } })
+    }
+
+    func handler(for mime: String) -> AssetTypeHandler? { mimes[mime.lowercased()] }
+    func mime(for pathExtension: String) -> String? {
+        let key = pathExtension.lowercased()
+        return extensions[key]?.formats[key]
+    }
+}
+
+struct PreparedMedia: Sendable {
+    var width = 0
+    var height = 0
+    var durationMS: Int64?
+    var thumbnail: Data?
+}
+
 public enum AssetMedia {
-    static let formats = [
-        "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif",
-        "wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac",
-        "aiff": "audio/aiff", "aif": "audio/aiff", "flac": "audio/flac", "caf": "audio/x-caf",
-        "glb": "model/gltf-binary", "usdz": "model/vnd.usdz+zip", "obj": "model/obj",
-    ]
+    static let registry = AssetTypeRegistry([
+        .init(.image, ["jpg": "image/jpeg", "jpeg": "image/jpeg"], raster: true, thumbnail: "jpg") { url, mime in
+            try AssetImageIO.prepare(url, mime: mime)
+        },
+        .init(.image, [
+            "png": "image/png", "webp": "image/webp", "gif": "image/gif",
+            "heic": "image/heic", "heif": "image/heif", "tif": "image/tiff", "tiff": "image/tiff",
+            "bmp": "image/bmp", "ico": "image/vnd.microsoft.icon",
+        ], raster: true) { url, mime in try AssetImageIO.prepare(url, mime: mime) },
+        .init(.image, ["psd": "image/vnd.adobe.photoshop"], raster: true,
+              preview: .init(quickPreview: .quickLook, open: .defaultApp)) { url, mime in
+            try AssetImageIO.prepare(url, mime: mime)
+        },
+        .init(.audio, [
+            "wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac",
+            "aiff": "audio/aiff", "aif": "audio/aiff", "flac": "audio/flac", "caf": "audio/x-caf",
+        ]) { url, _ in try waveform(from: url) },
+        .init(.model, ["glb": "model/gltf-binary", "obj": "model/obj"], thumbnail: nil) { url, mime in
+            try validateModel(url, mimeType: mime)
+            return PreparedMedia()
+        },
+        .init(.model, ["usdz": "model/vnd.usdz+zip"], thumbnail: nil,
+              preview: .init(quickPreview: .quickLook, open: .defaultApp)) { url, mime in
+            try validateModel(url, mimeType: mime)
+            return PreparedMedia()
+        },
+        .init(.document, ["pdf": "application/pdf"], preview: .init(quickPreview: .quickLook, open: .systemPreview)) {
+            url, _ in try preparePDF(url)
+        },
+        .init(.video, ["mp4": "video/mp4", "mov": "video/quicktime", "m4v": "video/x-m4v"]) { url, _ in
+            try await prepareVideo(url)
+        },
+        .init(.image, ["svg": "image/svg+xml"]) { url, _ in try prepareSVG(url) },
+        .init(.font, ["ttf": "font/ttf", "otf": "font/otf", "ttc": "font/collection"]) { url, mime in
+            try prepareFont(url, mime: mime)
+        },
+    ])
 
     public static var importTypes: [UTType] {
-        formats.keys.sorted().compactMap { UTType(filenameExtension: $0) }
+        Array(Set(registry.formats.keys.compactMap { UTType(filenameExtension: $0) })).sorted { $0.identifier < $1.identifier }
     }
 
-    public static let formatLabels = Dictionary(grouping: formats, by: \.value)
+    public static let formatLabels = Dictionary(grouping: registry.formats, by: \.value)
         .mapValues { formats in formats.map { $0.key.uppercased() }.sorted().joined(separator: " / ") }
 
-    struct Derived {
-        let width: Int
-        let height: Int
-        let durationMS: Int64?
-    }
+    public static func mimeType(forExtension value: String) -> String? { registry.mime(for: value) }
+    public static func canCopyPNG(mimeType: String) -> Bool { registry.handler(for: mimeType)?.raster == true }
 
-    static func derive(from source: URL, mimeType: String, thumbnail: URL) throws -> Derived {
-        switch AssetMediaKind(mimeType: mimeType) {
-        case .image:
-            let size = try AssetImageIO.writeThumbnail(from: source, to: thumbnail, jpeg: mimeType == "image/jpeg")
-            return Derived(width: size.width, height: size.height, durationMS: nil)
-        case .audio:
-            return try waveform(from: source, to: thumbnail)
-        case .model:
-            try validateModel(source, mimeType: mimeType)
-            return Derived(width: 0, height: 0, durationMS: nil)
+    public static func previewPolicy(for mimeType: String, isMultipageTIFF: Bool = false) -> AssetPreviewPolicy {
+        if mimeType.lowercased() == "image/tiff", isMultipageTIFF {
+            return AssetPreviewPolicy(quickPreview: .quickLook, open: .defaultApp)
         }
+        return registry.handler(for: mimeType)?.previewPolicy ?? AssetPreviewPolicy()
     }
 
-    private static func waveform(from source: URL, to thumbnail: URL) throws -> Derived {
+    fileprivate static func kind(for mime: String) -> AssetMediaKind {
+        let value = mime.lowercased()
+        if let handler = registry.handler(for: value) { return handler.kind }
+        if value.hasPrefix("audio/") { return .audio }
+        if value.hasPrefix("model/") { return .model }
+        if value.hasPrefix("video/") { return .video }
+        if value.hasPrefix("font/") { return .font }
+        return .image
+    }
+
+    static func prepare(_ source: URL, mime: String) async throws -> PreparedMedia {
+        try Task.checkCancellation()
+        guard let handler = registry.handler(for: mime) else { throw ImportError.unsupportedAsset }
+        let prepared = try await handler.prepare(source, mime)
+        try Task.checkCancellation()
+        return prepared
+    }
+
+    static func thumbnailExtension(for mime: String) -> String { registry.handler(for: mime)?.thumbnailExtension ?? "png" }
+
+    static func writeThumbnail(_ media: PreparedMedia, to url: URL) throws -> String {
+        guard let thumbnail = media.thumbnail else { return "" }
+        try thumbnail.write(to: url, options: .withoutOverwriting)
+        return url.path
+    }
+
+    private static func waveform(from source: URL) throws -> PreparedMedia {
         let audio = try AVAudioFile(forReading: source, commonFormat: .pcmFormatFloat32, interleaved: false)
         let format = audio.processingFormat
         guard audio.length > 0, format.sampleRate > 0,
@@ -68,6 +173,7 @@ public enum AssetMedia {
         canvas.setFillColor(red: 0.78, green: 0.89, blue: 1, alpha: 1)
         let spacing = (Double(width) - 24) / Double(columns)
         for position in 0..<columns {
+            try Task.checkCancellation()
             let start = audio.length / Int64(columns) * Int64(position)
             let window = min(4096, max(1, audio.length / Int64(columns)))
             let sample = start + max(0, (audio.length / Int64(columns) - window) / 2)
@@ -84,13 +190,11 @@ public enum AssetMedia {
             canvas.fill(CGRect(x: 12 + spacing * Double(position), y: (Double(height) - bar) / 2,
                                width: max(1, spacing * 0.64), height: bar))
         }
-        guard let image = canvas.makeImage(),
-              let output = CGImageDestinationCreateWithURL(thumbnail as CFURL, UTType.png.identifier as CFString, 1, nil)
-        else { throw ImportError.thumbnailWrite }
-        CGImageDestinationAddImage(output, image, nil)
-        guard CGImageDestinationFinalize(output) else { throw ImportError.thumbnailWrite }
+        guard let image = canvas.makeImage(), let thumbnail = AssetImageIO.encoded(image) else {
+            throw ImportError.thumbnailWrite
+        }
         let duration = Int64((Double(audio.length) / format.sampleRate * 1000).rounded())
-        return Derived(width: 0, height: 0, durationMS: duration)
+        return PreparedMedia(durationMS: duration, thumbnail: thumbnail)
     }
 
     public static func validateModel(_ url: URL, mimeType: String) throws {

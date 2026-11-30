@@ -218,74 +218,111 @@ extension LibraryStore {
         }
     }
 
-    public static func rebuildIndex(from vaultDirectory: URL, to destination: URL) throws -> PortableMetadataResult {
+    public static func rebuildIndex(from vaultDirectory: URL, to destination: URL) async throws -> PortableMetadataResult {
+        try Task.checkCancellation()
         guard let vault = canonicalFileURL(vaultDirectory), let profile = canonicalFileURL(destination.deletingLastPathComponent()),
               safeChild(destination.lastPathComponent) else { throw LibraryError.invalidVault }
         let assets = vault.appendingPathComponent("assets", isDirectory: true)
         try requireDirectory(assets, create: false)
         let index = profile.appendingPathComponent(destination.lastPathComponent)
         let thumbnails = profile.appendingPathComponent("thumbnails", isDirectory: true)
-        return try LibraryWriteLease.withExclusiveAccess(to: index) {
-            guard try statIfPresent(index) == nil else { throw CocoaError(.fileWriteFileExists) }
-            try requireDirectory(thumbnails, create: true)
-            let staging = profile.appendingPathComponent(".assetcrate-rebuild-\(newIdentifier()).sqlite")
-            let fd = Darwin.open(staging.path, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC, 0o600)
-            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-            Darwin.close(fd)
-            var generated: [URL] = []
-            var published = false
-            defer {
-                try? removeStagedFile(staging)
-                if !published { for thumbnail in generated { try? removeStagedFile(thumbnail) } }
-            }
-            let queue = try DatabaseQueue(path: staging.path)
-            defer { try? queue.close() }
-            try queue.write { db in
-                try createAssetsTable(db)
-                try prepareImportSchema(db, vault: vault, assets: assets)
-                try prepareProjects(db)
-            }
-            var result = PortableMetadataResult()
+        guard try statIfPresent(index) == nil else { throw CocoaError(.fileWriteFileExists) }
+        let scratch = profile.appendingPathComponent(".assetcrate-prepare-\(newIdentifier())", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let staging = scratch.appendingPathComponent(".assetcrate-rebuild-\(newIdentifier()).sqlite")
+        let fd = Darwin.open(staging.path, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        Darwin.close(fd)
+        var generated: [URL] = []
+        var preparedThumbnails: [URL] = []
+        var sources: [(URL, FileState, String)] = []
+        var sidecars: [(URL, FileState)] = []
+        var published = false
+        defer {
+            try? removeStagedFile(staging)
+            if !published { for thumbnail in generated { try? removeStagedFile(thumbnail) } }
+        }
+        let queue = try DatabaseQueue(path: staging.path)
+        defer { try? queue.close() }
+        try await queue.write { db in
+            try createAssetsTable(db)
+            try prepareImportSchema(db, vault: vault, assets: assets)
+            try prepareProjects(db)
+        }
+        var result = PortableMetadataResult()
+        do {
+            let catalogPath = vault.appendingPathComponent(catalogName)
+            let (catalog, state) = try readStablePortable(PortableCatalog.self, from: catalogPath)
+            try await queue.write { try catalog.restore(db: $0) }
+            sidecars.append((catalogPath, state))
+        } catch { result.problems.append("项目与分类 · \(error.localizedDescription)") }
+        let directories = try FileManager.default.contentsOfDirectory(at: assets, includingPropertiesForKeys: nil,
+                                                                      options: .skipsHiddenFiles)
+        for dir in directories.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            try Task.checkCancellation()
+            let id = dir.lastPathComponent
+            guard safeChild(id), let info = try statIfPresent(dir), isType(info, S_IFDIR) else { continue }
             do {
-                let catalog = try readPortable(PortableCatalog.self, from: vault.appendingPathComponent(catalogName))
-                try queue.write { try catalog.restore(db: $0) }
-            } catch { result.problems.append("项目与分类 · \(error.localizedDescription)") }
-            let directories = try FileManager.default.contentsOfDirectory(at: assets, includingPropertiesForKeys: nil,
-                                                                          options: .skipsHiddenFiles)
-            for dir in directories.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let id = dir.lastPathComponent
-                guard safeChild(id), let info = try statIfPresent(dir), isType(info, S_IFDIR) else { continue }
-                do {
-                    try requireDirectory(dir, create: false)
-                    let item = try readPortable(PortableAsset.self, from: dir.appendingPathComponent(metadataName))
-                    guard item.schemaVersion == 1, item.assetId == id, safeChild(item.filename), item.filename != metadataName,
-                          AssetReview(rawValue: item.reviewStatus) != nil, (0...5).contains(item.rating)
-                    else { throw PortableMetadataError.invalid }
-                    let original = dir.appendingPathComponent(item.filename)
-                    guard let mime = mimeType(for: original), canonicalFileURL(original)?.path == original.path,
-                          let info = try statIfPresent(original), isType(info, S_IFREG) else { throw CocoaError(.fileNoSuchFile) }
-                    let state = FileState(info)
-                    let hash = try sha256(original)
-                    guard item.sha256 == nil || item.sha256 == hash else { throw ImportError.sourceChanged }
-                    let jpeg = mime == "image/jpeg"
-                    let thumbnail = thumbnails.appendingPathComponent(newIdentifier() + (jpeg ? ".jpg" : ".png"))
-                    var saved = false
-                    defer { if !saved { try? removeStagedFile(thumbnail) } }
-                    let derived = try AssetMedia.derive(from: original, mimeType: mime, thumbnail: thumbnail)
-                    let thumbnailPath = AssetMediaKind(mimeType: mime) == .model ? "" : thumbnail.path
-                    let generation = try PNGGeneration.encoded(for: original, mimeType: mime)
-                    guard try state.matches(original) else { throw ImportError.sourceChanged }
-                    let missing = try queue.write { db in
-                        try restorePortableAsset(item, original: original, mime: mime, derived: derived,
-                                                 thumbnailPath: thumbnailPath, state: state, hash: hash, generation: generation, db: db)
-                    }
-                    generated.append(thumbnail)
-                    saved = true
-                    result.assets += 1
-                    result.problems.append(contentsOf: missing.map { "\(id) · 无法恢复项目归属 \($0)" })
-                } catch { result.problems.append("\(id) · \(error.localizedDescription)") }
+                try requireDirectory(dir, create: false)
+                let metadataPath = dir.appendingPathComponent(metadataName)
+                let (item, metadataState) = try readStablePortable(PortableAsset.self, from: metadataPath)
+                guard item.schemaVersion == 1, item.assetId == id, safeChild(item.filename), item.filename != metadataName,
+                      AssetReview(rawValue: item.reviewStatus) != nil, (0...5).contains(item.rating)
+                else { throw PortableMetadataError.invalid }
+                let original = dir.appendingPathComponent(item.filename)
+                guard let mime = mimeType(for: original), canonicalFileURL(original)?.path == original.path,
+                      let info = try statIfPresent(original), isType(info, S_IFREG) else { throw CocoaError(.fileNoSuchFile) }
+                let state = FileState(info)
+                let prepared = try await prepareFile(original, mime: mime, state: state)
+                guard item.sha256 == nil || item.sha256 == prepared.hash else { throw ImportError.sourceChanged }
+                let basename = newIdentifier() + "." + AssetMedia.thumbnailExtension(for: mime)
+                let stagedThumbnail = scratch.appendingPathComponent(basename)
+                var saved = false
+                defer { if !saved { try? removeStagedFile(stagedThumbnail) } }
+                let produced = try AssetMedia.writeThumbnail(prepared.media, to: stagedThumbnail)
+                let thumbnailPath = produced.isEmpty ? "" : thumbnails.appendingPathComponent(basename).path
+                let missing = try await queue.write { db in
+                    try restorePortableAsset(item, original: original, mime: mime, derived: prepared.media,
+                                             thumbnailPath: thumbnailPath, state: state, hash: prepared.hash,
+                                             generation: prepared.generation, db: db)
+                }
+                if !produced.isEmpty { preparedThumbnails.append(stagedThumbnail) }
+                sources.append((original, state, prepared.hash))
+                sidecars.append((metadataPath, metadataState))
+                saved = true
+                result.assets += 1
+                result.problems.append(contentsOf: missing.map { "\(id) · 无法恢复项目归属 \($0)" })
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch { result.problems.append("\(id) · \(error.localizedDescription)") }
+        }
+        try queue.close()
+        return try LibraryWriteLease.withExclusiveAccess(to: index) {
+            try Task.checkCancellation()
+            guard try statIfPresent(index) == nil else { throw CocoaError(.fileWriteFileExists) }
+            for (original, state, hash) in sources {
+                try Task.checkCancellation()
+                guard try state.matches(original), try sha256(original) == hash, try state.matches(original) else {
+                    throw ImportError.sourceChanged
+                }
             }
-            try queue.close()
+            let currentDirectories = try FileManager.default.contentsOfDirectory(at: assets, includingPropertiesForKeys: nil,
+                                                                                 options: .skipsHiddenFiles)
+            guard Set(currentDirectories) == Set(directories) else { throw ImportError.sourceChanged }
+            for (sidecar, state) in sidecars {
+                guard try state.matches(sidecar) else { throw ImportError.sourceChanged }
+            }
+            try requireDirectory(thumbnails, create: true)
+            for staged in preparedThumbnails {
+                try Task.checkCancellation()
+                let output = thumbnails.appendingPathComponent(staged.lastPathComponent)
+                guard link(staged.path, output.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                generated.append(output)
+            }
+            try Task.checkCancellation()
             var preserved: [(original: URL, backup: URL)] = []
             defer {
                 if !published {
@@ -301,6 +338,7 @@ extension LibraryStore {
                 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 preserved.append((orphan, backup))
             }
+            try Task.checkCancellation()
             guard link(staging.path, index.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             published = true
             result.preservedIndexFiles = preserved.map { $0.backup.path }
@@ -309,7 +347,15 @@ extension LibraryStore {
     }
 }
 
-private func restorePortableAsset(_ item: PortableAsset, original: URL, mime: String, derived: AssetMedia.Derived,
+private func readStablePortable<T: Decodable>(_ type: T.Type, from url: URL) throws -> (T, FileState) {
+    guard let info = try statIfPresent(url), isType(info, S_IFREG) else { throw PortableMetadataError.invalid }
+    let state = FileState(info)
+    let result = try readPortable(type, from: url)
+    guard try state.matches(url) else { throw ImportError.sourceChanged }
+    return (result, state)
+}
+
+private func restorePortableAsset(_ item: PortableAsset, original: URL, mime: String, derived: PreparedMedia,
                                   thumbnailPath: String, state: FileState, hash: String, generation: String, db: Database) throws -> [String] {
     let labels = String(decoding: try JSONEncoder().encode(item.tags), as: UTF8.self)
     try db.execute(sql: """

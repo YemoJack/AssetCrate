@@ -1,6 +1,7 @@
 import AppKit
 import AssetCrateCore
 import AVFoundation
+import AVKit
 import GLTFKit2
 import SceneKit
 import SwiftUI
@@ -11,6 +12,19 @@ extension AssetMediaKind {
         case .image: "photo"
         case .audio: "waveform"
         case .model: "cube"
+        case .video: "film"
+        case .document: "doc.richtext"
+        case .font: "textformat"
+        }
+    }
+    var label: String {
+        switch self {
+        case .image: "图片"
+        case .audio: "音频"
+        case .model: "3D 模型"
+        case .video: "视频"
+        case .document: "文档"
+        case .font: "字体"
         }
     }
 }
@@ -18,6 +32,13 @@ extension AssetMediaKind {
 func playbackTime(_ seconds: TimeInterval) -> String {
     let total = max(0, Int(seconds.rounded(.down)))
     return String(format: "%d:%02d", total / 60, total % 60)
+}
+
+func assetDuration(_ milliseconds: Int64) -> String {
+    if (1..<1_000).contains(milliseconds) {
+        return (Double(milliseconds) / 1_000).formatted(.number.precision(.fractionLength(1...3))) + " 秒"
+    }
+    return playbackTime(Double(milliseconds) / 1_000)
 }
 
 struct MediaPreview: View {
@@ -36,10 +57,12 @@ struct MediaPreview: View {
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if let original {
-                if asset.mediaKind == .audio {
-                    AudioPreview(asset: asset, snapshot: snapshot, url: original, loader: loader)
-                } else {
-                    ModelPreview(asset: asset, url: original)
+                switch asset.mediaKind {
+                case .audio: AudioPreview(asset: asset, snapshot: snapshot, url: original, loader: loader)
+                case .model: ModelPreview(asset: asset, url: original)
+                case .video: VideoPreview(url: original)
+                case .font: FontPreview(url: original)
+                default: ContentUnavailableView("当前系统无法预览此素材", systemImage: asset.mediaKind.symbol)
                 }
             } else if loaded {
                 ContentUnavailableView("原文件不可用", systemImage: asset.mediaKind.symbol)
@@ -48,10 +71,137 @@ struct MediaPreview: View {
             }
         }
         .padding()
-        .frame(minWidth: 550, minHeight: asset.mediaKind == .model ? 440 : 280)
+        .frame(minWidth: 550, minHeight: asset.mediaKind == .audio ? 280 : 500)
         .task {
             original = await Task.detached { snapshot.originalURL(for: asset) }.value
             loaded = true
+        }
+    }
+}
+
+private struct VideoPreview: View {
+    let url: URL
+    @State private var player: AVPlayer?
+    @State private var problem: String?
+    @State private var muted = false
+
+    var body: some View {
+        Group {
+            if let problem {
+                ContentUnavailableView("当前系统无法预览此视频", systemImage: "film", description: Text(problem))
+            } else if let player, let item = player.currentItem {
+                VStack(alignment: .trailing, spacing: 10) {
+                    PlayerSurface(player: player)
+                        .accessibilityLabel("视频播放器")
+                        .accessibilityIdentifier("AssetCrate.Video.Player")
+                    Button(muted ? "取消静音" : "静音") {
+                        muted.toggle()
+                        player.isMuted = muted
+                    }
+                    .accessibilityIdentifier("AssetCrate.Video.Mute")
+                }
+                .onReceive(item.publisher(for: \.status).receive(on: DispatchQueue.main)) { status in
+                    guard status == .failed else { return }
+                    problem = item.error?.localizedDescription ?? "视频编码不受支持。"
+                    stopPlayback()
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: url) {
+            let asset = AssetMedia.localVideo(url)
+            do {
+                let playable = try await asset.load(.isPlayable)
+                guard !Task.isCancelled else { return }
+                if playable { player = AVPlayer(playerItem: AVPlayerItem(asset: asset)) }
+                else { problem = "原件已保留，可导出到兼容的播放器。" }
+            } catch {
+                if !Task.isCancelled { problem = error.localizedDescription }
+            }
+        }
+        .onDisappear { stopPlayback() }
+    }
+
+    private struct PlayerSurface: NSViewRepresentable {
+        let player: AVPlayer
+
+        func makeNSView(context: Context) -> AVPlayerView {
+            let view = AVPlayerView()
+            view.controlsStyle = .inline
+            view.player = player
+            return view
+        }
+
+        func updateNSView(_ view: AVPlayerView, context: Context) {
+            if view.player !== player { view.player = player }
+        }
+
+        static func dismantleNSView(_ view: AVPlayerView, coordinator: Void) {
+            view.player = nil
+        }
+    }
+
+    private func stopPlayback() {
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+    }
+}
+
+private struct FontPreview: View {
+    let url: URL
+    @State private var text = "Aa 永 123"
+    @State private var size = 96.0
+    @State private var image: CGImage?
+    @State private var face: AssetMedia.FontFace?
+    @State private var loaded = false
+
+    private struct Sample: Hashable {
+        let url: URL
+        let text: String
+        let size: Double
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let face {
+                Text([face.family, face.style].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.headline)
+                TextField("示例文字", text: $text)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Text("字号")
+                    Slider(value: $size, in: 12...150, step: 1).accessibilityLabel("字号")
+                    Text("\(Int(size)) pt").monospacedDigit()
+                }
+                if let image {
+                    Image(decorative: image, scale: 1).resizable().scaledToFit()
+                        .accessibilityLabel("字体样张")
+                } else {
+                    Image(systemName: "textformat").accessibilityLabel("字体样张不可用")
+                }
+            } else if loaded {
+                ContentUnavailableView("当前系统无法预览此字体", systemImage: "textformat")
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: url) {
+            let opened = await Task.detached { AssetMedia.fontFace(url) }.value
+            guard !Task.isCancelled else { return }
+            face = opened
+            loaded = true
+        }
+        .task(id: Sample(url: url, text: text, size: size)) {
+            try? await Task.sleep(for: .milliseconds(75))
+            guard !Task.isCancelled else { return }
+            let sample = String(text.prefix(480))
+            let points = size
+            let rendered = await Task.detached { AssetMedia.fontSample(url, text: sample, size: points) }.value
+            if !Task.isCancelled { image = rendered }
         }
     }
 }
@@ -106,12 +256,15 @@ private struct AudioPreview: View {
             do {
                 let audio = try AVAudioPlayer(contentsOf: url)
                 audio.prepareToPlay()
-                player = audio
+                if !Task.isCancelled { player = audio }
             } catch {
                 self.error = error.localizedDescription
             }
         }
-        .onDisappear { player?.stop() }
+        .onDisappear {
+            player?.stop()
+            player = nil
+        }
     }
 
     private func togglePlayback() {

@@ -16,6 +16,15 @@ const assetOrder = {
   'name-desc': 'name COLLATE NOCASE DESC',
 };
 
+function assetMediaKind(mimeType: string) {
+  const value = mimeType.toLowerCase();
+  if (value === 'application/pdf') return 'document';
+  for (const kind of ['audio', 'model', 'video', 'font'] as const) {
+    if (value.startsWith(kind + '/')) return kind;
+  }
+  return 'image';
+}
+
 type AssetRow = {
   id: string;
   name: string;
@@ -190,6 +199,7 @@ class LibraryReader {
       name: asset.name,
       type: asset.mime_type.split('/')[0],
       mimeType: asset.mime_type,
+      mediaKind: assetMediaKind(asset.mime_type),
       width: asset.width,
       height: asset.height,
       durationMs: asset.duration_ms,
@@ -251,6 +261,11 @@ class LibraryReader {
       if (value === undefined) continue;
       clauses.push(`${column} = ?`);
       parameters.push(typeof value === 'boolean' ? Number(value) : value);
+    }
+    if (filters.mediaKind) {
+      this.db.function('asset_media_kind', { deterministic: true }, mime => assetMediaKind(String(mime)));
+      clauses.push('asset_media_kind(a.mime_type) = ?');
+      parameters.push(filters.mediaKind);
     }
     if (filters.query || filters.tags?.length) {
       const term = folded(filters.query ?? '');

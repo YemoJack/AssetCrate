@@ -27,14 +27,20 @@ enum AppearancePreference: String, CaseIterable, Identifiable {
 struct WorkspaceSettings: View {
     @ObservedObject var workspace: Workspace
     @Binding var appearance: AppearancePreference
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var page = Page.library
+    @State private var formatKind = AssetMediaKind.image
+    @State private var draftExceptions: Set<String> = []
     @State private var projectToDelete: LibraryProject?
+
+    private static let formatsByKind = Dictionary(grouping: AssetMedia.formatLabels.sorted {
+        $0.value.localizedStandardCompare($1.value) == .orderedAscending
+    }) { AssetMediaKind(mimeType: $0.key) }
 
     private enum Page: String, CaseIterable, Identifiable {
         case library = "素材库"
         case appearance = "外观"
+        case formats = "格式设置"
         case archive = "归档项目"
 
         var id: Self { self }
@@ -43,6 +49,7 @@ struct WorkspaceSettings: View {
             switch self {
             case .library: return "shippingbox"
             case .appearance: return "circle.lefthalf.filled"
+            case .formats: return "slider.horizontal.3"
             case .archive: return "archivebox"
             }
         }
@@ -53,12 +60,31 @@ struct WorkspaceSettings: View {
             navigation
             Divider()
             VStack(alignment: .leading, spacing: 0) {
-                Text(page.rawValue)
-                    .font(.title2.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
+                HStack {
+                    Text(page.rawValue)
+                        .font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    if workspace.loading {
+                        ProgressView().controlSize(.small)
+                            .accessibilityLabel("正在处理素材库")
+                    }
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 20)
+                .padding(.bottom, 14)
+
+                if page == .formats {
+                    Picker("素材大类", selection: $formatKind) {
+                        ForEach(AssetMediaKind.allCases, id: \.self) { kind in
+                            Text(kind.label).tag(kind)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
                     .padding(.horizontal, 22)
-                    .padding(.top, 20)
                     .padding(.bottom, 14)
+                }
 
                 ScrollView {
                     pageContent
@@ -67,23 +93,10 @@ struct WorkspaceSettings: View {
                         .padding(.bottom, 16)
                 }
                 .id(page)
-
-                Divider()
-                HStack {
-                    if workspace.loading {
-                        ProgressView().controlSize(.small)
-                            .accessibilityLabel("正在处理素材库")
-                    }
-                    Spacer()
-                    Button("完成") { dismiss() }
-                        .keyboardShortcut(.cancelAction)
-                }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 14)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 680, height: 420)
+        .frame(width: 720, height: 500)
         .alert("删除归档项目", isPresented: Binding(
             get: { projectToDelete != nil },
             set: { if !$0 { projectToDelete = nil } }
@@ -143,11 +156,126 @@ struct WorkspaceSettings: View {
             } else {
                 Text("未打开素材库").foregroundStyle(.secondary)
             }
+        case .formats:
+            formatPage(for: formatKind)
         case .archive:
             if let library = workspace.snapshot {
                 archivePage(library.projects.filter(\.archived))
             } else {
                 Text("未打开素材库").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func formatPage(for kind: AssetMediaKind) -> some View {
+        if let formats = Self.formatsByKind[kind] {
+            let exceptions = formats.filter { format in
+                draftExceptions.contains(format.key) || AssetOpenAction.allCases.contains {
+                    workspace.openingPreference(for: format.key, action: $0) != nil
+                }
+            }
+            let exceptionMimes = Set(exceptions.map(\.key))
+            let availableFormats = formats.filter { !exceptionMimes.contains($0.key) }
+            VStack(alignment: .leading, spacing: 12) {
+                GroupBox("大类默认") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(AssetOpenAction.allCases, id: \.self) { action in
+                            openingPicker(action, automaticTitle: categoryDefaultTitle(for: formats.map(\.key), action: action),
+                                          choices: AssetPreviewStrategy.choices(for: kind),
+                                          selection: Binding(
+                                            get: { workspace.categoryOpeningPreference(for: kind, action: action) },
+                                            set: { workspace.setCategoryOpeningPreference($0, for: kind, action: action) }
+                                          ))
+                                .accessibilityIdentifier("AssetCrate.Opening.Category.\(action.rawValue)")
+                        }
+                    }
+                    .padding(8)
+                }
+
+                GroupBox("格式例外") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(exceptions, id: \.key) { format in
+                            exceptionOptions(for: format, in: kind)
+                            Divider()
+                        }
+                        HStack {
+                            if exceptions.isEmpty {
+                                Text("本类格式都沿用大类默认。")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Menu {
+                                ForEach(availableFormats, id: \.key) { format in
+                                    Button(format.value) { draftExceptions.insert(format.key) }
+                                }
+                            } label: {
+                                Label("添加格式例外…", systemImage: "plus")
+                            }
+                            .disabled(availableFormats.isEmpty)
+                        }
+                    }
+                    .padding(8)
+                }
+                Text("点击详情缩略图沿用双击设置。按 ⌘↩ 可直接交给默认应用。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func exceptionOptions(for format: (key: String, value: String), in kind: AssetMediaKind) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(format.value).font(.body.weight(.medium))
+                Spacer()
+                Button {
+                    draftExceptions.remove(format.key)
+                    workspace.removeOpeningExceptions(for: format.key)
+                } label: {
+                    Image(systemName: "minus.circle").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("移除格式例外")
+                .accessibilityLabel("移除 \(format.value) 例外")
+            }
+            ForEach(AssetOpenAction.allCases, id: \.self) { action in
+                openingPicker(action, automaticTitle: inheritedTitle(for: format.key, in: kind, action: action),
+                              choices: AssetPreviewStrategy.choices(for: format.key), selection: Binding(
+                                get: { workspace.openingPreference(for: format.key, action: action) },
+                                set: { choice in
+                                    workspace.setOpeningPreference(choice, for: format.key, action: action)
+                                    if choice != nil { draftExceptions.remove(format.key) }
+                                }
+                              ))
+                    .accessibilityIdentifier("AssetCrate.Opening.Exception.\(format.key).\(action.rawValue)")
+            }
+        }
+    }
+
+    private func categoryDefaultTitle(for mimes: [String], action: AssetOpenAction) -> String {
+        let strategies = Set(mimes.map { action.strategy(in: AssetMedia.previewPolicy(for: $0)) })
+        if !mimes.contains("image/tiff"), strategies.count == 1, let strategy = strategies.first {
+            return "内置规则（\(strategy.title)）"
+        }
+        return "内置规则（按格式）"
+    }
+
+    private func inheritedTitle(for mime: String, in kind: AssetMediaKind, action: AssetOpenAction) -> String {
+        if let choice = workspace.categoryOpeningPreference(for: kind, action: action) {
+            return "沿用大类（\(choice.title)）"
+        }
+        let defaultTitle = mime == "image/tiff" ? "按页数" : action.strategy(in: AssetMedia.previewPolicy(for: mime)).title
+        return "沿用内置规则（\(defaultTitle)）"
+    }
+
+    private func openingPicker(_ action: AssetOpenAction, automaticTitle: String, choices: [AssetPreviewStrategy],
+                               selection: Binding<AssetPreviewStrategy?>) -> some View {
+        Picker(action.title, selection: selection) {
+            Text(automaticTitle).tag(nil as AssetPreviewStrategy?)
+            ForEach(choices, id: \.self) { choice in
+                Text(choice.title).tag(Optional(choice))
             }
         }
     }
@@ -199,7 +327,7 @@ struct WorkspaceSettings: View {
                             Text(project.name).lineLimit(1)
                             Spacer()
                             Button("恢复") {
-                                workspace.change(.archive(project: project.id, archived: false))
+                                workspace.change(.archive(project: project.id, archived: false), fromSettings: true)
                             }
                             .accessibilityLabel("恢复归档项目 \(project.name)")
                             Button("删除…", role: .destructive) { projectToDelete = project }

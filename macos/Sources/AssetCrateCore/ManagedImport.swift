@@ -11,6 +11,7 @@ public struct ImportResult: Sendable {
     public fileprivate(set) var skipped = 0
     public fileprivate(set) var failed = 0
     public fileprivate(set) var missing = 0
+    public fileprivate(set) var cancelled = false
     public fileprivate(set) var messages: [String] = []
 }
 
@@ -33,14 +34,137 @@ enum ImportError: LocalizedError {
 
 extension LibraryStore {
     public static func importFiles(_ sources: [URL], into location: URL, mode: ImportMode = .copy,
-                                   scope: LibraryScope = .all) throws -> ImportResult {
-        try importFiles(sources, into: location, mode: mode, scope: scope) {
+                                   scope: LibraryScope = .all) async throws -> ImportResult {
+        try await importFiles(sources, into: location, mode: mode, scope: scope) {
             try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
         }
     }
 
     static func importFiles(_ sources: [URL], into location: URL, mode: ImportMode, scope: LibraryScope,
-                            trash: (URL) throws -> Void) throws -> ImportResult {
+                            prepare: (URL, String, FileState) async throws -> PreparedFile = { try await prepareFile($0, mime: $1, state: $2) },
+                            trash: (URL) throws -> Void) async throws -> ImportResult {
+        var result = ImportResult()
+        if Task.isCancelled {
+            result.cancelled = true
+            return result
+        }
+        let context = try withImportWriter(location) { index, writer in
+            _ = try writer.queue.read { try ImportTarget(scope: scope, db: $0) }
+            guard let info = try statIfPresent(index) else { throw LibraryError.invalidIndex }
+            return (vault: writer.vault, thumbnails: writer.thumbnails, indexIdentity: FileState(info).identity)
+        }
+        var pending = sources.reversed().map { ($0, true) }
+        var seen: Set<String> = []
+        while let (input, explicit) = pending.popLast() {
+            do {
+                try Task.checkCancellation()
+                guard input.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
+                guard let info = try statIfPresent(input) else { throw CocoaError(.fileNoSuchFile) }
+                if isType(info, S_IFLNK) { continue }
+                guard let source = canonicalFileURL(input) else { throw CocoaError(.fileNoSuchFile) }
+                guard !inside(source, directory: context.vault), !inside(source, directory: context.thumbnails),
+                      seen.insert(source.path).inserted else { continue }
+                if isType(info, S_IFDIR) {
+                    let children = try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)
+                    pending.append(contentsOf: children.reversed().map { ($0, false) })
+                    continue
+                }
+                guard isType(info, S_IFREG), let mime = mimeType(for: source) else {
+                    if explicit { result.skipped += 1 }
+                    continue
+                }
+                let prepared = try await prepare(source, mime, FileState(info))
+                let outcome = try withImportWriter(location) { index, writer in
+                    try Task.checkCancellation()
+                    guard let info = try statIfPresent(index), FileState(info).identity == context.indexIdentity else {
+                        throw LibraryError.invalidIndex
+                    }
+                    guard !inside(source, directory: writer.vault), !inside(source, directory: writer.thumbnails),
+                          try prepared.state.matches(source) else { throw ImportError.sourceChanged }
+                    let target = try writer.queue.read { try ImportTarget(scope: scope, db: $0) }
+                    if let duplicate = try writer.findDuplicate(prepared.hash, target: target) {
+                        guard try sha256(source) == prepared.hash, try prepared.state.matches(source) else {
+                            throw ImportError.sourceChanged
+                        }
+                        let linked = try target.map { target in
+                            try writer.queue.write { try target.attach(duplicate, db: $0) }
+                        } ?? false
+                        return linked ? ImportOutcome.linked : .skipped
+                    }
+                    try writer.importOne(source, prepared: prepared, target: target)
+                    return ImportOutcome.imported
+                }
+                switch outcome {
+                case .linked: result.linked += 1
+                case .skipped: result.skipped += 1
+                case .imported:
+                    result.imported += 1
+                    if mode == .move {
+                        do {
+                            guard try prepared.state.matches(source) else { throw ImportError.sourceChanged }
+                            try trash(source)
+                        } catch {
+                            result.messages.append("\(source.lastPathComponent) 已入库，源文件未移到废纸篓。\(error.localizedDescription)")
+                        }
+                    }
+                }
+            } catch is CancellationError {
+                result.cancelled = true
+                return result
+            } catch ImportError.unsupportedImage {
+                result.skipped += 1
+                result.messages.append("\(input.lastPathComponent) 无法解码。")
+            } catch {
+                result.failed += 1
+                result.messages.append("\(input.lastPathComponent) · \(error.localizedDescription)")
+            }
+        }
+        return result
+    }
+
+    public static func migrateLegacyAssets(in location: URL) async throws -> ImportResult {
+        let library = try withImportWriter(location) { index, writer in
+            try writer.queue.read { try snapshot(db: $0, index: index) }
+        }
+        var result = ImportResult()
+        for asset in library.assets where asset.storageMode == "legacy_external" {
+            do {
+                try Task.checkCancellation()
+                guard let source = library.originalURL(for: asset) ?? searchLegacyOriginal(asset, in: library) else {
+                    try withImportWriter(location) { _, writer in
+                        try writer.queue.write { db in
+                            try db.execute(sql: "UPDATE assets SET file_status = 'missing' WHERE id = ? AND storage_mode = 'legacy_external' AND file_path = ?",
+                                           arguments: [asset.id, asset.path])
+                        }
+                    }
+                    result.missing += 1
+                    continue
+                }
+                let (state, mime) = try pickedAsset(source)
+                let prepared = try await prepareFile(source, mime: mime, state: state)
+                try withImportWriter(location) { _, writer in
+                    try Task.checkCancellation()
+                    guard try writer.queue.read({ db in
+                        try Bool.fetchOne(db, sql: "SELECT 1 FROM assets WHERE id = ? AND storage_mode = 'legacy_external' AND file_path = ?",
+                                          arguments: [asset.id, asset.path])
+                    }) == true else { throw MutationError.invalidAssets }
+                    try writer.importOne(source, prepared: prepared, target: nil, legacyID: asset.id)
+                    do { try removeUnusedThumbnail(for: asset, in: library, queue: writer.queue) }
+                    catch { result.messages.append("\(asset.name) · 旧缩略图仍在索引目录。\(error.localizedDescription)") }
+                }
+                result.imported += 1
+            } catch is CancellationError {
+                result.cancelled = true
+                return result
+            } catch {
+                result.failed += 1
+                result.messages.append("\(asset.name) · \(error.localizedDescription)")
+            }
+        }
+        return result
+    }
+
+    private static func withImportWriter<T>(_ location: URL, perform: (URL, ManagedImporter) throws -> T) throws -> T {
         try withWritableIndex(location) { index, queue in
             let profile = index.deletingLastPathComponent()
             let (vault, assets) = try queue.read { try vaultLocation(db: $0, profile: profile) }
@@ -48,47 +172,9 @@ extension LibraryStore {
             try requireDirectory(vault, create: vault.path == profile.appendingPathComponent("vault").path)
             try requireDirectory(assets, create: true)
             try requireDirectory(thumbnails, create: true)
-            let importer = ManagedImporter(queue: queue, vault: vault, assets: assets, thumbnails: thumbnails)
-            try importer.recover()
-            let target = try queue.read { try ImportTarget(scope: scope, db: $0) }
-            return importer.run(sources, mode: mode, target: target, trash: trash)
-        }
-    }
-
-    public static func migrateLegacyAssets(in location: URL) throws -> ImportResult {
-        try withWritableIndex(location) { index, queue in
-            let library = try queue.read { try snapshot(db: $0, index: index) }
-            let profile = index.deletingLastPathComponent()
-            let thumbnails = profile.appendingPathComponent("thumbnails", isDirectory: true)
-            try requireDirectory(library.vaultURL, create: library.vaultURL.path == profile.appendingPathComponent("vault").path)
-            try requireDirectory(library.assetsURL, create: true)
-            try requireDirectory(thumbnails, create: true)
-            let importer = ManagedImporter(queue: queue, vault: library.vaultURL, assets: library.assetsURL, thumbnails: thumbnails)
-            try importer.recover()
-            var result = ImportResult()
-            for asset in library.assets where asset.storageMode == "legacy_external" {
-                do {
-                    guard let source = library.originalURL(for: asset) ?? searchLegacyOriginal(asset, in: library) else {
-                        result.missing += 1
-                        try queue.write { db in
-                            try db.execute(sql: "UPDATE assets SET file_status = 'missing' WHERE id = ?", arguments: [asset.id])
-                        }
-                        continue
-                    }
-                    let (state, mime) = try pickedAsset(source)
-                    let hash = try sha256(source)
-                    guard try state.matches(source) else { throw ImportError.sourceChanged }
-                    try importer.importOne(source, state: state, hash: hash, mime: mime,
-                                           target: nil, legacyID: asset.id)
-                    result.imported += 1
-                    do { try removeUnusedThumbnail(for: asset, in: library, queue: queue) }
-                    catch { result.messages.append("\(asset.name) · 旧缩略图仍在索引目录。\(error.localizedDescription)") }
-                } catch {
-                    result.failed += 1
-                    result.messages.append("\(asset.name) · \(error.localizedDescription)")
-                }
-            }
-            return result
+            let writer = ManagedImporter(queue: queue, vault: vault, assets: assets, thumbnails: thumbnails)
+            try writer.recover()
+            return try perform(index, writer)
         }
     }
 
@@ -100,34 +186,36 @@ extension LibraryStore {
         return library.originalURL(for: asset) ?? searchLegacyOriginal(asset, in: library)
     }
 
-    public static func relinkLegacyOriginal(_ id: String, to input: URL, in location: URL) throws {
+    public static func relinkLegacyOriginal(_ id: String, to input: URL, in location: URL) async throws {
+        guard let source = canonicalFileURL(input) else { throw MutationError.invalidAssets }
+        let (state, mime) = try pickedAsset(source)
+        let prepared = try await prepareFile(source, mime: mime, state: state)
         try withWritableIndex(location) { index, queue in
             let library = try queue.read { try snapshot(db: $0, index: index) }
             guard let asset = library.assets.first(where: { $0.id == id && $0.storageMode == "legacy_external" }),
-                  let source = canonicalFileURL(input), !source.path.hasPrefix(library.vaultURL.path + "/") else {
+                  !inside(source, directory: library.vaultURL) else {
                 throw MutationError.invalidAssets
             }
             guard !library.assets.contains(where: { $0.id != id && ($0.path == source.path || library.originalURL(for: $0) == source) }) else {
                 throw CocoaError(.fileWriteFileExists)
             }
-            let (state, mime) = try pickedAsset(source)
+            try Task.checkCancellation()
             let thumbnails = index.deletingLastPathComponent().appendingPathComponent("thumbnails", isDirectory: true)
             try requireDirectory(thumbnails, create: true)
-            let jpeg = mime == "image/jpeg"
-            let thumbnail = thumbnails.appendingPathComponent(newIdentifier() + (jpeg ? ".jpg" : ".png"))
+            let thumbnail = thumbnails.appendingPathComponent(newIdentifier()).appendingPathExtension(AssetMedia.thumbnailExtension(for: mime))
             var committed = false
             defer { if !committed { try? removeStagedFile(thumbnail) } }
-            let dimensions = try AssetMedia.derive(from: source, mimeType: mime, thumbnail: thumbnail)
-            let thumbnailPath = AssetMediaKind(mimeType: mime) == .model ? "" : thumbnail.path
-            let generation = try PNGGeneration.encoded(for: source, mimeType: mime)
-            guard try state.matches(source) else { throw ImportError.sourceChanged }
+            guard try state.matches(source), try sha256(source) == prepared.hash,
+                  try state.matches(source) else { throw ImportError.sourceChanged }
+            let dimensions = prepared.media
+            let thumbnailPath = try AssetMedia.writeThumbnail(dimensions, to: thumbnail)
             try queue.write { db in
                 try db.execute(sql: """
                     UPDATE assets SET name = ?, file_path = ?, size = ?, mime_type = ?, thumbnail_path = ?,
                         width = ?, height = ?, file_identity = ?, sha256 = NULL, file_status = 'ok',
                         generation_json = ?, duration_ms = ? WHERE id = ?
                     """, arguments: [source.lastPathComponent, source.path, state.size, mime, thumbnailPath,
-                                      dimensions.width, dimensions.height, state.identity, generation, dimensions.durationMS, id])
+                                      dimensions.width, dimensions.height, state.identity, prepared.generation, dimensions.durationMS, id])
             }
             committed = true
             try? removeUnusedThumbnail(for: asset, in: library, queue: queue)
@@ -195,62 +283,7 @@ private struct ManagedImporter {
     let assets: URL
     let thumbnails: URL
 
-    func run(_ sources: [URL], mode: ImportMode, target: ImportTarget?, trash: (URL) throws -> Void) -> ImportResult {
-        var result = ImportResult()
-        var seen: Set<String> = []
-        func visit(_ input: URL, explicit: Bool) {
-            let url = input
-            do {
-                guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
-                guard let info = try statIfPresent(url) else { throw CocoaError(.fileNoSuchFile) }
-                if isType(info, S_IFLNK) { return }
-                guard let canonical = canonicalFileURL(url) else { throw CocoaError(.fileNoSuchFile) }
-                guard canonical.path != vault.path, !canonical.path.hasPrefix(vault.path + "/"),
-                      !canonical.path.hasPrefix(thumbnails.path + "/"), seen.insert(canonical.path).inserted else { return }
-                if isType(info, S_IFDIR) {
-                    for child in try FileManager.default.contentsOfDirectory(at: canonical, includingPropertiesForKeys: nil) {
-                        visit(child, explicit: false)
-                    }
-                    return
-                }
-                guard isType(info, S_IFREG), let mime = mimeType(for: canonical) else {
-                    if explicit { result.skipped += 1 }
-                    return
-                }
-                let state = FileState(info)
-                let hash = try sha256(canonical)
-                guard try state.matches(canonical) else { throw ImportError.sourceChanged }
-                if let duplicate = try findDuplicate(hash, target: target) {
-                    let linked = try target.map { target in
-                        try queue.write { db in try target.attach(duplicate, db: db) }
-                    } ?? false
-                    if linked { result.linked += 1 }
-                    else { result.skipped += 1 }
-                    return
-                }
-                try importOne(canonical, state: state, hash: hash, mime: mime, target: target)
-                result.imported += 1
-                if mode == .move {
-                    do {
-                        guard try state.matches(canonical) else { throw ImportError.sourceChanged }
-                        try trash(canonical)
-                    } catch {
-                        result.messages.append("\(canonical.lastPathComponent) 已入库，源文件未移到废纸篓。\(error.localizedDescription)")
-                    }
-                }
-            } catch ImportError.unsupportedImage {
-                result.skipped += 1
-                result.messages.append("\(url.lastPathComponent) 无法解码。")
-            } catch {
-                result.failed += 1
-                result.messages.append("\(url.lastPathComponent) · \(error.localizedDescription)")
-            }
-        }
-        for source in sources { visit(source, explicit: true) }
-        return result
-    }
-
-    private func findDuplicate(_ hash: String, target: ImportTarget?) throws -> String? {
+    func findDuplicate(_ hash: String, target: ImportTarget?) throws -> String? {
         try queue.read { db in
             let order = target == nil ? "" : """
                 EXISTS (SELECT 1 FROM project_assets WHERE project_id = ? AND asset_id = assets.id) DESC,
@@ -272,9 +305,12 @@ private struct ManagedImporter {
         }
     }
 
-    func importOne(_ source: URL, state: FileState, hash: String, mime: String,
-                   target: ImportTarget?, legacyID: String? = nil) throws {
-        let extensionName = mime == "image/jpeg" ? "jpg" : "png"
+    func importOne(_ source: URL, prepared: PreparedFile, target: ImportTarget?, legacyID: String? = nil) throws {
+        let state = prepared.state
+        let hash = prepared.hash
+        let mime = prepared.mime
+        guard try state.matches(source) else { throw ImportError.sourceChanged }
+        let extensionName = AssetMedia.thumbnailExtension(for: mime)
         let file = StagedAsset(id: legacyID ?? newIdentifier(), filename: source.lastPathComponent,
                                suffix: legacyID == nil ? extensionName : "managed.\(extensionName)")
         guard safeChild(file.id) else { throw MutationError.invalidAssets }
@@ -295,9 +331,9 @@ private struct ManagedImporter {
                   copied.st_size == state.size, try sha256(destination) == hash, try state.matches(source) else {
                 throw ImportError.sourceChanged
             }
-            let dimensions = try AssetMedia.derive(from: destination, mimeType: mime, thumbnail: thumbnail)
-            let thumbnailPath = AssetMediaKind(mimeType: mime) == .model ? "" : thumbnail.path
-            let generation = try PNGGeneration.encoded(for: destination, mimeType: mime)
+            let dimensions = prepared.media
+            let thumbnailPath = try AssetMedia.writeThumbnail(dimensions, to: thumbnail)
+            let generation = prepared.generation
             try queue.write { db in
                 if legacyID != nil {
                     try db.execute(sql: """
@@ -377,7 +413,31 @@ private struct StagedAsset {
     func thumbnail(in thumbnails: URL) -> URL { thumbnails.appendingPathComponent("\(id).\(suffix)") }
 }
 
-struct FileState {
+private enum ImportOutcome { case imported, linked, skipped }
+
+private func inside(_ file: URL, directory: URL) -> Bool {
+    file.path == directory.path || file.path.hasPrefix(directory.path + "/")
+}
+
+struct PreparedFile: Sendable {
+    let state: FileState
+    let hash: String
+    let mime: String
+    let media: PreparedMedia
+    let generation: String
+}
+
+func prepareFile(_ url: URL, mime: String, state: FileState) async throws -> PreparedFile {
+    try Task.checkCancellation()
+    let hash = try sha256(url)
+    guard try state.matches(url) else { throw ImportError.sourceChanged }
+    let media = try await AssetMedia.prepare(url, mime: mime)
+    let generation = try PNGGeneration.encoded(for: url, mimeType: mime)
+    guard try state.matches(url) else { throw ImportError.sourceChanged }
+    return PreparedFile(state: state, hash: hash, mime: mime, media: media, generation: generation)
+}
+
+struct FileState: Sendable {
     let identity: String
     let size: Int64
     let modified: timespec
@@ -439,6 +499,7 @@ func sha256(_ url: URL) throws -> String {
     guard fstat(fd, &info) == 0, isType(info, S_IFREG) else { throw ImportError.sourceChanged }
     var hash = SHA256()
     while let block = try file.read(upToCount: 256 * 1024), !block.isEmpty {
+        try Task.checkCancellation()
         hash.update(data: block)
     }
     return hash.finalize().map { String(format: "%02x", $0) }.joined()
@@ -447,7 +508,7 @@ func sha256(_ url: URL) throws -> String {
 func nowMilliseconds() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
 func mimeType(for url: URL) -> String? {
-    AssetMedia.formats[url.pathExtension.lowercased()]
+    AssetMedia.mimeType(forExtension: url.pathExtension)
 }
 
 private func pickedAsset(_ source: URL) throws -> (FileState, String) {

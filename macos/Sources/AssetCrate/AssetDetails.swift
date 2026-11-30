@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import AssetCrateCore
 import SwiftUI
 
@@ -17,6 +18,7 @@ struct AssetInspector: View {
     @FocusState private var tagEntryFocused: Bool
     @State private var notes = ""
     @State private var copying = false
+    @State private var mediaDetail: String?
 
     private var fieldSurface: Color {
         colorScheme == .dark ? Color.white.opacity(0.06) : Color.white
@@ -33,11 +35,12 @@ struct AssetInspector: View {
     private var specLine: String {
         var parts: [String] = []
         parts.append(AssetMedia.formatLabels[asset.mimeType] ?? asset.mimeType.uppercased())
-        if asset.mediaKind == .image && asset.width > 0 && asset.height > 0 {
+        if [.image, .video].contains(asset.mediaKind), asset.width > 0, asset.height > 0 {
             parts.append("\(asset.width) × \(asset.height)")
         }
+        if let mediaDetail { parts.append(mediaDetail) }
         if let duration = asset.durationMS {
-            parts.append(playbackTime(Double(duration) / 1000))
+            parts.append(assetDuration(duration))
         }
         parts.append(ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file))
         return parts.joined(separator: " · ")
@@ -74,7 +77,19 @@ struct AssetInspector: View {
         .task(id: SourceKey(path: asset.path, loader: ObjectIdentifier(loader))) {
             let url = await Task.detached { snapshot.originalURL(for: asset) }.value
             let thumbnail = await loader.thumbnail(for: asset, in: snapshot)
+            let kind = asset.mediaKind
+            let detail = await Task.detached { () -> String? in
+                guard let url else { return nil }
+                if kind == .document, let pdf = CGPDFDocument(url as CFURL) {
+                    return pdf.isEncrypted && !pdf.isUnlocked ? "密码保护" : "\(pdf.numberOfPages) 页"
+                }
+                if kind == .font, let face = AssetMedia.fontFace(url) {
+                    return [face.family, face.style].filter { !$0.isEmpty }.joined(separator: " ")
+                }
+                return nil
+            }.value
             if !Task.isCancelled {
+                mediaDetail = detail
                 original = url
                 image = thumbnail
             }
@@ -91,7 +106,7 @@ struct AssetInspector: View {
     private var previewCard: some View {
         Button(action: onPreview) {
             ZStack {
-                if asset.mediaKind == .image && (asset.mimeType == "image/png" || asset.mimeType == "image/webp" || asset.mimeType == "image/svg+xml") {
+                if let image, [.first, .last, .premultipliedFirst, .premultipliedLast].contains(image.alphaInfo) {
                     PreviewBackground.checkerboard.surface
                 } else {
                     previewSurface
@@ -116,8 +131,8 @@ struct AssetInspector: View {
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("预览 \(asset.name)")
-        .help("点击打开大图预览")
+        .accessibilityLabel(asset.mediaKind == .document ? "打开 \(asset.name)" : "预览 \(asset.name)")
+        .help("按设置中的打开方式查看素材")
         .disabled(original == nil)
     }
 
@@ -198,7 +213,8 @@ struct AssetInspector: View {
                     .accessibilityLabel("在 Finder 中显示")
 
                     Menu {
-                        if asset.mediaKind == .image {
+                        Button("用默认应用打开") { workspace.openWithDefaultApp(asset) }
+                        if AssetMedia.canCopyPNG(mimeType: asset.mimeType) {
                             Button("复制透明 PNG") { copyPNG(original) }.disabled(copying)
                         }
                         Button("复制绝对路径") {
@@ -517,6 +533,7 @@ struct AssetPreview: View {
     let snapshot: LibrarySnapshot
     let assets: [LibraryAsset]
     let loader: ImageLoader
+    let canPreview: (LibraryAsset) async -> Bool
     @State private var current: LibraryAsset
     @State private var decoded: CGImage?
     @State private var decodedAssetID: String?
@@ -524,13 +541,16 @@ struct AssetPreview: View {
     @State private var background = PreviewBackground.checkerboard
     @State private var magnification = 1.0
     @State private var actualSize = false
+    @State private var changingAsset = false
     @Environment(\.displayScale) private var scale
     @Environment(\.dismiss) private var dismiss
 
-    init(snapshot: LibrarySnapshot, placeholder: LibraryAsset, assets: [LibraryAsset], loader: ImageLoader) {
+    init(snapshot: LibrarySnapshot, placeholder: LibraryAsset, assets: [LibraryAsset], loader: ImageLoader,
+         canPreview: @escaping (LibraryAsset) async -> Bool) {
         self.snapshot = snapshot
         self.assets = assets
         self.loader = loader
+        self.canPreview = canPreview
         _current = State(initialValue: placeholder)
     }
 
@@ -559,10 +579,10 @@ struct AssetPreview: View {
                 .help("滚轮缩放，按住 Shift 滚动可平移")
                 Button { step(-1) } label: { Image(systemName: "chevron.left") }
                     .accessibilityLabel("上一张").keyboardShortcut(.leftArrow, modifiers: [])
-                    .disabled(assets.count < 2)
+                    .disabled(assets.count < 2 || changingAsset)
                 Button { step(1) } label: { Image(systemName: "chevron.right") }
                     .accessibilityLabel("下一张").keyboardShortcut(.rightArrow, modifiers: [])
-                    .disabled(assets.count < 2)
+                    .disabled(assets.count < 2 || changingAsset)
                 Button("关闭", action: { dismiss() }).keyboardShortcut(.cancelAction)
             }
             .padding(12)
@@ -581,7 +601,8 @@ struct AssetPreview: View {
                             picture(decoded, size: size)
                         }
                     } else if unavailable {
-                        ContentUnavailableView("原图不可用", systemImage: "photo")
+                        ContentUnavailableView(current.mimeType == "image/svg+xml" ? "此 SVG 超出静态预览范围" : "原图不可用",
+                                               systemImage: "photo")
                     } else {
                         ProgressView()
                     }
@@ -601,7 +622,7 @@ struct AssetPreview: View {
                     guard !Task.isCancelled else { return }
                     let url = await Task.detached { snapshot.originalURL(for: asset) }.value
                     let image: CGImage?
-                    if let url { image = await loader.preview(url, maxPixels: pixels) }
+                    if let url { image = await loader.preview(url, mime: asset.mimeType, maxPixels: pixels) }
                     else { image = nil }
                     guard !Task.isCancelled else { return }
                     decoded = image
@@ -640,10 +661,21 @@ struct AssetPreview: View {
     }
 
     private func step(_ direction: Int) {
-        guard !assets.isEmpty, let index = assets.firstIndex(where: { $0.id == current.id }) else { return }
-        actualSize = false
-        magnification = 1
-        current = assets[(index + direction + assets.count) % assets.count]
+        guard !changingAsset, assets.count > 1,
+              let index = assets.firstIndex(where: { $0.id == current.id }) else { return }
+        changingAsset = true
+        Task {
+            defer { changingAsset = false }
+            for offset in 1..<assets.count {
+                let candidate = assets[(index + offset * direction + assets.count) % assets.count]
+                if await canPreview(candidate) {
+                    actualSize = false
+                    magnification = 1
+                    current = candidate
+                    return
+                }
+            }
+        }
     }
 }
 

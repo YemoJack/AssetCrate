@@ -155,7 +155,345 @@ final class LibraryTests: XCTestCase {
     private static let png = Data(base64Encoded:
         "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAHCAYAAAA8sqwkAAAAFklEQVR4nGN0KDlRy0ACYCJF8YjVAACqAQIHwW30SQAAAABJRU5ErkJggg==")!
 
-    func testManagedImportDecodesFormatsDeduplicatesAndPreservesAlpha() throws {
+    func testOpeningPolicyUsesFormatAndTIFFPageCount() throws {
+        let pdf = AssetMedia.previewPolicy(for: "APPLICATION/PDF")
+        XCTAssertEqual(pdf.quickPreview, .quickLook)
+        XCTAssertEqual(pdf.open, .systemPreview)
+        for mime in ["image/vnd.adobe.photoshop", "model/vnd.usdz+zip"] {
+            let policy = AssetMedia.previewPolicy(for: mime)
+            XCTAssertEqual(policy.quickPreview, .quickLook)
+            XCTAssertEqual(policy.open, .defaultApp)
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(Self.png as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        for pages in [1, 2] {
+            let url = root.appendingPathComponent("\(pages).tiff")
+            let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.tiff.identifier as CFString, pages, nil))
+            for _ in 0..<pages { CGImageDestinationAddImage(destination, image, nil) }
+            XCTAssertTrue(CGImageDestinationFinalize(destination))
+            let count = try XCTUnwrap(AssetImageIO.imageCount(url))
+            XCTAssertEqual(count, pages)
+            let policy = AssetMedia.previewPolicy(for: "image/tiff", isMultipageTIFF: count > 1)
+            XCTAssertEqual(policy.quickPreview, pages == 1 ? .inApp : .quickLook)
+            XCTAssertEqual(policy.open, pages == 1 ? .inApp : .defaultApp)
+        }
+    }
+
+    func testExtendedRasterAndPDFImportDeliveryAndRebuild() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let project = try XCTUnwrap(LibraryStore.changeProject(.create(name: "Documents & Images", defaults: false), in: index)?.projectID)
+        let imageSource = try XCTUnwrap(CGImageSourceCreateWithData(Self.png as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(imageSource, 0, nil))
+        func raster(_ name: String, type: UTType) throws -> URL {
+            let url = root.appendingPathComponent(name)
+            let output = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil))
+            let context = try XCTUnwrap(CGContext(data: nil, width: 64, height: 40, bitsPerComponent: 8, bytesPerRow: 0,
+                                                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 40))
+            CGImageDestinationAddImage(output, try XCTUnwrap(context.makeImage()), nil)
+            XCTAssertTrue(CGImageDestinationFinalize(output))
+            return url
+        }
+        func pdf(_ name: String, locked: Bool) throws -> URL {
+            let url = root.appendingPathComponent(name)
+            var page = CGRect(x: 0, y: 0, width: 720, height: 360)
+            let options: [CFString: Any] = locked ? [
+                kCGPDFContextUserPassword: "local-fixture", kCGPDFContextOwnerPassword: "local-fixture-owner",
+            ] : [:]
+            let context = try XCTUnwrap(CGContext(url as CFURL, mediaBox: &page, options as CFDictionary))
+            for _ in 0..<2 {
+                context.beginPDFPage(nil)
+                context.fill(CGRect(x: 20, y: 20, width: 40, height: 30))
+                context.endPDFPage()
+            }
+            context.closePDF()
+            return url
+        }
+        let tiff = try raster("transparent.tiff", type: .tiff)
+        let heic = try raster("camera.heic", type: .heic)
+        let heif = root.appendingPathComponent("camera.heif")
+        try FileManager.default.copyItem(at: heic, to: heif)
+        let document = try pdf("instructions.pdf", locked: false)
+        let locked = try pdf("restricted.pdf", locked: true)
+        let corrupt = root.appendingPathComponent("corrupt.pdf")
+        try Data("%PDF-1.7 incomplete".utf8).write(to: corrupt)
+        let fakeTiff = root.appendingPathComponent("not-a-tiff.tiff")
+        try Self.png.write(to: fakeTiff)
+        let result = try await LibraryStore.importFiles([tiff, heif, heic, document, locked, corrupt, fakeTiff],
+                                                         into: index, scope: .project(project))
+        XCTAssertEqual(result.imported, 4)
+        XCTAssertEqual(result.skipped, 2)
+        XCTAssertEqual(result.failed, 1)
+        let before = try LibraryStore.open(index)
+        XCTAssertEqual(before.memberships.count, 4)
+        let protected = try XCTUnwrap(before.assets.first { $0.name == locked.lastPathComponent })
+        XCTAssertEqual(protected.mediaKind, .document)
+        XCTAssertTrue(protected.thumbnailPath.isEmpty)
+        XCTAssertNotNil(before.originalURL(for: protected))
+        let page = try XCTUnwrap(before.assets.first { $0.name == document.lastPathComponent })
+        XCTAssertEqual(page.width, 720)
+        XCTAssertEqual(page.height, 360)
+        let pageThumb = try XCTUnwrap(before.thumbnailURL(for: page))
+        XCTAssertEqual(AssetImageIO.thumbnail(pageThumb, maxPixels: 500)?.width, 400)
+        let transparent = try XCTUnwrap(before.assets.first { $0.name == tiff.lastPathComponent })
+        let thumbURL = try XCTUnwrap(before.thumbnailURL(for: transparent))
+        let thumb = try XCTUnwrap(AssetImageIO.thumbnail(thumbURL, maxPixels: 400))
+        XCTAssertTrue([.first, .last, .premultipliedFirst, .premultipliedLast].contains(thumb.alphaInfo))
+        let ids = Set(before.assets.map(\.id))
+        try LibraryStore.changeAssets([.review(.approved), .tags(["phase5"])], ids: ids, in: index)
+        let delivery = root.appendingPathComponent("delivery", isDirectory: true)
+        try FileManager.default.createDirectory(at: delivery, withIntermediateDirectories: false)
+        let synced = try LibraryStore.syncProject(.init(projectId: project, destination: delivery.path, manifest: .typescript), in: index)
+        XCTAssertEqual(synced.copied, 4)
+        for resource in synced.resources {
+            let original = try XCTUnwrap(before.assets.first { $0.id == resource.assetId })
+            XCTAssertEqual(try Data(contentsOf: delivery.appendingPathComponent(resource.path)),
+                           try Data(contentsOf: XCTUnwrap(before.originalURL(for: original))))
+        }
+        try FileManager.default.removeItem(at: index)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("thumbnails"))
+        let resultAfterLoss = try await LibraryStore.rebuildIndex(from: before.vaultURL, to: index)
+        XCTAssertEqual(resultAfterLoss.assets, 4)
+        let after = try LibraryStore.open(index)
+        XCTAssertEqual(Set(after.assets.map(\.id)), ids)
+        XCTAssertEqual(after.memberships.count, 4)
+        XCTAssertEqual(after.assets.filter { after.thumbnailURL(for: $0) != nil }.count, 3)
+        XCTAssertTrue(after.assets.allSatisfy { $0.tags == ["phase5"] && $0.reviewStatus == "approved" })
+    }
+
+    func testRotatedShortVideoImportAndRebuild() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let url = root.appendingPathComponent("portrait.mov")
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 64, AVVideoHeightKey: 32,
+        ])
+        input.transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 32, ty: 0)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 64, kCVPixelBufferHeightKey as String: 32,
+        ])
+        XCTAssertTrue(writer.canAdd(input))
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
+        for time in [CMTime.zero, CMTime(value: 1, timescale: 10)] {
+            for _ in 0..<100 where !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(input.isReadyForMoreMediaData)
+            var buffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer), kCVReturnSuccess)
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            if let address = CVPixelBufferGetBaseAddress(pixels) {
+                memset(address, 0x80, CVPixelBufferGetBytesPerRow(pixels) * CVPixelBufferGetHeight(pixels))
+            }
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: time))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed, writer.error?.localizedDescription ?? "")
+        let invalid = root.appendingPathComponent("broken.m4v")
+        try Data("not a video".utf8).write(to: invalid)
+        let result = try await LibraryStore.importFiles([url, invalid], into: index)
+        XCTAssertEqual(result.imported, 1)
+        XCTAssertEqual(result.failed, 1)
+        let library = try LibraryStore.open(index)
+        let asset = try XCTUnwrap(library.assets.first)
+        XCTAssertEqual(asset.mediaKind, .video)
+        XCTAssertEqual(asset.width, 32)
+        XCTAssertEqual(asset.height, 64)
+        let duration = try XCTUnwrap(asset.durationMS)
+        XCTAssertTrue((1..<1_000).contains(duration))
+        let thumbnail = try XCTUnwrap(library.thumbnailURL(for: asset))
+        let poster = try XCTUnwrap(AssetImageIO.thumbnail(thumbnail, maxPixels: 400))
+        XCTAssertEqual(poster.width, 32)
+        XCTAssertEqual(poster.height, 64)
+        let rebuiltPath = root.appendingPathComponent("rebuilt.sqlite")
+        let rebuilt = try await LibraryStore.rebuildIndex(from: library.vaultURL, to: rebuiltPath)
+        XCTAssertEqual(rebuilt.assets, 1)
+        let after = try LibraryStore.open(rebuiltPath)
+        XCTAssertEqual(after.assets.first?.id, asset.id)
+        XCTAssertEqual(after.assets.first?.durationMS, duration)
+        XCTAssertNotNil(after.thumbnailURL(for: try XCTUnwrap(after.assets.first)))
+    }
+
+    func testStaticSVGAndFontImportWithInertFallback() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let vector = root.appendingPathComponent("icon.svg")
+        try """
+        <svg xmlns="http://www.w3.org/2000/svg" width="96" height="48" viewBox="0 0 96 48">
+          <g transform="translate(8,4) rotate(5)" fill="#24a8cf">
+            <rect x="1" width="22" height="14" rx="2"/>
+            <path d="M28 8h8 v10 l-4 5 q-3 3-4-1 T27 17 A4 4 0 0 1 28 8Z" stroke="red" stroke-width="2"/>
+          </g>
+        </svg>
+        """.write(to: vector, atomically: true, encoding: .utf8)
+        let external = root.appendingPathComponent("external.svg")
+        try """
+        <svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+          <image href="file:///assetcrate-local-fixture.png" width="40" height="40"/>
+        </svg>
+        """.write(to: external, atomically: true, encoding: .utf8)
+        let unsafe = root.appendingPathComponent("active.svg")
+        try """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+          <script>/* ignored */</script><rect width="8" height="8" fill="url(https://example.invalid/fill)"/>
+        </svg>
+        """.write(to: unsafe, atomically: true, encoding: .utf8)
+        let malformed = root.appendingPathComponent("invalid.svg")
+        try "<svg><rect></svg>".write(to: malformed, atomically: true, encoding: .utf8)
+        let fontSources = [
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Avenir Next.ttc",
+            "/System/Library/Fonts/LastResort.otf",
+        ]
+        let fontFiles = try fontSources.map { path in
+            let original = URL(fileURLWithPath: path)
+            let file = root.appendingPathComponent(original.lastPathComponent)
+            try FileManager.default.copyItem(at: original, to: file)
+            return file
+        }
+        let corruptFont = root.appendingPathComponent("invalid.ttf")
+        try Data(repeating: 0, count: 20).write(to: corruptFont)
+        let result = try await LibraryStore.importFiles([vector, external, unsafe, malformed, corruptFont] + fontFiles, into: index)
+        XCTAssertEqual(result.imported, 6, result.messages.joined(separator: "\n"))
+        XCTAssertEqual(result.failed, 2)
+        let before = try LibraryStore.open(index)
+        let icon = try XCTUnwrap(before.assets.first(where: { $0.name == vector.lastPathComponent }))
+        let rendered = try XCTUnwrap(AssetMedia.svgPreview(vector, maxPixels: 192))
+        XCTAssertEqual(rendered.width, 192)
+        XCTAssertEqual(rendered.height, 96)
+        let pixels = try XCTUnwrap(rendered.dataProvider?.data as Data?)
+        XCTAssertTrue(pixels.contains { $0 != 0 })
+        XCTAssertTrue([.first, .last, .premultipliedFirst, .premultipliedLast].contains(rendered.alphaInfo))
+        XCTAssertNotNil(before.thumbnailURL(for: icon))
+        XCTAssertFalse(AssetMedia.canCopyPNG(mimeType: icon.mimeType))
+        for url in [external, unsafe] {
+            let asset = try XCTUnwrap(before.assets.first(where: { $0.name == url.lastPathComponent }))
+            XCTAssertNil(before.thumbnailURL(for: asset))
+            XCTAssertNil(AssetMedia.svgPreview(url, maxPixels: 400))
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(before.originalURL(for: asset))), try Data(contentsOf: url))
+        }
+        XCTAssertEqual(before.assets.filter { $0.mediaKind == .font }.count, 3)
+        for asset in before.assets where asset.mediaKind == .font {
+            let original = try XCTUnwrap(before.originalURL(for: asset))
+            let face = try XCTUnwrap(AssetMedia.fontFace(original))
+            XCTAssertFalse(face.family.isEmpty)
+            XCTAssertNotNil(AssetMedia.fontSample(original, text: "Hello", size: 48))
+            XCTAssertNotNil(before.thumbnailURL(for: asset))
+        }
+        let restoredIndex = root.appendingPathComponent("restored.sqlite")
+        let resultAfterLoss = try await LibraryStore.rebuildIndex(from: before.vaultURL, to: restoredIndex)
+        XCTAssertEqual(resultAfterLoss.assets, 6)
+        let after = try LibraryStore.open(restoredIndex)
+        XCTAssertEqual(Set(after.assets.map(\.id)), Set(before.assets.map(\.id)))
+        XCTAssertEqual(after.assets.filter { after.thumbnailURL(for: $0) != nil }.count, 4)
+        XCTAssertNil(AssetMedia.mimeType(forExtension: "woff2"))
+    }
+
+    func testImportCancellationKeepsCommittedFileAndRebuildDoesNotPublish() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let first = root.appendingPathComponent("first.png")
+        let second = root.appendingPathComponent("second.png")
+        try Self.png.write(to: first)
+        try Self.png.write(to: second)
+        let importing = Task {
+            try await LibraryStore.importFiles([first, second], into: index, mode: .move, scope: .all) { original in
+                XCTAssertEqual(original, first)
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        let imported = try await importing.value
+        XCTAssertEqual(imported.imported, 1)
+        XCTAssertTrue(imported.cancelled)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+        let library = try LibraryStore.open(index)
+        XCTAssertEqual(library.assets.map(\.name), ["first.png"])
+        let destination = root.appendingPathComponent("cancelled.sqlite")
+        let rebuilding = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await LibraryStore.rebuildIndex(from: library.vaultURL, to: destination)
+        }
+        do {
+            _ = try await rebuilding.value
+            XCTFail("Cancelled rebuild cannot publish")
+        } catch is CancellationError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        let entries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        XCTAssertFalse(entries.contains { $0.hasPrefix(".assetcrate-prepare-") })
+    }
+
+    func testNewFormatPreparationReleasesLeaseAndRevalidatesDestination() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let project = try XCTUnwrap(LibraryStore.changeProject(.create(name: "Prepared", defaults: false), in: index)?.projectID)
+        let url = root.appendingPathComponent("shape.svg")
+        try "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 16\"><circle cx=\"10\" cy=\"8\" r=\"5\"/></svg>"
+            .write(to: url, atomically: true, encoding: .utf8)
+        let result = try await LibraryStore.importFiles([url], into: index, mode: .move, scope: .project(project)) { source, mime, state in
+            let prepared = try await prepareFile(source, mime: mime, state: state)
+            try LibraryStore.changeProject(.archive(project: project, archived: true), in: index)
+            return prepared
+        } trash: { _ in XCTFail("A file rejected during commit must remain in place") }
+        XCTAssertEqual(result.failed, 1)
+        XCTAssertEqual(result.imported, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        let library = try LibraryStore.open(index)
+        XCTAssertTrue(library.assets.isEmpty)
+        XCTAssertEqual(library.projects.first?.archived, true)
+    }
+
+    func testAdditionalRasterFormatsUseStoredOriginalAndThumbnail() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let bitmap = Data([
+            0x42, 0x4d, 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+            40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0,
+            0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 255, 0,
+        ])
+        let context = try XCTUnwrap(CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+                                                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(red: 0.6, green: 0.1, blue: 0.3, alpha: 1)
+        context.fill(CGRect(x: 3, y: 3, width: 26, height: 26))
+        let iconPNG = try XCTUnwrap(AssetImageIO.encoded(try XCTUnwrap(context.makeImage())))
+        var icon = Data([0, 0, 1, 0, 1, 0, 32, 32, 0, 0, 1, 0, 32, 0])
+        var length = UInt32(iconPNG.count).littleEndian
+        withUnsafeBytes(of: &length) { icon.append(contentsOf: $0) }
+        icon.append(contentsOf: [22, 0, 0, 0])
+        icon.append(iconPNG)
+        let photoshop = Data([
+            0x38, 0x42, 0x50, 0x53, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3,
+            0, 0, 0, 1, 0, 0, 0, 1, 0, 8, 0, 3,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0,
+        ])
+        let samples = ["color.bmp": bitmap, "icon.ico": icon, "composite.psd": photoshop]
+        let files = try samples.map { name, bytes in
+            let file = root.appendingPathComponent(name)
+            try bytes.write(to: file)
+            return file
+        }
+        let result = try await LibraryStore.importFiles(files, into: index)
+        XCTAssertEqual(result.imported, 3, result.messages.joined(separator: "\n"))
+        let library = try LibraryStore.open(index)
+        for asset in library.assets {
+            let original = try XCTUnwrap(library.originalURL(for: asset))
+            XCTAssertEqual(try Data(contentsOf: original), samples[asset.name])
+            XCTAssertNotNil(library.thumbnailURL(for: asset))
+        }
+    }
+
+    func testManagedImportDecodesFormatsDeduplicatesAndPreservesAlpha() async throws {
         let root = try profile()
         let (index, queue) = try createIndex(in: root)
         try queue.close()
@@ -175,7 +513,7 @@ final class LibraryTests: XCTestCase {
         try gif.write(to: incoming.appendingPathComponent("one.gif"))
         try Data("not an image".utf8).write(to: incoming.appendingPathComponent("broken.png"))
 
-        let result = try LibraryStore.importFiles([incoming], into: index)
+        let result = try await LibraryStore.importFiles([incoming], into: index)
         XCTAssertEqual(result.imported, 4)
         XCTAssertEqual(result.skipped, 2)
         XCTAssertEqual(result.failed, 0)
@@ -194,16 +532,16 @@ final class LibraryTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: png.path))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: snapshot.assetsURL.path).count, 4)
         let read = try DatabaseQueue(path: index.path)
-        try read.read { db in
+        try await read.read { db in
             XCTAssertEqual(try String.fetchOne(db, sql: "PRAGMA journal_mode"), "wal")
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM assetcrate_pending_imports"), 0)
         }
     }
 
-    func testProjectImportRollsBackOnLinkFailureAndRecoversInterruptedFiles() throws {
+    func testProjectImportRollsBackOnLinkFailureAndRecoversInterruptedFiles() async throws {
         let root = try profile()
         let (index, queue) = try createIndex(in: root)
-        try queue.write { db in
+        try await queue.write { db in
             try db.execute(sql: """
                 CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT, name_key TEXT, archived INTEGER);
                 CREATE TABLE project_categories(id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT,
@@ -218,7 +556,7 @@ final class LibraryTests: XCTestCase {
         try queue.close()
         let source = root.appendingPathComponent("test.png")
         try Self.png.write(to: source)
-        let failed = try LibraryStore.importFiles([source], into: index, scope: .category("p", "c"))
+        let failed = try await LibraryStore.importFiles([source], into: index, scope: .category("p", "c"))
         XCTAssertEqual(failed.failed, 1)
         let empty = try LibraryStore.open(index)
         XCTAssertTrue(empty.assets.isEmpty)
@@ -233,35 +571,43 @@ final class LibraryTests: XCTestCase {
         try Self.png.write(to: abandoned.appendingPathComponent("orphan.png"))
         try Self.png.write(to: orphanThumb)
         let writer = try DatabaseQueue(path: index.path)
-        try writer.write { db in
+        try await writer.write { db in
             try db.execute(sql: """
                 DROP TRIGGER fail_link;
                 INSERT INTO assetcrate_pending_imports VALUES (?, 'orphan.png', 'png');
                 """, arguments: [pending])
         }
         try writer.close()
-        XCTAssertEqual(try LibraryStore.importFiles([source], into: index, scope: .category("p", "c")).imported, 1)
+        let importResult = try await LibraryStore.importFiles([source], into: index, scope: .category("p", "c"))
+        XCTAssertEqual(importResult.imported, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphanThumb.path))
         let saved = try LibraryStore.open(index)
         XCTAssertEqual(saved.matching(.category("p", "c"), query: "").count, 1)
-        XCTAssertEqual(try LibraryStore.importFiles([source], into: index, scope: .project("p")).skipped, 1)
+        let duplicateResult = try await LibraryStore.importFiles([source], into: index, scope: .project("p"))
+        XCTAssertEqual(duplicateResult.skipped, 1)
         XCTAssertEqual(try LibraryStore.open(index).memberships.first?.categoryID, "c")
     }
 
-    func testWriteLeaseBlocksAnotherImportAndMovePreservesSourceOnTrashFailure() throws {
+    func testWriteLeaseBlocksAnotherImportAndMovePreservesSourceOnTrashFailure() async throws {
         let root = try profile()
         let (index, queue) = try createIndex(in: root)
         try queue.close()
         let source = root.appendingPathComponent("test.png")
         try Self.png.write(to: source)
-        try LibraryWriteLease.withExclusiveAccess(to: index) {
-            XCTAssertThrowsError(try LibraryStore.importFiles([source], into: index)) { error in
-                XCTAssertEqual(error as? ImportError, .libraryInUse)
-            }
-            XCTAssertTrue(try LibraryStore.open(index).assets.isEmpty)
+        var config = Configuration()
+        config.allowsUnsafeTransactions = true
+        let lease = try DatabaseQueue(path: root.appendingPathComponent(LibraryWriteLease.filename).path, configuration: config)
+        try await lease.writeWithoutTransaction { try $0.execute(sql: "BEGIN EXCLUSIVE") }
+        do {
+            _ = try await LibraryStore.importFiles([source], into: index)
+            XCTFail("Import must respect the active write lease")
+        } catch {
+            XCTAssertEqual(error as? ImportError, .libraryInUse)
         }
-        let result = try LibraryStore.importFiles([source], into: index, mode: .move, scope: .all) { file in
+        XCTAssertTrue(try LibraryStore.open(index).assets.isEmpty)
+        try lease.close()
+        let result = try await LibraryStore.importFiles([source], into: index, mode: .move, scope: .all) { file in
             XCTAssertEqual(file.path, source.path)
             let saved = try LibraryStore.open(index)
             XCTAssertEqual(saved.assets.count, 1)
@@ -274,7 +620,7 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: source), Self.png)
     }
 
-    func testProjectChangesAndExportSurviveClosingAndReopeningIndex() throws {
+    func testProjectChangesAndExportSurviveClosingAndReopeningIndex() async throws {
         let root = try profile()
         let index = try LibraryStore.create(in: root)
         XCTAssertThrowsError(try LibraryStore.create(in: root))
@@ -282,7 +628,8 @@ final class LibraryTests: XCTestCase {
         let two = root.appendingPathComponent("second.png")
         try Self.png.write(to: one)
         try (Self.png + Data([0])).write(to: two)
-        XCTAssertEqual(try LibraryStore.importFiles([one, two], into: index).imported, 2)
+        let importResult = try await LibraryStore.importFiles([one, two], into: index)
+        XCTAssertEqual(importResult.imported, 2)
         let original = try LibraryStore.open(index)
         let first = try XCTUnwrap(original.assets.first { $0.name == "first.png" })
         let second = try XCTUnwrap(original.assets.first { $0.name == "second.png" })
@@ -340,7 +687,7 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(edited.projects.map(\.id), [other])
     }
 
-    func testReopenLegacyFileAfterRenameAndMigrateWithoutReplacingRecord() throws {
+    func testReopenLegacyFileAfterRenameAndMigrateWithoutReplacingRecord() async throws {
         let root = try profile()
         let (index, queue) = try createIndex(in: root)
         let source = root.appendingPathComponent("legacy.png")
@@ -349,7 +696,7 @@ final class LibraryTests: XCTestCase {
         try Self.png.write(to: source)
         try (Self.png + Data([0])).write(to: replacement)
         let state = FileState(try XCTUnwrap(statIfPresent(source)))
-        try queue.write { db in
+        try await queue.write { db in
             try db.execute(sql: "ALTER TABLE assets ADD COLUMN file_identity TEXT")
             try db.execute(sql: """
                 INSERT INTO assets(id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status,
@@ -364,11 +711,11 @@ final class LibraryTests: XCTestCase {
         XCTAssertNil(try LibraryStore.locateLegacyOriginal("missing", in: index))
         let project = try XCTUnwrap(LibraryStore.changeProject(.create(name: "旧项目", defaults: false), in: index)?.projectID)
         try LibraryStore.changeProject(.assign(assets: ["legacy"], to: [ProjectPlacement(project)]), in: index)
-        let migration = try LibraryStore.migrateLegacyAssets(in: index)
+        let migration = try await LibraryStore.migrateLegacyAssets(in: index)
         XCTAssertEqual(migration.imported, 1)
         XCTAssertEqual(migration.missing, 1)
         XCTAssertEqual(migration.failed, 0)
-        try LibraryStore.relinkLegacyOriginal("missing", to: replacement, in: index)
+        try await LibraryStore.relinkLegacyOriginal("missing", to: replacement, in: index)
         let library = try LibraryStore.open(index)
         let old = try XCTUnwrap(library.matching(.project(project), query: "tag").first)
         XCTAssertEqual(old.id, "legacy")
@@ -383,12 +730,13 @@ final class LibraryTests: XCTestCase {
         XCTAssertNotNil(library.thumbnailURL(for: linked))
     }
 
-    func testVaultMoveRollsBackFilesOnSQLiteFailureAndKeepsUnrelatedFiles() throws {
+    func testVaultMoveRollsBackFilesOnSQLiteFailureAndKeepsUnrelatedFiles() async throws {
         let root = try profile()
         let index = try LibraryStore.create(in: root)
         let source = root.appendingPathComponent("picture.png")
         try Self.png.write(to: source)
-        XCTAssertEqual(try LibraryStore.importFiles([source], into: index).imported, 1)
+        let importResult = try await LibraryStore.importFiles([source], into: index)
+        XCTAssertEqual(importResult.imported, 1)
         let library = try LibraryStore.open(index)
         let asset = try XCTUnwrap(library.assets.first)
         let unrelated = library.assetsURL.appendingPathComponent("keep")
@@ -396,21 +744,21 @@ final class LibraryTests: XCTestCase {
         let destination = root.appendingPathComponent("new-vault")
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
         let db = try DatabaseQueue(path: index.path)
-        try db.write { try $0.execute(sql: """
+        try await db.write { try $0.execute(sql: """
             CREATE TRIGGER fail_move BEFORE UPDATE OF file_path ON assets BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;
             """) }
         XCTAssertThrowsError(try LibraryStore.relocateVault(in: index, to: destination))
         XCTAssertEqual(try LibraryStore.open(index).assets.first?.path, asset.path)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
         XCTAssertFalse(try LibraryStore.open(index).hasPendingVaultMove)
-        try db.write { try $0.execute(sql: "DROP TRIGGER fail_move") }
+        try await db.write { try $0.execute(sql: "DROP TRIGGER fail_move") }
         let marker = ".assetcrate-move-\(UUID().uuidString)"
         let stagedAssets = destination.appendingPathComponent("assets", isDirectory: true)
         let abandoned = stagedAssets.appendingPathComponent(asset.id, isDirectory: true)
         try FileManager.default.createDirectory(at: abandoned, withIntermediateDirectories: true)
         try Self.png.write(to: abandoned.appendingPathComponent(asset.name))
         try Data(marker.utf8).write(to: stagedAssets.appendingPathComponent(marker))
-        try db.write { database in
+        try await db.write { database in
             try database.execute(sql: "INSERT INTO assetcrate_vault_move VALUES (1, ?, ?, ?, 0)",
                                  arguments: [marker, library.assetsURL.path, destination.path])
             try database.execute(sql: """
@@ -434,7 +782,7 @@ final class LibraryTests: XCTestCase {
         XCTAssertFalse(relocated.hasPendingVaultMove)
     }
 
-    func testCrossVolumeMoveAndRemount() throws {
+    func testCrossVolumeMoveAndRemount() async throws {
         guard ProcessInfo.processInfo.environment["ASSETCRATE_VERIFY_DISK_IMAGE"] == "1" else {
             throw XCTSkip("Set ASSETCRATE_VERIFY_DISK_IMAGE=1 to mount a temporary APFS image.")
         }
@@ -461,13 +809,14 @@ final class LibraryTests: XCTestCase {
         let second = root.appendingPathComponent("second.png")
         try Self.png.write(to: first)
         try (Self.png + Data([0])).write(to: second)
-        XCTAssertEqual(try LibraryStore.importFiles([first], into: index).imported, 1)
+        let importResult = try await LibraryStore.importFiles([first], into: index)
+        XCTAssertEqual(importResult.imported, 1)
         let old = try XCTUnwrap(LibraryStore.open(index).assets.first)
         XCTAssertEqual(try LibraryStore.relocateVault(in: index, to: target).copied, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
         var trash: NSURL?
         defer { if let trash { try? FileManager.default.removeItem(at: trash as URL) } }
-        let move = try LibraryStore.importFiles([second], into: index, mode: .move, scope: .all) { source in
+        let move = try await LibraryStore.importFiles([second], into: index, mode: .move, scope: .all) { source in
             try FileManager.default.trashItem(at: source, resultingItemURL: &trash)
         }
         XCTAssertEqual(move.imported, 1)
@@ -489,14 +838,15 @@ final class LibraryTests: XCTestCase {
         XCTAssertTrue(reopened.assets.allSatisfy { reopened.originalURL(for: $0) != nil })
     }
 
-    func testDeleteKeepsManagedRecordOnTrashFailureAndPNGCopyKeepsAlpha() throws {
+    func testDeleteKeepsManagedRecordOnTrashFailureAndPNGCopyKeepsAlpha() async throws {
         let root = try profile()
         let index = try LibraryStore.create(in: root)
         let source = root.appendingPathComponent("picture.png")
         try Self.png.write(to: source)
         let project = try XCTUnwrap(LibraryStore.changeProject(.create(name: "项目", defaults: false), in: index)?.projectID)
         let scope = LibraryScope.project(project)
-        XCTAssertEqual(try LibraryStore.importFiles([source], into: index, scope: scope).imported, 1)
+        let importResult = try await LibraryStore.importFiles([source], into: index, scope: scope)
+        XCTAssertEqual(importResult.imported, 1)
         let library = try LibraryStore.open(index)
         let asset = try XCTUnwrap(library.assets.first)
         let file = try XCTUnwrap(library.originalURL(for: asset))
@@ -522,7 +872,7 @@ final class LibraryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.deletingLastPathComponent().appendingPathComponent("metadata.json").path))
     }
 
-    func testDeletingArchivedProjectTrashesOnlyExclusiveAssetsAndCanRetry() throws {
+    func testDeletingArchivedProjectTrashesOnlyExclusiveAssetsAndCanRetry() async throws {
         let root = try profile()
         let index = try LibraryStore.create(in: root)
         let project = try XCTUnwrap(LibraryStore.changeProject(.create(name: "归档项目", defaults: true), in: index)?.projectID)
@@ -530,7 +880,8 @@ final class LibraryTests: XCTestCase {
         let category = try XCTUnwrap(try LibraryStore.open(index).categories.first)
         let paths = ["unique.png", "shared.png", "unassigned.png"].map { root.appendingPathComponent($0) }
         for (offset, path) in paths.enumerated() { try (Self.png + Data([UInt8(offset)])).write(to: path) }
-        XCTAssertEqual(try LibraryStore.importFiles(paths, into: index).imported, 3)
+        let importResult = try await LibraryStore.importFiles(paths, into: index)
+        XCTAssertEqual(importResult.imported, 3)
         let before = try LibraryStore.open(index)
         let unique = try XCTUnwrap(before.assets.first { $0.name == "unique.png" })
         let shared = try XCTUnwrap(before.assets.first { $0.name == "shared.png" })
@@ -540,7 +891,7 @@ final class LibraryTests: XCTestCase {
         let legacyFile = root.appendingPathComponent("legacy.png")
         try Self.png.write(to: legacyFile)
         let queue = try DatabaseQueue(path: index.path)
-        try queue.write { db in
+        try await queue.write { db in
             try db.execute(sql: """
                 INSERT INTO assets (id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status,
                                     rating, notes, tags_json, imported_at, storage_mode)
@@ -582,14 +933,15 @@ final class LibraryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: uniqueFile.path))
     }
 
-    func testAgentBatchRequiresHumanApprovalAndUndoesOnlyItsChanges() throws {
+    func testAgentBatchRequiresHumanApprovalAndUndoesOnlyItsChanges() async throws {
         let root = try profile()
         let index = try LibraryStore.create(in: root)
         let project = try XCTUnwrap(LibraryStore.changeProject(.create(name: "游戏", defaults: true), in: index)?.projectID)
         let category = try XCTUnwrap(try LibraryStore.open(index).categories.first)
         let originals = [root.appendingPathComponent("first.png"), root.appendingPathComponent("second.png")]
         for (offset, original) in originals.enumerated() { try (Self.png + Data([UInt8(offset)])).write(to: original) }
-        XCTAssertEqual(try LibraryStore.importFiles(originals, into: index).imported, 2)
+        let importResult = try await LibraryStore.importFiles(originals, into: index)
+        XCTAssertEqual(importResult.imported, 2)
         let initial = try LibraryStore.open(index)
         let ids = initial.assets.map(\.id).sorted()
         try LibraryStore.changeAssets([.tags(["existing"])], ids: Set(ids), in: index)
@@ -635,15 +987,17 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(restored.assets.first { $0.id == ids[0] }?.notes, "later native edit")
         XCTAssertEqual(restored.assets.first { $0.id == ids[1] }?.tags, ["changed while awaiting apply"])
         let verify = try DatabaseQueue(path: index.path)
-        XCTAssertEqual(try verify.read { try String.fetchOne($0, sql: "PRAGMA integrity_check") }, "ok")
+        let stored = try await verify.read { try String.fetchOne($0, sql: "PRAGMA integrity_check") }
+        XCTAssertEqual(stored, "ok")
     }
 
-    func testLegacyAgentBatchesRetainOnlyActionableChanges() throws {
+    func testLegacyAgentBatchesRetainOnlyActionableChanges() async throws {
         let root = try profile()
         let index = try LibraryStore.create(in: root)
         let image = root.appendingPathComponent("asset.png")
         try Self.png.write(to: image)
-        XCTAssertEqual(try LibraryStore.importFiles([image], into: index).imported, 1)
+        let importResult = try await LibraryStore.importFiles([image], into: index)
+        XCTAssertEqual(importResult.imported, 1)
         let asset = try XCTUnwrap(LibraryStore.open(index).assets.first)
         let request = try JSONDecoder().decode(AgentChangeRequest.self, from: JSONSerialization.data(withJSONObject: [
             "assetIds": [asset.id], "rating": 4,
@@ -660,13 +1014,15 @@ final class LibraryTests: XCTestCase {
         entry["before"] = ["shared": false]
         entry["after"] = ["shared": true]
         retired["entries"] = [entry]
+        let mixedData = try JSONSerialization.data(withJSONObject: mixed)
+        let retiredData = try JSONSerialization.data(withJSONObject: retired)
         let writer = try DatabaseQueue(path: index.path)
-        try writer.write { db in
+        try await writer.write { db in
             try db.execute(sql: "ALTER TABLE assets ADD COLUMN shared INTEGER NOT NULL DEFAULT 0")
             try db.execute(sql: "UPDATE assetcrate_agent_batches SET proposal = ? WHERE id = ?",
-                           arguments: [try JSONSerialization.data(withJSONObject: mixed), batch.id])
+                           arguments: [mixedData, batch.id])
             try db.execute(sql: "INSERT INTO assetcrate_agent_batches(id, created_at, proposal, status) VALUES (?, ?, ?, 'approved')",
-                           arguments: [retiredID, batch.createdAt, try JSONSerialization.data(withJSONObject: retired)])
+                           arguments: [retiredID, batch.createdAt, retiredData])
         }
         let reviewable = try LibraryStore.reviewableAgentBatches(in: index)
         XCTAssertEqual(reviewable.map(\.id), [batch.id])
@@ -677,10 +1033,11 @@ final class LibraryTests: XCTestCase {
         try LibraryStore.reviewAgentBatch(applied, approve: true, in: index)
         _ = try LibraryStore.executeAgentBatch(batch.id, undo: true, in: index)
         XCTAssertEqual(try LibraryStore.open(index).assets.first?.rating, 0)
-        XCTAssertEqual(try writer.read { try Int.fetchOne($0, sql: "SELECT shared FROM assets") }, 0)
+        let shared = try await writer.read { try Int.fetchOne($0, sql: "SELECT shared FROM assets") }
+        XCTAssertEqual(shared, 0)
     }
 
-    func testSyncApprovedAssetsAndRecoverFromPortableMetadataAfterIndexLoss() throws {
+    func testSyncApprovedAssetsAndRecoverFromPortableMetadataAfterIndexLoss() async throws {
         let root = try profile()
         let destination = root.appendingPathComponent("game/public/assets", isDirectory: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -697,7 +1054,8 @@ final class LibraryTests: XCTestCase {
             try (Self.png + Data([UInt8(item)])).write(to: source)
             return source
         }
-        XCTAssertEqual(try LibraryStore.importFiles(originals, into: index, scope: .category(project, subcategory.id)).imported, 3)
+        let importResult = try await LibraryStore.importFiles(originals, into: index, scope: .category(project, subcategory.id))
+        XCTAssertEqual(importResult.imported, 3)
         let all = try LibraryStore.open(index)
         let assets = all.assets.sorted { $0.id < $1.id }
         let accepted = Set([assets[0].id, assets[1].id])
@@ -737,7 +1095,7 @@ final class LibraryTests: XCTestCase {
         try FileManager.default.removeItem(at: index)
         let thumbnails = root.appendingPathComponent("thumbnails", isDirectory: true)
         try FileManager.default.removeItem(at: thumbnails)
-        let recovery = try LibraryStore.rebuildIndex(from: beforeLoss.vaultURL, to: index)
+        let recovery = try await LibraryStore.rebuildIndex(from: beforeLoss.vaultURL, to: index)
         XCTAssertEqual(recovery.assets, 3)
         XCTAssertTrue(recovery.problems.isEmpty, recovery.problems.joined(separator: "\n"))
         let restored = try LibraryStore.open(index)
@@ -751,10 +1109,15 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(favorited.notes, "用作原型")
         XCTAssertEqual(favorited.tags, ["角色"])
         XCTAssertTrue(favorited.favorite)
-        XCTAssertThrowsError(try LibraryStore.rebuildIndex(from: beforeLoss.vaultURL, to: index))
+        do {
+            _ = try await LibraryStore.rebuildIndex(from: beforeLoss.vaultURL, to: index)
+            XCTFail("Rebuild must preserve an existing index")
+        } catch let error as CocoaError {
+            XCTAssertEqual(error.code, .fileWriteFileExists)
+        }
     }
 
-    func testPNGGenerationReadsLatin1AndCompressedInternationalTextAndIndexesExistingFiles() throws {
+    func testPNGGenerationReadsLatin1AndCompressedInternationalTextAndIndexesExistingFiles() async throws {
         func chunk(_ kind: String, _ contents: Data, corruptChecksum: Bool = false) -> Data {
             func bytes(_ value: UInt32) -> Data {
                 var word = value.bigEndian
@@ -794,12 +1157,13 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(parsed.steps, "28")
 
         let index = try LibraryStore.create(in: root)
-        XCTAssertEqual(try LibraryStore.importFiles([image], into: index).imported, 1)
+        let importResult = try await LibraryStore.importFiles([image], into: index)
+        XCTAssertEqual(importResult.imported, 1)
         let first = try LibraryStore.open(index)
         XCTAssertEqual(first.matching(.all, query: "动漫模型").first?.generation, parsed)
         do {
             let writer = try DatabaseQueue(path: index.path)
-            try writer.write { try $0.execute(sql: "UPDATE assets SET generation_json = NULL") }
+            try await writer.write { try $0.execute(sql: "UPDATE assets SET generation_json = NULL") }
             try writer.close()
         }
         XCTAssertEqual(try LibraryStore.indexPNGGeneration(in: index).assets, 1)
@@ -807,7 +1171,7 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(try LibraryStore.open(index).matching(.all, query: "9223372036854775821").count, 1)
     }
 
-    func testMixedMediaImportWaveformDeliveryAndRebuild() throws {
+    func testMixedMediaImportWaveformDeliveryAndRebuild() async throws {
         let root = try profile()
         let index = try LibraryStore.create(in: root)
         let project = try XCTUnwrap(LibraryStore.changeProject(.create(name: "Game", defaults: false), in: index)?.projectID)
@@ -827,7 +1191,8 @@ final class LibraryTests: XCTestCase {
             let writer = try AVAudioFile(forWriting: sound, settings: format.settings)
             try writer.write(from: samples)
         }
-        XCTAssertEqual(try LibraryStore.importFiles([image, sound, model], into: index, scope: .project(project)).imported, 3)
+        let importResult = try await LibraryStore.importFiles([image, sound, model], into: index, scope: .project(project))
+        XCTAssertEqual(importResult.imported, 3)
         let library = try LibraryStore.open(index)
         XCTAssertEqual(Set(library.assets.map(\.mediaKind)), Set([.image, .audio, .model]))
         let audio = try XCTUnwrap(library.assets.first { $0.mediaKind == .audio })
@@ -848,7 +1213,7 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(synced.resources.first { $0.assetId == audio.id }?.path, "Game/tone.wav")
 
         let newIndex = root.appendingPathComponent("recovery.sqlite")
-        let rebuilt = try LibraryStore.rebuildIndex(from: library.vaultURL, to: newIndex)
+        let rebuilt = try await LibraryStore.rebuildIndex(from: library.vaultURL, to: newIndex)
         XCTAssertEqual(rebuilt.assets, 3)
         XCTAssertTrue(rebuilt.problems.isEmpty, rebuilt.problems.joined(separator: "\n"))
         let recovered = try LibraryStore.open(newIndex)

@@ -39,6 +39,7 @@ function searchParams(params: URLSearchParams) {
     includeSubcategories: booleanParam(params.get('includeSubcategories')),
     tags: params.getAll('tag'),
     format: params.get('format') || undefined,
+    mediaKind: params.get('mediaKind') || undefined,
     mimeType: params.get('mimeType') || undefined,
     minRating: integerParam(params.get('minRating'), 0, 0, 5),
     limit: integerParam(params.get('limit'), 100, 1, 200),
