@@ -4,6 +4,7 @@ import SwiftUI
 
 struct WorkspaceView: View {
     static let panelAnimationDuration = 0.24
+    private static let toolbarTopPadding: CGFloat = 10
     @ObservedObject var workspace: Workspace
     @Environment(\.openSettings) private var openSettings
     @State private var mode: GridMode = .grid
@@ -77,6 +78,12 @@ struct WorkspaceView: View {
             }
         )
         .ignoresSafeArea(.all, edges: .top)
+        .overlay(alignment: .top) {
+            WindowDragRegion()
+                .frame(maxWidth: .infinity)
+                .frame(height: Self.toolbarTopPadding)
+                .accessibilityHidden(true)
+        }
         .onChange(of: workspace.scope) {
             workspace.selection.removeAll()
             if let projectID = workspace.scope.projectID { expandedProjects.insert(projectID) }
@@ -573,7 +580,7 @@ struct WorkspaceView: View {
             }
             .padding(.leading, showsSidebar ? 16 : 82)
             .padding(.trailing, 16)
-            .padding(.top, 10)
+            .padding(.top, Self.toolbarTopPadding)
             .padding(.bottom, 8)
             .animation(reduceMotion ? nil : .easeInOut(duration: Self.panelAnimationDuration), value: showsSidebar)
             .animation(reduceMotion ? nil : .easeInOut(duration: Self.panelAnimationDuration), value: showsInspector)
@@ -1285,6 +1292,23 @@ private struct AssetAssignmentDrop: NSViewRepresentable {
     }
 }
 
+private struct WindowDragRegion: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ view: DragView, context: Context) {}
+
+    final class DragView: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let window, window.isMovable else {
+                super.mouseDown(with: event)
+                return
+            }
+            window.performDrag(with: event)
+        }
+    }
+}
+
 private struct WorkspaceSplitContainer<Sidebar: View, Content: View, Inspector: View>: NSViewControllerRepresentable {
     @Binding var showsSidebar: Bool
     @Binding var showsInspector: Bool
@@ -1312,6 +1336,12 @@ private struct WorkspaceSplitContainer<Sidebar: View, Content: View, Inspector: 
             if showsInspector != inspectorVisible { showsInspector = inspectorVisible }
         }
         controller.updateVisibility(sidebar: showsSidebar, inspector: showsInspector, animated: !reduceMotion)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsViewController: Controller, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height, width.isFinite, height.isFinite else { return nil }
+        // A divider drag changes the pane widths, not the size proposed by the window.
+        return CGSize(width: width, height: height)
     }
 
     final class Controller: NSSplitViewController {
