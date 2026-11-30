@@ -89,14 +89,14 @@ public enum AssetMedia {
             "wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac",
             "aiff": "audio/aiff", "aif": "audio/aiff", "flac": "audio/flac", "caf": "audio/x-caf",
         ]) { url, _ in try waveform(from: url) },
-        .init(.model, ["glb": "model/gltf-binary", "obj": "model/obj"], thumbnail: nil) { url, mime in
+        .init(.model, ["glb": "model/gltf-binary", "obj": "model/obj"]) { url, mime in
             try validateModel(url, mimeType: mime)
-            return PreparedMedia()
+            return PreparedMedia(thumbnail: modelThumbnail(url, mimeType: mime))
         },
-        .init(.model, ["usdz": "model/vnd.usdz+zip"], thumbnail: nil,
+        .init(.model, ["usdz": "model/vnd.usdz+zip"],
               preview: .init(quickPreview: .quickLook, open: .defaultApp)) { url, mime in
             try validateModel(url, mimeType: mime)
-            return PreparedMedia()
+            return PreparedMedia(thumbnail: modelThumbnail(url, mimeType: mime))
         },
         .init(.document, ["pdf": "application/pdf"], preview: .init(quickPreview: .quickLook, open: .systemPreview)) {
             url, _ in try preparePDF(url)

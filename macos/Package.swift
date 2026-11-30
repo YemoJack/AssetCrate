@@ -13,10 +13,10 @@ let package = Package(
         .package(url: "https://github.com/warrenm/GLTFKit2.git", exact: "0.5.15"),
     ],
     targets: [
-        .target(name: "AssetCrateCore", dependencies: [.product(name: "GRDB", package: "GRDB.swift")]),
-        .executableTarget(name: "AssetCrate", dependencies: [
-            "AssetCrateCore", .product(name: "GLTFKit2", package: "GLTFKit2"),
+        .target(name: "AssetCrateCore", dependencies: [
+            .product(name: "GRDB", package: "GRDB.swift"), .product(name: "GLTFKit2", package: "GLTFKit2"),
         ]),
+        .executableTarget(name: "AssetCrate", dependencies: ["AssetCrateCore"]),
         .executableTarget(name: "AssetCrateCLI", dependencies: ["AssetCrateCore"]),
         .testTarget(name: "AssetCrateCoreTests", dependencies: [
             "AssetCrateCore", .product(name: "GRDB", package: "GRDB.swift"),

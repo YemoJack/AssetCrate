@@ -1,8 +1,10 @@
 @testable import AssetCrateCore
 import AVFoundation
+import Darwin
 import Foundation
 import GRDB
 import ImageIO
+import Metal
 import UniformTypeIdentifiers
 import XCTest
 import zlib
@@ -1171,6 +1173,54 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(try LibraryStore.open(index).matching(.all, query: "9223372036854775821").count, 1)
     }
 
+    func testModelImportDistinguishesMetadataUpdatesFromContentChanges() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let metadataOnly = root.appendingPathComponent("metadata.obj")
+        let contentChanged = root.appendingPathComponent("changed.obj")
+        let original = Data("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".utf8)
+        try original.write(to: metadataOnly)
+        try original.write(to: contentChanged)
+
+        func setAttribute(_ name: String, on url: URL) throws {
+            var value: UInt8 = 1
+            guard setxattr(url.path, name, &value, 1, 0, 0) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+
+        let result = try await LibraryStore.importFiles([metadataOnly, contentChanged], into: index, mode: .copy, scope: .all) {
+            source, mime, state in
+            if source == metadataOnly { try setAttribute("com.assetcrate.test.selected", on: source) }
+            let prepared = try await prepareFile(source, mime: mime, state: state)
+            if source == metadataOnly {
+                try setAttribute("com.assetcrate.test.accessed", on: source)
+            } else {
+                let before = try XCTUnwrap(statIfPresent(source))
+                let file = try FileHandle(forWritingTo: source)
+                try file.seek(toOffset: 2)
+                try file.write(contentsOf: Data("2".utf8))
+                try file.close()
+                var times = [before.st_atimespec, before.st_mtimespec]
+                XCTAssertEqual(utimensat(AT_FDCWD, source.path, &times, 0), 0)
+                let after = try XCTUnwrap(statIfPresent(source))
+                XCTAssertEqual(after.st_ino, before.st_ino)
+                XCTAssertEqual(after.st_size, before.st_size)
+                XCTAssertEqual(after.st_mtimespec.tv_sec, before.st_mtimespec.tv_sec)
+                XCTAssertEqual(after.st_mtimespec.tv_nsec, before.st_mtimespec.tv_nsec)
+                XCTAssertNotEqual(try sha256(source), prepared.hash)
+            }
+            return prepared
+        } trash: { _ in XCTFail("Copy import must keep the source file") }
+
+        XCTAssertEqual(result.imported, 1, result.messages.joined(separator: "\n"))
+        XCTAssertEqual(result.failed, 1, result.messages.joined(separator: "\n"))
+        let library = try LibraryStore.open(index)
+        XCTAssertEqual(library.assets.map(\.name), [metadataOnly.lastPathComponent])
+        let imported = try XCTUnwrap(library.assets.first.flatMap(library.originalURL))
+        XCTAssertEqual(try Data(contentsOf: imported), original)
+    }
+
     func testMixedMediaImportWaveformDeliveryAndRebuild() async throws {
         let root = try profile()
         let index = try LibraryStore.create(in: root)
@@ -1202,7 +1252,10 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(decoded.width, 384)
         XCTAssertEqual(decoded.height, 144)
         let rendererInput = try XCTUnwrap(library.assets.first { $0.mediaKind == .model })
-        XCTAssertNil(library.thumbnailURL(for: rendererInput))
+        if MTLCreateSystemDefaultDevice() != nil {
+            let thumbnail = try XCTUnwrap(library.thumbnailURL(for: rendererInput))
+            XCTAssertEqual(AssetImageIO.thumbnail(thumbnail, maxPixels: 400)?.width, 360)
+        }
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(library.originalURL(for: rendererInput))), try Data(contentsOf: model))
 
         try LibraryStore.changeAssets([.review(.approved)], ids: Set(library.assets.map(\.id)), in: index)
@@ -1220,5 +1273,33 @@ final class LibraryTests: XCTestCase {
         let recoveredAudio = try XCTUnwrap(recovered.assets.first { $0.mediaKind == .audio })
         XCTAssertEqual(recoveredAudio.durationMS, 1000)
         XCTAssertNotNil(recovered.thumbnailURL(for: recoveredAudio))
+        if MTLCreateSystemDefaultDevice() != nil {
+            let recoveredModel = try XCTUnwrap(recovered.assets.first { $0.mediaKind == .model })
+            XCTAssertNotNil(recovered.thumbnailURL(for: recoveredModel))
+        }
+    }
+
+    func testBackfillsExistingModelThumbnail() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Model thumbnails require a Metal device.") }
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let model = root.appendingPathComponent("triangle.obj")
+        try "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".write(to: model, atomically: false, encoding: .utf8)
+        let imported = try await LibraryStore.importFiles([model], into: index)
+        XCTAssertEqual(imported.imported, 1)
+        let original = try XCTUnwrap(LibraryStore.open(index).assets.first)
+        let queue = try DatabaseQueue(path: index.path)
+        try await queue.write { db in try db.execute(sql: "UPDATE assets SET thumbnail_path = '' WHERE id = ?", arguments: [original.id]) }
+        try queue.close()
+
+        let updated = try await LibraryStore.backfillModelThumbnails(in: index)
+        XCTAssertEqual(updated, 1)
+        let library = try LibraryStore.open(index)
+        let asset = try XCTUnwrap(library.assets.first)
+        XCTAssertEqual(asset.id, original.id)
+        XCTAssertEqual(asset.path, original.path)
+        XCTAssertNotNil(library.thumbnailURL(for: asset))
+        let secondPass = try await LibraryStore.backfillModelThumbnails(in: index)
+        XCTAssertEqual(secondPass, 0)
     }
 }

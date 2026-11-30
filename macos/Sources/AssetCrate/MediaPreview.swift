@@ -2,7 +2,6 @@ import AppKit
 import AssetCrateCore
 import AVFoundation
 import AVKit
-import GLTFKit2
 import SceneKit
 import SwiftUI
 
@@ -298,7 +297,7 @@ private struct ModelPreview: View {
             do {
                 let mime = asset.mimeType
                 let loaded = try await Task.detached(priority: .userInitiated) {
-                    try loadScene(url, mimeType: mime)
+                    try AssetMedia.modelScene(url, mimeType: mime)
                 }.value
                 if !Task.isCancelled { scene = loaded }
             } catch {
@@ -306,35 +305,4 @@ private struct ModelPreview: View {
             }
         }
     }
-}
-
-private func loadScene(_ url: URL, mimeType: String) throws -> SCNScene {
-    try AssetMedia.validateModel(url, mimeType: mimeType)
-    let scene: SCNScene
-    switch mimeType {
-    case "model/gltf-binary":
-        let asset = try GLTFAsset(url: url, options: [:])
-        let source = GLTFSCNSceneSource(asset: asset)
-        guard let model = source.defaultScene ?? source.scenes.first else { throw CocoaError(.fileReadCorruptFile) }
-        scene = model
-    case "model/obj":
-        // A managed OBJ is a single file. Keep its geometry and ignore external material libraries.
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("assetcrate-model-\(UUID())", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 128 * 1024 * 1024
-        else { throw CocoaError(.fileReadTooLarge) }
-        let text = try String(contentsOf: url, encoding: .utf8)
-        let contents = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-            .filter { line in line.split(whereSeparator: \.isWhitespace).first?.lowercased() != "mtllib" }
-            .joined(separator: "\n")
-        let copy = dir.appendingPathComponent("geometry.obj")
-        try contents.write(to: copy, atomically: true, encoding: .utf8)
-        scene = try SCNScene(url: copy)
-    default:
-        scene = try SCNScene(url: url)
-    }
-    guard scene.rootNode.geometry != nil || !scene.rootNode.childNodes(passingTest: { node, _ in node.geometry != nil }).isEmpty
-    else { throw CocoaError(.fileReadCorruptFile) }
-    return scene
 }

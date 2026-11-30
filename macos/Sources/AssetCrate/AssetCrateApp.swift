@@ -90,6 +90,7 @@ final class Workspace: ObservableObject {
     private var attemptedDefault = false
     private var request: UUID?
     private var pendingEdits: Task<Void, Never>?
+    private var modelThumbnailBackfill: Task<Void, Never>?
     @Published private var cancelMediaOperation: (() -> Void)?
     var canCancelMediaOperation: Bool { cancelMediaOperation != nil }
 
@@ -627,5 +628,18 @@ final class Workspace: ObservableObject {
             scope = .project(project)
         }
         snapshot = result
+        if switching || refreshImages { backfillModelThumbnails(for: result) }
+    }
+
+    private func backfillModelThumbnails(for library: LibrarySnapshot) {
+        modelThumbnailBackfill?.cancel()
+        guard library.assets.contains(where: { $0.mediaKind == .model && $0.thumbnailPath.isEmpty }) else { return }
+        let index = library.indexURL
+        modelThumbnailBackfill = Task(priority: .utility) { [weak self] in
+            guard let updated = try? await LibraryStore.backfillModelThumbnails(in: index), updated > 0,
+                  !Task.isCancelled, let self, self.snapshot?.indexURL == index,
+                  !self.loading, self.feedback == nil else { return }
+            await self.open(index)
+        }
     }
 }

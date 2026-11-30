@@ -74,7 +74,7 @@ struct AssetInspector: View {
             .padding(.top, 8)
             .padding(.bottom, 20)
         }
-        .task(id: SourceKey(path: asset.path, loader: ObjectIdentifier(loader))) {
+        .task(id: SourceKey(path: asset.path, thumbnailPath: asset.thumbnailPath, loader: ObjectIdentifier(loader))) {
             let url = await Task.detached { snapshot.originalURL(for: asset) }.value
             let thumbnail = await loader.thumbnail(for: asset, in: snapshot)
             let kind = asset.mediaKind
@@ -100,6 +100,7 @@ struct AssetInspector: View {
 
     private struct SourceKey: Hashable {
         let path: String
+        let thumbnailPath: String
         let loader: ObjectIdentifier
     }
 

@@ -79,11 +79,12 @@ extension LibraryStore {
                     guard let info = try statIfPresent(index), FileState(info).identity == context.indexIdentity else {
                         throw LibraryError.invalidIndex
                     }
-                    guard !inside(source, directory: writer.vault), !inside(source, directory: writer.thumbnails),
-                          try prepared.state.matches(source) else { throw ImportError.sourceChanged }
+                    guard !inside(source, directory: writer.vault), !inside(source, directory: writer.thumbnails) else {
+                        throw ImportError.sourceChanged
+                    }
                     let target = try writer.queue.read { try ImportTarget(scope: scope, db: $0) }
                     if let duplicate = try writer.findDuplicate(prepared.hash, target: target) {
-                        guard try sha256(source) == prepared.hash, try prepared.state.matches(source) else {
+                        guard try prepared.state.revalidateSource(source, hash: prepared.hash, verifyHash: true) != nil else {
                             throw ImportError.sourceChanged
                         }
                         let linked = try target.map { target in
@@ -101,7 +102,9 @@ extension LibraryStore {
                     result.imported += 1
                     if mode == .move {
                         do {
-                            guard try prepared.state.matches(source) else { throw ImportError.sourceChanged }
+                            guard try prepared.state.revalidateSource(source, hash: prepared.hash) != nil else {
+                                throw ImportError.sourceChanged
+                            }
                             try trash(source)
                         } catch {
                             result.messages.append("\(source.lastPathComponent) 已入库，源文件未移到废纸篓。\(error.localizedDescription)")
@@ -205,8 +208,9 @@ extension LibraryStore {
             let thumbnail = thumbnails.appendingPathComponent(newIdentifier()).appendingPathExtension(AssetMedia.thumbnailExtension(for: mime))
             var committed = false
             defer { if !committed { try? removeStagedFile(thumbnail) } }
-            guard try state.matches(source), try sha256(source) == prepared.hash,
-                  try state.matches(source) else { throw ImportError.sourceChanged }
+            guard try prepared.state.revalidateSource(source, hash: prepared.hash, verifyHash: true) != nil else {
+                throw ImportError.sourceChanged
+            }
             let dimensions = prepared.media
             let thumbnailPath = try AssetMedia.writeThumbnail(dimensions, to: thumbnail)
             try queue.write { db in
@@ -306,10 +310,9 @@ private struct ManagedImporter {
     }
 
     func importOne(_ source: URL, prepared: PreparedFile, target: ImportTarget?, legacyID: String? = nil) throws {
-        let state = prepared.state
         let hash = prepared.hash
         let mime = prepared.mime
-        guard try state.matches(source) else { throw ImportError.sourceChanged }
+        guard let state = try prepared.state.revalidateSource(source, hash: hash) else { throw ImportError.sourceChanged }
         let extensionName = AssetMedia.thumbnailExtension(for: mime)
         let file = StagedAsset(id: legacyID ?? newIdentifier(), filename: source.lastPathComponent,
                                suffix: legacyID == nil ? extensionName : "managed.\(extensionName)")
@@ -328,7 +331,8 @@ private struct ManagedImporter {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             try FileManager.default.copyItem(at: source, to: destination)
             guard let copied = try statIfPresent(destination), isType(copied, S_IFREG),
-                  copied.st_size == state.size, try sha256(destination) == hash, try state.matches(source) else {
+                  copied.st_size == state.size, try sha256(destination) == hash,
+                  try state.revalidateSource(source, hash: hash) != nil else {
                 throw ImportError.sourceChanged
             }
             let dimensions = prepared.media
@@ -430,11 +434,17 @@ struct PreparedFile: Sendable {
 func prepareFile(_ url: URL, mime: String, state: FileState) async throws -> PreparedFile {
     try Task.checkCancellation()
     let hash = try sha256(url)
-    guard try state.matches(url) else { throw ImportError.sourceChanged }
-    let media = try await AssetMedia.prepare(url, mime: mime)
-    let generation = try PNGGeneration.encoded(for: url, mimeType: mime)
-    guard try state.matches(url) else { throw ImportError.sourceChanged }
-    return PreparedFile(state: state, hash: hash, mime: mime, media: media, generation: generation)
+    guard var preparedState = try state.revalidateSource(url, hash: hash) else { throw ImportError.sourceChanged }
+    for attempt in 0..<2 {
+        let media = try await AssetMedia.prepare(url, mime: mime)
+        let generation = try PNGGeneration.encoded(for: url, mimeType: mime)
+        if try preparedState.matches(url) {
+            return PreparedFile(state: preparedState, hash: hash, mime: mime, media: media, generation: generation)
+        }
+        guard attempt == 0, let refreshed = try preparedState.revalidateSource(url, hash: hash) else { break }
+        preparedState = refreshed
+    }
+    throw ImportError.sourceChanged
 }
 
 struct FileState: Sendable {
@@ -453,10 +463,28 @@ struct FileState: Sendable {
 
     func matches(_ url: URL) throws -> Bool {
         guard let info = try statIfPresent(url), isType(info, S_IFREG) else { return false }
-        let actual = FileState(info)
-        return actual.identity == identity && actual.size == size
-            && actual.modified.tv_sec == modified.tv_sec && actual.modified.tv_nsec == modified.tv_nsec
-            && actual.changed.tv_sec == changed.tv_sec && actual.changed.tv_nsec == changed.tv_nsec
+        let current = FileState(info)
+        return sameContentState(as: current) && sameChangeTime(as: current)
+    }
+
+    func revalidateSource(_ url: URL, hash: String, verifyHash: Bool = false) throws -> FileState? {
+        guard let info = try statIfPresent(url), isType(info, S_IFREG) else { return nil }
+        let current = FileState(info)
+        guard sameContentState(as: current) else { return nil }
+        if !verifyHash && sameChangeTime(as: current) { return current }
+
+        // Finder and other system services can update extended attributes without changing the bytes.
+        guard try sha256(url) == hash, try current.matches(url) else { return nil }
+        return current
+    }
+
+    private func sameContentState(as other: FileState) -> Bool {
+        identity == other.identity && size == other.size
+            && modified.tv_sec == other.modified.tv_sec && modified.tv_nsec == other.modified.tv_nsec
+    }
+
+    private func sameChangeTime(as other: FileState) -> Bool {
+        changed.tv_sec == other.changed.tv_sec && changed.tv_nsec == other.changed.tv_nsec
     }
 }
 
