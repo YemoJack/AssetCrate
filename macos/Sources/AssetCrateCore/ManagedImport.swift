@@ -51,7 +51,7 @@ extension LibraryStore {
         let context = try withImportWriter(location) { index, writer in
             _ = try writer.queue.read { try ImportTarget(scope: scope, db: $0) }
             guard let info = try statIfPresent(index) else { throw LibraryError.invalidIndex }
-            return (vault: writer.vault, thumbnails: writer.thumbnails, indexIdentity: FileState(info).identity)
+            return (assets: writer.assets, thumbnails: writer.thumbnails, indexIdentity: FileState(info).identity)
         }
         var pending = sources.reversed().map { ($0, true) }
         var seen: Set<String> = []
@@ -62,8 +62,14 @@ extension LibraryStore {
                 guard let info = try statIfPresent(input) else { throw CocoaError(.fileNoSuchFile) }
                 if isType(info, S_IFLNK) { continue }
                 guard let source = canonicalFileURL(input) else { throw CocoaError(.fileNoSuchFile) }
-                guard !inside(source, directory: context.vault), !inside(source, directory: context.thumbnails),
-                      seen.insert(source.path).inserted else { continue }
+                guard !inside(source, directory: context.assets), !inside(source, directory: context.thumbnails) else {
+                    if explicit {
+                        result.skipped += 1
+                        result.messages.append("\(input.lastPathComponent) · 位于托管原件或缩略图目录，已跳过。")
+                    }
+                    continue
+                }
+                guard seen.insert(source.path).inserted else { continue }
                 if isType(info, S_IFDIR) {
                     let children = try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)
                     pending.append(contentsOf: children.reversed().map { ($0, false) })
@@ -79,7 +85,7 @@ extension LibraryStore {
                     guard let info = try statIfPresent(index), FileState(info).identity == context.indexIdentity else {
                         throw LibraryError.invalidIndex
                     }
-                    guard !inside(source, directory: writer.vault), !inside(source, directory: writer.thumbnails) else {
+                    guard !inside(source, directory: writer.assets), !inside(source, directory: writer.thumbnails) else {
                         throw ImportError.sourceChanged
                     }
                     let target = try writer.queue.read { try ImportTarget(scope: scope, db: $0) }
@@ -175,7 +181,7 @@ extension LibraryStore {
             try requireDirectory(vault, create: vault.path == profile.appendingPathComponent("vault").path)
             try requireDirectory(assets, create: true)
             try requireDirectory(thumbnails, create: true)
-            let writer = ManagedImporter(queue: queue, vault: vault, assets: assets, thumbnails: thumbnails)
+            let writer = ManagedImporter(queue: queue, assets: assets, thumbnails: thumbnails)
             try writer.recover()
             return try perform(index, writer)
         }
@@ -283,7 +289,6 @@ private struct ImportTarget {
 
 private struct ManagedImporter {
     let queue: DatabaseQueue
-    let vault: URL
     let assets: URL
     let thumbnails: URL
 

@@ -20,6 +20,6 @@ let package = Package(
         .executableTarget(name: "AssetCrateCLI", dependencies: ["AssetCrateCore"]),
         .testTarget(name: "AssetCrateCoreTests", dependencies: [
             "AssetCrateCore", .product(name: "GRDB", package: "GRDB.swift"),
-        ]),
+        ], resources: [.copy("Fixtures")]),
     ]
 )

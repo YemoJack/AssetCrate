@@ -211,6 +211,7 @@ private struct AudioPreview: View {
     let url: URL
     let loader: ImageLoader
     @State private var player: AVAudioPlayer?
+    @State private var decodedAudio: DecodedAudioPreview?
     @State private var wave: CGImage?
     @State private var position = 0.0
     @State private var playing = false
@@ -251,18 +252,32 @@ private struct AudioPreview: View {
             }
         }
         .task {
-            wave = await loader.thumbnail(for: asset, in: snapshot)
+            let thumbnail = await loader.thumbnail(for: asset, in: snapshot)
             do {
+                try Task.checkCancellation()
+                wave = thumbnail
                 let audio = try AVAudioPlayer(contentsOf: url)
-                audio.prepareToPlay()
-                if !Task.isCancelled { player = audio }
+                if audio.prepareToPlay() || asset.mimeType != "audio/ogg" {
+                    player = audio
+                } else {
+                    let decoded = try await DecodedAudioPreview.convert(url)
+                    try Task.checkCancellation()
+                    let pcmPlayer = try AVAudioPlayer(contentsOf: decoded.url)
+                    guard pcmPlayer.prepareToPlay() else {
+                        error = "当前系统无法预览此音频。"
+                        return
+                    }
+                    decodedAudio = decoded
+                    player = pcmPlayer
+                }
             } catch {
-                self.error = error.localizedDescription
+                if !Task.isCancelled { self.error = error.localizedDescription }
             }
         }
         .onDisappear {
             player?.stop()
             player = nil
+            decodedAudio = nil
         }
     }
 
@@ -270,6 +285,36 @@ private struct AudioPreview: View {
         guard let player else { return }
         if player.isPlaying { player.pause() } else { player.play() }
         playing = player.isPlaying
+    }
+}
+
+private final class DecodedAudioPreview: Sendable {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("assetcrate-audio-\(UUID()).caf")
+
+    deinit { try? FileManager.default.removeItem(at: url) }
+
+    static func convert(_ url: URL) async throws -> DecodedAudioPreview {
+        try Task.checkCancellation()
+        let input = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: true)
+        let format = input.processingFormat
+        var remainingFrames = input.length
+        guard remainingFrames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let decoded = DecodedAudioPreview()
+        let output = try AVAudioFile(forWriting: decoded.url, settings: format.settings,
+                                     commonFormat: .pcmFormatInt16, interleaved: true)
+        // Core Audio can decode Ogg Opus even when AVAudioPlayer cannot prepare the original.
+        while remainingFrames > 0 {
+            try Task.checkCancellation()
+            let frames = AVAudioFrameCount(min(remainingFrames, Int64(buffer.frameCapacity)))
+            try input.read(into: buffer, frameCount: frames)
+            guard buffer.frameLength > 0 else { throw CocoaError(.fileReadCorruptFile) }
+            try output.write(from: buffer)
+            remainingFrames -= Int64(buffer.frameLength)
+        }
+        return decoded
     }
 }
 

@@ -88,6 +88,7 @@ public enum AssetMedia {
         .init(.audio, [
             "wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac",
             "aiff": "audio/aiff", "aif": "audio/aiff", "flac": "audio/flac", "caf": "audio/x-caf",
+            "ogg": "audio/ogg", "oga": "audio/ogg", "opus": "audio/ogg",
         ]) { url, _ in try waveform(from: url) },
         .init(.model, ["glb": "model/gltf-binary", "obj": "model/obj"]) { url, mime in
             try validateModel(url, mimeType: mime)

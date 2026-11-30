@@ -495,6 +495,38 @@ final class LibraryTests: XCTestCase {
         }
     }
 
+    func testImportsSiblingFoldersWithoutReimportingManagedFiles() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let vault = try LibraryStore.open(index).vaultURL
+        let incoming = vault.appendingPathComponent("Incoming", isDirectory: true)
+        try FileManager.default.createDirectory(at: incoming, withIntermediateDirectories: true)
+        let source = incoming.appendingPathComponent("cover.png")
+        try Self.png.write(to: source)
+
+        let imported = try await LibraryStore.importFiles([source], into: index)
+        XCTAssertEqual(imported.imported, 1)
+        let library = try LibraryStore.open(index)
+        let asset = try XCTUnwrap(library.assets.first)
+        let original = try XCTUnwrap(library.originalURL(for: asset))
+        let thumbnail = try XCTUnwrap(library.thumbnailURL(for: asset))
+        XCTAssertEqual(try Data(contentsOf: original), try Data(contentsOf: source))
+
+        let internalFiles = try await LibraryStore.importFiles([original, thumbnail], into: index, mode: .move, scope: .all) { _ in
+            XCTFail("Managed originals and thumbnails must not be moved on import")
+        }
+        XCTAssertEqual(internalFiles.skipped, 2)
+        XCTAssertEqual(internalFiles.imported, 0)
+        XCTAssertEqual(internalFiles.failed, 0)
+
+        let rescan = try await LibraryStore.importFiles([vault], into: index)
+        XCTAssertEqual(rescan.skipped, 1)
+        XCTAssertEqual(rescan.imported, 0)
+        XCTAssertEqual(try LibraryStore.open(index).assets.map(\.id), [asset.id])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: original.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: thumbnail.path))
+    }
+
     func testManagedImportDecodesFormatsDeduplicatesAndPreservesAlpha() async throws {
         let root = try profile()
         let (index, queue) = try createIndex(in: root)
@@ -1277,6 +1309,42 @@ final class LibraryTests: XCTestCase {
             let recoveredModel = try XCTUnwrap(recovered.assets.first { $0.mediaKind == .model })
             XCTAssertNotNil(recovered.thumbnailURL(for: recoveredModel))
         }
+    }
+
+    func testImportsOggVorbisAndOpusWithWaveforms() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let vorbis = try XCTUnwrap(Bundle.module.url(forResource: "tone", withExtension: "ogg", subdirectory: "Fixtures"))
+        let opus = try XCTUnwrap(Bundle.module.url(forResource: "tone", withExtension: "opus", subdirectory: "Fixtures"))
+        let alias = root.appendingPathComponent("same-tone.oga")
+        try FileManager.default.copyItem(at: vorbis, to: alias)
+        let corrupt = root.appendingPathComponent("corrupt.ogg")
+        try Data("not audio".utf8).write(to: corrupt)
+
+        let result = try await LibraryStore.importFiles([vorbis, opus, alias, corrupt], into: index)
+        XCTAssertEqual(result.imported, 2, result.messages.joined(separator: "\n"))
+        XCTAssertEqual(result.skipped, 1)
+        XCTAssertEqual(result.failed, 1)
+        let library = try LibraryStore.open(index)
+        XCTAssertEqual(library.assets.count, 2)
+        for asset in library.assets {
+            XCTAssertEqual(asset.mediaKind, .audio)
+            XCTAssertEqual(asset.mimeType, "audio/ogg")
+            XCTAssertEqual(Double(try XCTUnwrap(asset.durationMS)), 500, accuracy: 25)
+            let thumb = try XCTUnwrap(library.thumbnailURL(for: asset))
+            XCTAssertEqual(AssetImageIO.thumbnail(thumb, maxPixels: 400)?.width, 384)
+            let original = try XCTUnwrap(library.originalURL(for: asset))
+            let expected = original.pathExtension == "opus" ? opus : vorbis
+            XCTAssertEqual(try Data(contentsOf: original), try Data(contentsOf: expected))
+        }
+
+        let recoveredIndex = root.appendingPathComponent("ogg-recovery.sqlite")
+        let rebuilt = try await LibraryStore.rebuildIndex(from: library.vaultURL, to: recoveredIndex)
+        XCTAssertEqual(rebuilt.assets, 2)
+        XCTAssertTrue(rebuilt.problems.isEmpty, rebuilt.problems.joined(separator: "\n"))
+        let recovered = try LibraryStore.open(recoveredIndex)
+        XCTAssertEqual(Set(recovered.assets.map(\.id)), Set(library.assets.map(\.id)))
+        XCTAssertTrue(recovered.assets.allSatisfy { recovered.thumbnailURL(for: $0) != nil })
     }
 
     func testBackfillsExistingModelThumbnail() async throws {
