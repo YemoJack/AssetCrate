@@ -72,6 +72,20 @@ struct AssetCrateApp: App {
     }
 }
 
+enum AssetFileAction: Int, CaseIterable {
+    case copyFile, copyPath, reveal, export, openDefault
+
+    var title: String {
+        switch self {
+        case .copyFile: "复制文件"
+        case .copyPath: "复制路径"
+        case .reveal: "在 Finder 中显示"
+        case .export: "导出…"
+        case .openDefault: "用默认应用打开"
+        }
+    }
+}
+
 @MainActor
 final class Workspace: ObservableObject {
     @Published private(set) var snapshot: LibrarySnapshot?
@@ -490,6 +504,31 @@ final class Workspace: ObservableObject {
         Task { await openFile(asset, in: snapshot, using: .defaultApp) }
     }
 
+    func performFileAction(_ action: AssetFileAction, for asset: LibraryAsset) {
+        switch action {
+        case .openDefault:
+            openWithDefaultApp(asset)
+        case .export:
+            export([asset.id], scope: .all)
+        case .copyFile, .copyPath, .reveal:
+            guard let original = snapshot?.originalURL(for: asset) else {
+                feedback = Feedback(title: "原文件不可用", message: "找不到 \(asset.name) 的原文件。")
+                return
+            }
+            if action == .reveal {
+                NSWorkspace.shared.activateFileViewerSelecting([original])
+                return
+            }
+            let clipboard = NSPasteboard.general
+            clipboard.clearContents()
+            let written = action == .copyFile ? clipboard.writeObjects([original as NSURL])
+                : clipboard.setString(original.path, forType: .string)
+            if !written {
+                feedback = Feedback(title: "无法复制", message: "无法将 \(asset.name) 写入剪贴板。")
+            }
+        }
+    }
+
     func openFile(_ asset: LibraryAsset, in snapshot: LibrarySnapshot, using strategy: AssetPreviewStrategy) async {
         let original = await Task.detached { snapshot.originalURL(for: asset) }.value
         guard !Task.isCancelled else { return }
@@ -616,7 +655,7 @@ final class Workspace: ObservableObject {
         if switching {
             scope = .all
             query = ""
-            selection = Set(result.assets.prefix(1).map(\.id))
+            selection.removeAll()
         } else if !selection.isEmpty {
             let remaining = selection.intersection(result.assets.lazy.map(\.id))
             if remaining != selection { selection = remaining }

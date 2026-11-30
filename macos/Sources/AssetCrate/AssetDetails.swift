@@ -201,7 +201,7 @@ struct AssetInspector: View {
                     .accessibilityLabel("导出")
 
                     Button {
-                        NSWorkspace.shared.activateFileViewerSelecting([original])
+                        workspace.performFileAction(.reveal, for: asset)
                     } label: {
                         Image(systemName: "folder")
                             .font(.system(size: 13))
@@ -215,15 +215,13 @@ struct AssetInspector: View {
 
                     Menu {
                         Button("用默认应用打开") { workspace.openWithDefaultApp(asset) }
+                        Button(AssetFileAction.copyFile.title) { workspace.performFileAction(.copyFile, for: asset) }
                         if AssetMedia.canCopyPNG(mimeType: asset.mimeType) {
                             Button("复制透明 PNG") { copyPNG(original) }.disabled(copying)
                         }
-                        Button("复制绝对路径") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(original.path, forType: .string)
-                        }
+                        Button(AssetFileAction.copyPath.title) { workspace.performFileAction(.copyPath, for: asset) }
                         Button("在 Finder 中显示") {
-                            NSWorkspace.shared.activateFileViewerSelecting([original])
+                            workspace.performFileAction(.reveal, for: asset)
                         }
                         Button("导出…") { workspace.export([asset.id], scope: .all) }
                         Divider()

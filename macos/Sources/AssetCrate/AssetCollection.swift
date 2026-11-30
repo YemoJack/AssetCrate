@@ -20,6 +20,7 @@ struct AssetCollection: NSViewRepresentable {
     let reduceMotion: Bool
     @Binding var selection: Set<String>
     let onOpen: (LibraryAsset, AssetOpenAction) -> Void
+    let onFileAction: (AssetFileAction, LibraryAsset) -> Void
     let onDelete: () -> Void
     let onRating: (Int) -> Void
 
@@ -42,7 +43,7 @@ struct AssetCollection: NSViewRepresentable {
         collection.delegate = coordinator
         collection.dataSource = coordinator.dataSource
         collection.setDraggingSourceOperationMask(.copy, forLocal: true)
-        collection.setDraggingSourceOperationMask(.copy, forLocal: false)
+        collection.setDraggingSourceOperationMask([], forLocal: false)
         collection.onSelectionChanged = { [weak coordinator] in coordinator?.publishSelection() }
         collection.onDelete = { [weak coordinator] in coordinator?.input.onDelete() }
         collection.onRating = { [weak coordinator] in coordinator?.input.onRating($0) }
@@ -55,6 +56,7 @@ struct AssetCollection: NSViewRepresentable {
         doubleClick.delaysPrimaryMouseButtonEvents = false
         collection.addGestureRecognizer(doubleClick)
         scroll.documentView = collection
+        collection.observeScrolling(in: scroll.contentView)
         return scroll
     }
 
@@ -72,6 +74,7 @@ struct AssetCollection: NSViewRepresentable {
             [weak self] collection, path, id in
             guard let self, let asset = self.assetsByID[id] else { return nil }
             let item = collection.makeItem(withIdentifier: Self.identifier, for: path) as! AssetItem
+            item.onFileAction = { [weak self] in self?.input.onFileAction($0, $1) }
             item.configure(asset, mode: self.input.mode, snapshot: self.input.snapshot, loader: self.input.loader)
             return item
         }
@@ -79,9 +82,6 @@ struct AssetCollection: NSViewRepresentable {
         private var pendingSnapshots = 0
         private var applyingSelection = false
         private var loaded = false
-        private var draggingOriginal = false
-        private var draggingCompatibilityFile = false
-        private let promises = AssetFilePromises()
 
         init(_ input: AssetCollection) {
             self.input = input
@@ -98,6 +98,7 @@ struct AssetCollection: NSViewRepresentable {
                 previous.snapshot.projectCountByAsset != next.snapshot.projectCountByAsset
             let editedInPlace = positionChanged && !firstLoad && !libraryChanged && previous.scope == next.scope &&
                 previous.snapshot.assets != next.snapshot.assets
+            if positionChanged || viewChanged || previous.tileWidth != next.tileWidth { collection.clearHover() }
             layout.configure(mode: next.mode, tileWidth: next.tileWidth, reduceMotion: next.reduceMotion)
             if positionChanged { layout.finishTransition() }
             if positionChanged && !editedInPlace { scroll.contentView.scroll(to: .zero) }
@@ -168,21 +169,19 @@ struct AssetCollection: NSViewRepresentable {
             publishSelection()
         }
 
+        func collectionView(_ collectionView: NSCollectionView, didEndDisplaying item: NSCollectionViewItem,
+                            forRepresentedObjectAt indexPath: IndexPath) {
+            collection.clearHover(of: item)
+        }
+
         func collectionView(_ collectionView: NSCollectionView, canDragItemsAt indexPaths: Set<IndexPath>,
                             with event: NSEvent) -> Bool {
-            draggingOriginal = event.modifierFlags.contains(.option)
-            draggingCompatibilityFile = draggingOriginal && event.modifierFlags.contains(.shift)
+            collection.clearHover()
             return !indexPaths.isEmpty
         }
 
         func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> NSPasteboardWriting? {
             guard let asset = asset(at: indexPath) else { return nil }
-            if draggingCompatibilityFile {
-                return promises.fileURL(for: asset, in: input.snapshot)
-            }
-            if draggingOriginal {
-                return promises.provider(for: asset, in: input.snapshot)
-            }
             let reference = AssetDragReference(id: asset.id, indexPath: input.snapshot.indexURL.path)
             guard let data = try? JSONEncoder().encode(reference) else { return nil }
             let item = NSPasteboardItem()
@@ -202,6 +201,59 @@ struct AssetCollection: NSViewRepresentable {
         var onSelectionChanged: (() -> Void)?
         var onDelete: (() -> Void)?
         var onRating: ((Int) -> Void)?
+        private weak var hoveredItem: AssetItem?
+        private var hoverTracking: NSTrackingArea?
+        private var pointerAtHoverReset = NSEvent.mouseLocation
+
+        func observeScrolling(in clip: NSClipView) {
+            clip.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(resetHover(_:)),
+                                                   name: NSView.boundsDidChangeNotification, object: clip)
+        }
+
+        func clearHover(of item: NSCollectionViewItem? = nil) {
+            if let item, item !== hoveredItem { return }
+            updateHover(nil)
+            pointerAtHoverReset = NSEvent.mouseLocation
+        }
+
+        @objc private func resetHover(_ notification: Notification) { clearHover() }
+
+        private func updateHover(_ item: AssetItem?) {
+            if item !== hoveredItem {
+                hoveredItem?.setHovered(false)
+                hoveredItem = item
+            }
+            item?.setHovered(true)
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            guard hoverTracking == nil else { return }
+            let tracking = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                         owner: self, userInfo: nil)
+            addTrackingArea(tracking)
+            hoverTracking = tracking
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            let item = visibleRect.contains(point) ? indexPathForItem(at: point).flatMap { self.item(at: $0) } : nil
+            updateHover(item as? AssetItem)
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            super.mouseEntered(with: event)
+            // AppKit can send an entry event when content appears under a stationary pointer.
+            if event.trackingArea === hoverTracking, NSEvent.mouseLocation != pointerAtHoverReset {
+                mouseMoved(with: event)
+            }
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            if event.trackingArea === hoverTracking { clearHover() }
+            super.mouseExited(with: event)
+        }
 
         @objc func previewClickedItem(_ gesture: NSClickGestureRecognizer) {
             if let path = indexPathForItem(at: gesture.location(in: self)) {
@@ -272,12 +324,24 @@ struct AssetCollection: NSViewRepresentable {
         override func setFrameSize(_ newSize: NSSize) {
             let widthChanged = frame.width != newSize.width
             super.setFrameSize(newSize)
-            if widthChanged { (collectionViewLayout as? AssetGridLayout)?.viewportResized() }
+            if widthChanged {
+                clearHover()
+                (collectionViewLayout as? AssetGridLayout)?.viewportResized()
+            }
         }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if window == nil { (collectionViewLayout as? AssetGridLayout)?.finishTransition() }
+            clearHover()
+            let notifications = NotificationCenter.default
+            notifications.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+            if let window {
+                window.acceptsMouseMovedEvents = true
+                notifications.addObserver(self, selector: #selector(resetHover(_:)),
+                                          name: NSWindow.didResignKeyNotification, object: window)
+            } else {
+                (collectionViewLayout as? AssetGridLayout)?.finishTransition()
+            }
         }
     }
 }
@@ -289,110 +353,9 @@ struct AssetDragReference: Codable {
     let indexPath: String
 }
 
-private final class AssetFilePromises: NSObject, NSFilePromiseProviderDelegate {
-    private static let scratchPrefix = "assetcrate-drag-"
-    private static let lifetime = 120
-    private static let cleanupExpired: Void = {
-        DispatchQueue.global(qos: .utility).async {
-            let files = FileManager.default
-            let attributes: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
-            guard let candidates = try? files.contentsOfDirectory(at: files.temporaryDirectory,
-                                                                   includingPropertiesForKeys: Array(attributes)) else { return }
-            let cutoff = Date(timeIntervalSinceNow: -Double(lifetime))
-            for directory in candidates {
-                let name = directory.lastPathComponent
-                guard name.hasPrefix(scratchPrefix), UUID(uuidString: String(name.dropFirst(scratchPrefix.count))) != nil,
-                      let values = try? directory.resourceValues(forKeys: attributes),
-                      values.isDirectory == true, values.isSymbolicLink == false,
-                      let modified = values.contentModificationDate, modified < cutoff else { continue }
-                try? files.removeItem(at: directory)
-            }
-        }
-    }()
-
-    override init() {
-        super.init()
-        _ = Self.cleanupExpired
-    }
-
-    private struct Source {
-        let assetID: String
-        let index: URL
-        let name: String
-    }
-
-    private final class Provider: NSFilePromiseProvider {
-        var retainedDelegate: AssetFilePromises?
-    }
-
-    private let queue: OperationQueue = {
-        let queue = OperationQueue()
-        queue.name = "AssetCrate file promises"
-        queue.maxConcurrentOperationCount = 2
-        queue.qualityOfService = .userInitiated
-        return queue
-    }()
-
-    func provider(for asset: LibraryAsset, in library: LibrarySnapshot) -> NSFilePromiseProvider? {
-        guard let original = library.originalURL(for: asset) else { return nil }
-        let type = UTType(mimeType: asset.mimeType) ?? UTType(filenameExtension: original.pathExtension) ?? .data
-        let provider = Provider(fileType: type.identifier, delegate: self)
-        provider.retainedDelegate = self
-        provider.userInfo = Source(assetID: asset.id, index: library.indexURL, name: original.lastPathComponent)
-        return provider
-    }
-
-    func fileURL(for asset: LibraryAsset, in library: LibrarySnapshot) -> NSPasteboardWriting? {
-        guard let original = library.originalURL(for: asset),
-              let output = try? Self.compatibilityCopy(original) else { return nil }
-        return output as NSURL
-    }
-
-    func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
-        (provider.userInfo as? Source)?.name ?? "素材"
-    }
-
-    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue { queue }
-
-    func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo destination: URL,
-                             completionHandler: @escaping (Error?) -> Void) {
-        guard let source = provider.userInfo as? Source else {
-            completionHandler(CocoaError(.fileNoSuchFile))
-            return
-        }
-        do {
-            // Reopen the index in case the vault moved while the user was dragging.
-            guard let original = try LibraryStore.originalURL(for: source.assetID, in: source.index) else {
-                throw CocoaError(.fileNoSuchFile)
-            }
-            try FileManager.default.copyItem(at: original, to: destination)
-            completionHandler(nil)
-        } catch {
-            completionHandler(error)
-        }
-    }
-
-    // An editor that only accepts file URLs gets an expendable copy on demand.
-    private static func compatibilityCopy(_ original: URL) throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent(scratchPrefix + UUID().uuidString, isDirectory: true)
-        let output = directory.appendingPathComponent(original.lastPathComponent)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        do { try FileManager.default.copyItem(at: original, to: output) }
-        catch {
-            try? FileManager.default.removeItem(at: directory)
-            throw error
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(lifetime)) {
-            try? FileManager.default.removeItem(at: directory)
-        }
-        return output
-    }
-}
-
 @MainActor
 private final class AssetItem: NSCollectionViewItem {
+    var onFileAction: ((AssetFileAction, LibraryAsset) -> Void)?
     private let stage = StageView()
     private let picture = NSImageView()
     private let overlayCard = NSView()
@@ -404,6 +367,7 @@ private final class AssetItem: NSCollectionViewItem {
     private let listDot = NSView()
     private let badgePill = NSView()
     private let badges = NSStackView()
+    private let fileActionsButton = NSButton()
     private var layoutConstraints: [NSLayoutConstraint] = []
     private var loading: Task<Void, Never>?
     private var mode: GridMode?
@@ -427,10 +391,6 @@ private final class AssetItem: NSCollectionViewItem {
     override func loadView() {
         let content = AssetItemView()
         content.wantsLayer = true
-        content.onHoverChange = { [weak self] isHovered in
-            self?.hovered = isHovered
-            self?.refreshAppearance()
-        }
         content.onAppearanceChange = { [weak self] in
             self?.refreshAppearance()
         }
@@ -480,7 +440,16 @@ private final class AssetItem: NSCollectionViewItem {
         badges.spacing = 4
         badges.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        for child in [stage, listName, info, listDot] {
+        fileActionsButton.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)
+        fileActionsButton.imagePosition = .imageOnly
+        fileActionsButton.isBordered = false
+        fileActionsButton.target = self
+        fileActionsButton.action = #selector(showFileActions(_:))
+        fileActionsButton.toolTip = "文件操作"
+        fileActionsButton.wantsLayer = true
+        fileActionsButton.layer?.cornerRadius = 6
+
+        for child in [stage, listName, info, listDot, fileActionsButton] {
             child.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(child)
         }
@@ -496,6 +465,9 @@ private final class AssetItem: NSCollectionViewItem {
         badgePill.addSubview(badges)
 
         NSLayoutConstraint.activate([
+            fileActionsButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            fileActionsButton.widthAnchor.constraint(equalToConstant: 24),
+            fileActionsButton.heightAnchor.constraint(equalToConstant: 24),
             listDot.widthAnchor.constraint(equalToConstant: 7),
             listDot.heightAnchor.constraint(equalToConstant: 7),
             overlayDot.widthAnchor.constraint(equalToConstant: 6),
@@ -508,7 +480,7 @@ private final class AssetItem: NSCollectionViewItem {
             badgePill.trailingAnchor.constraint(equalTo: stage.trailingAnchor, constant: -8),
             overlayCard.leadingAnchor.constraint(equalTo: stage.leadingAnchor, constant: 8),
             overlayCard.bottomAnchor.constraint(equalTo: stage.bottomAnchor, constant: -8),
-            overlayCard.trailingAnchor.constraint(lessThanOrEqualTo: stage.trailingAnchor, constant: -8),
+            overlayCard.trailingAnchor.constraint(lessThanOrEqualTo: fileActionsButton.leadingAnchor, constant: -6),
             overlayTitle.topAnchor.constraint(equalTo: overlayCard.topAnchor, constant: 5),
             overlayTitle.leadingAnchor.constraint(equalTo: overlayCard.leadingAnchor, constant: 8),
             overlayTitle.trailingAnchor.constraint(equalTo: overlayDot.leadingAnchor, constant: -6),
@@ -522,6 +494,22 @@ private final class AssetItem: NSCollectionViewItem {
         refreshAppearance()
     }
 
+    @objc private func showFileActions(_ sender: NSButton) {
+        let menu = NSMenu()
+        for action in AssetFileAction.allCases {
+            let item = menu.addItem(withTitle: action.title, action: #selector(performFileAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = action.rawValue
+        }
+        let bottom = sender.isFlipped ? sender.bounds.maxY : sender.bounds.minY
+        menu.popUp(positioning: nil, at: NSPoint(x: sender.bounds.minX, y: bottom), in: sender)
+    }
+
+    @objc private func performFileAction(_ sender: NSMenuItem) {
+        guard let action = AssetFileAction(rawValue: sender.tag), let asset = configuration?.asset else { return }
+        onFileAction?(action, asset)
+    }
+
     override var isSelected: Bool {
         didSet { if isViewLoaded { refreshAppearance() } }
     }
@@ -533,7 +521,13 @@ private final class AssetItem: NSCollectionViewItem {
         configuration = nil
         picture.image = nil
         stage.checkered = false
-        hovered = false
+        setHovered(false)
+    }
+
+    func setHovered(_ hovered: Bool) {
+        guard self.hovered != hovered else { return }
+        self.hovered = hovered
+        if isViewLoaded { refreshAppearance() }
     }
 
     func configure(_ asset: LibraryAsset, mode: GridMode, snapshot: LibrarySnapshot, loader: ImageLoader) {
@@ -548,7 +542,7 @@ private final class AssetItem: NSCollectionViewItem {
         listName.stringValue = asset.name
         view.setAccessibilityLabel(asset.name)
         view.setAccessibilityIdentifier(asset.name)
-        view.toolTip = "拖到侧栏归类 · Option 拖出原图 · Option+Shift 兼容编辑器"
+        fileActionsButton.setAccessibilityLabel("文件操作 \(asset.name)")
         let dimensions: String? = [.image, .video].contains(asset.mediaKind) && asset.width > 0 && asset.height > 0 ? "\(asset.width)×\(asset.height)" : nil
         let duration = asset.durationMS.map(assetDuration)
         let size = ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file)
@@ -619,6 +613,9 @@ private final class AssetItem: NSCollectionViewItem {
             listDot.layer?.backgroundColor = reviewColor.cgColor
             overlayCard.layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.72).cgColor
             badgePill.layer?.backgroundColor = (isDark ? NSColor(white: 0.14, alpha: 0.85) : NSColor(white: 1.0, alpha: 0.88)).cgColor
+            fileActionsButton.isHidden = !(isSelected || hovered)
+            fileActionsButton.contentTintColor = .white
+            fileActionsButton.layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.72).cgColor
             let stageFill = isDark ? NSColor(white: 0.14, alpha: 1.0) : NSColor(white: 0.965, alpha: 1.0)
             if mode == .list {
                 overlayCard.isHidden = true
@@ -657,6 +654,7 @@ private final class AssetItem: NSCollectionViewItem {
             info.isHidden = true
             listDot.isHidden = true
             layoutConstraints = [
+                fileActionsButton.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -8),
                 stage.topAnchor.constraint(equalTo: view.topAnchor),
                 stage.leadingAnchor.constraint(equalTo: view.leadingAnchor),
                 stage.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -671,6 +669,7 @@ private final class AssetItem: NSCollectionViewItem {
             info.isHidden = false
             listDot.isHidden = false
             layoutConstraints = [
+                fileActionsButton.centerYAnchor.constraint(equalTo: view.centerYAnchor),
                 stage.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
                 stage.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
                 stage.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
@@ -686,7 +685,7 @@ private final class AssetItem: NSCollectionViewItem {
                 info.trailingAnchor.constraint(equalTo: listDot.leadingAnchor, constant: -12),
                 info.centerYAnchor.constraint(equalTo: view.centerYAnchor),
                 listDot.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-                listDot.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+                listDot.trailingAnchor.constraint(equalTo: fileActionsButton.leadingAnchor, constant: -8),
             ]
         }
         NSLayoutConstraint.activate(layoutConstraints)
@@ -695,20 +694,8 @@ private final class AssetItem: NSCollectionViewItem {
 }
 
 private final class AssetItemView: NSView {
-    var onHoverChange: ((Bool) -> Void)?
     var onAppearanceChange: (() -> Void)?
-    private var tracking: NSTrackingArea?
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
-        addTrackingArea(area)
-        tracking = area
-    }
-
-    override func mouseEntered(with event: NSEvent) { onHoverChange?(true) }
-    override func mouseExited(with event: NSEvent) { onHoverChange?(false) }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         onAppearanceChange?()

@@ -540,6 +540,7 @@ struct WorkspaceView: View {
                     AssetCollection(snapshot: snapshot, assets: assets, loader: workspace.loader,
                                     mode: mode, tileWidth: zoom, scope: workspace.scope,
                                     reduceMotion: reduceMotion, selection: $workspace.selection, onOpen: openAsset,
+                                    onFileAction: workspace.performFileAction,
                                     onDelete: { workspace.delete(selectedIDs(assets)) },
                                     onRating: { workspace.edit([.rating($0)], ids: selectedIDs(assets)) })
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
