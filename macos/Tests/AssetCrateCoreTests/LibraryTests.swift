@@ -10,6 +10,22 @@ import XCTest
 import zlib
 
 final class LibraryTests: XCTestCase {
+    func testThumbnailTransparencyRequiresNonOpaquePixels() throws {
+        let canvas = try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let bounds = CGRect(x: 0, y: 0, width: 8, height: 8)
+        canvas.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        canvas.fill(bounds)
+        XCTAssertFalse(AssetImageIO.containsTransparency(try XCTUnwrap(canvas.makeImage())))
+        canvas.clear(CGRect(x: 0, y: 0, width: 1, height: 1))
+        XCTAssertTrue(AssetImageIO.containsTransparency(try XCTUnwrap(canvas.makeImage())))
+        canvas.setBlendMode(.copy)
+        canvas.setFillColor(red: 1, green: 0, blue: 0, alpha: 0.5)
+        canvas.fill(bounds)
+        XCTAssertTrue(AssetImageIO.containsTransparency(try XCTUnwrap(canvas.makeImage())))
+    }
+
     private func profile() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("assetcrate-native-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)

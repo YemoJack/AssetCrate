@@ -13,6 +13,26 @@ public enum AssetImageIO {
         }
     }
 
+    public static func containsTransparency(_ image: CGImage) -> Bool {
+        guard [.first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly].contains(image.alphaInfo) else {
+            return false
+        }
+        let scale = min(1, 400.0 / Double(max(image.width, image.height)))
+        let width = max(1, Int(Double(image.width) * scale))
+        let height = max(1, Int(Double(image.height) * scale))
+        let rgba = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: rgba),
+              let pixels = bitmap.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+        bitmap.setBlendMode(.copy)
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        for y in 0..<height {
+            let firstAlpha = pixels + y * bitmap.bytesPerRow + 3
+            for x in 0..<width where firstAlpha[x * 4] < 255 { return true }
+        }
+        return false
+    }
+
     public static func pngData(_ url: URL) -> Data? {
         autoreleasepool {
             guard let source = imageSource(url),

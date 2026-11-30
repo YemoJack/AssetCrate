@@ -398,8 +398,8 @@ struct WorkspaceView: View {
 
     // MARK: - 中栏画布 + 单层悬浮胶囊顶栏
 
-    private var activeFilterCount: Int {
-        (format != nil ? 1 : 0) + (mediaKind != nil ? 1 : 0) + (tag != nil ? 1 : 0) + (rating > 0 ? 1 : 0) + (favoritesOnly ? 1 : 0)
+    private var hasFilters: Bool {
+        format != nil || mediaKind != nil || tag != nil || rating > 0 || favoritesOnly
     }
 
     private var scopeTitle: String {
@@ -420,11 +420,94 @@ struct WorkspaceView: View {
         }
     }
 
+    private func searchControls(resultCount: Int, scopedTotal: Int) -> some View {
+        let outline = RoundedRectangle(cornerRadius: 17)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(scopeTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                Text(resultCount == scopedTotal ? "\(resultCount)" : "\(resultCount)/\(scopedTotal)")
+                    .font(.system(size: 12, design: .rounded).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Rectangle().fill(subtleBorder).frame(width: 1, height: 14).padding(.horizontal, 2)
+                Button { searching = true } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("k")
+                .accessibilityLabel("聚焦素材搜索")
+                TextField("搜索文件名、标签、备注或提示词", text: $workspace.query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .focused($searching)
+                if !workspace.query.isEmpty {
+                    Button { workspace.query = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
+                }
+                Rectangle().fill(subtleBorder).frame(width: 1, height: 14)
+                filters
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 7)
+            .frame(height: 34)
+
+            if hasFilters {
+                FilterChipsLayout {
+                    if let mediaKind {
+                        filterChip("类型 \(mediaKind.label)") { self.mediaKind = nil }
+                    }
+                    if let format {
+                        filterChip("格式 \(AssetMedia.formatLabels[format] ?? format)") { self.format = nil }
+                    }
+                    if let tag {
+                        filterChip("标签 \(tag)") { self.tag = nil }
+                    }
+                    if rating > 0 { filterChip("至少 \(rating) 星") { rating = 0 } }
+                    if favoritesOnly { filterChip("仅收藏") { favoritesOnly = false } }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+            }
+        }
+        .frame(maxWidth: 460)
+        .background(pillFill, in: outline)
+        .overlay(outline.strokeBorder(subtleBorder, lineWidth: 1).allowsHitTesting(false))
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.04), radius: 4, y: 1)
+    }
+
+    private func filterChip(_ title: String, remove: @escaping () -> Void) -> some View {
+        Button(action: remove) {
+            HStack(spacing: 6) {
+                Text(title).lineLimit(1)
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .semibold))
+                    .fixedSize()
+            }
+            .font(.caption)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .foregroundStyle(Color.accentColor)
+            .background(Color.accentColor.opacity(0.12), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("移除筛选 \(title)")
+        .help("移除筛选 \(title)")
+    }
+
     private func canvas(_ assets: [LibraryAsset]) -> some View {
         let scopedTotal = workspace.matchingAssets.count
 
         return VStack(spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
                 if !showsSidebar {
                     chromeIconButton("sidebar.leading", help: "展开侧栏") {
                         togglePanel($showsSidebar)
@@ -432,56 +515,12 @@ struct WorkspaceView: View {
                     .transition(.opacity)
                 }
 
-                // 合并「当前视图 + 数量 + 搜索框」为单颗 Sooty 风格悬浮胶囊
-                HStack(spacing: 8) {
-                    Text(scopeTitle)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(assets.count == scopedTotal ? "\(assets.count)" : "\(assets.count)/\(scopedTotal)")
-                        .font(.system(size: 12, design: .rounded).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Rectangle()
-                        .fill(subtleBorder)
-                        .frame(width: 1, height: 14)
-                        .padding(.horizontal, 2)
-                    Button { searching = true } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut("k")
-                    .accessibilityLabel("聚焦素材搜索")
-                    TextField("搜索文件名、标签、备注或提示词", text: $workspace.query)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
-                        .focused($searching)
-                    if !workspace.query.isEmpty {
-                        Button { workspace.query = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 34)
-                .frame(maxWidth: 460)
-                .background(pillFill, in: Capsule())
-                .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1))
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.04), radius: 4, y: 1)
+                searchControls(resultCount: assets.count, scopedTotal: scopedTotal)
 
                 Spacer(minLength: 8)
 
                 HStack(spacing: 0) {
                     addMenu
-                    Rectangle()
-                        .fill(subtleBorder)
-                        .frame(width: 1, height: 14)
-                    filters
-                        .padding(.horizontal, 10)
                     Rectangle()
                         .fill(subtleBorder)
                         .frame(width: 1, height: 14)
@@ -523,6 +562,7 @@ struct WorkspaceView: View {
                 .background(pillFill, in: Capsule())
                 .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1))
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.04), radius: 4, y: 1)
+                .padding(.top, 1)
 
                 if !showsInspector {
                     chromeIconButton("sidebar.trailing", help: "显示详情栏") {
@@ -771,7 +811,7 @@ struct WorkspaceView: View {
             Picker("排序方式", selection: $sorting) {
                 ForEach(AssetSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
-            if activeFilterCount > 0 {
+            if hasFilters {
                 Divider()
                 Button("清除全部筛选") {
                     format = nil
@@ -782,22 +822,16 @@ struct WorkspaceView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: activeFilterCount > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(activeFilterCount > 0 ? Color.accentColor : .secondary)
-                if activeFilterCount > 0 {
-                    Text("\(activeFilterCount)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(Color.accentColor)
-                }
-            }
-            .frame(height: 32)
-            .contentShape(Rectangle())
+            Image(systemName: hasFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
+                .font(.system(size: 12.5))
+                .foregroundStyle(hasFilters ? Color.accentColor : .secondary)
+                .frame(width: 26, height: 28)
+                .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .accessibilityLabel("筛选与排序")
         .help("筛选与排序")
     }
 
@@ -944,6 +978,39 @@ struct SidebarRowChrome: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: 8))
         .onHover { hovered = $0 }
+    }
+}
+
+private struct FilterChipsLayout: Layout {
+    private let spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let frames = frames(for: subviews, width: proposal.width ?? .infinity)
+        return CGSize(width: frames.map(\.maxX).max() ?? 0, height: frames.map(\.maxY).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (subview, frame) in zip(subviews, frames(for: subviews, width: bounds.width)) {
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                          anchor: .topLeading, proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func frames(for subviews: Subviews, width: CGFloat) -> [CGRect] {
+        var position = CGPoint.zero
+        var rowHeight: CGFloat = 0
+        return subviews.map { subview in
+            let ideal = subview.sizeThatFits(.unspecified)
+            let size = CGSize(width: min(ideal.width, width), height: ideal.height)
+            if position.x > 0, position.x + size.width > width {
+                position = CGPoint(x: 0, y: position.y + rowHeight + spacing)
+                rowHeight = 0
+            }
+            let frame = CGRect(origin: position, size: size)
+            position.x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+            return frame
+        }
     }
 }
 

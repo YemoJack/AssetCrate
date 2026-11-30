@@ -11,7 +11,7 @@ struct AssetInspector: View {
     let onPreview: () -> Void
     let onAssign: () -> Void
     @Environment(\.colorScheme) private var colorScheme
-    @State private var image: CGImage?
+    @State private var image: ImageLoader.RenderedImage?
     @State private var original: URL?
     @State private var tagDraft = ""
     @State private var addingTags = false
@@ -106,13 +106,13 @@ struct AssetInspector: View {
     private var previewCard: some View {
         Button(action: onPreview) {
             ZStack {
-                if let image, [.first, .last, .premultipliedFirst, .premultipliedLast].contains(image.alphaInfo) {
-                    PreviewBackground.checkerboard.surface
+                if image?.hasTransparency == true {
+                    PreviewBackground.checkerboard.surface()
                 } else {
                     previewSurface
                 }
                 if let image {
-                    Image(decorative: image, scale: 1)
+                    Image(decorative: image.image, scale: 1)
                         .resizable()
                         .scaledToFit()
                         .padding(6)
@@ -139,7 +139,7 @@ struct AssetInspector: View {
     private var headerSummary: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(asset.name)
+                Text((asset.name as NSString).deletingPathExtension)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(2)
@@ -532,10 +532,10 @@ struct AssetPreview: View {
     let loader: ImageLoader
     let canPreview: (LibraryAsset) async -> Bool
     @State private var current: LibraryAsset
-    @State private var decoded: CGImage?
+    @State private var decoded: ImageLoader.RenderedImage?
     @State private var decodedAssetID: String?
     @State private var unavailable = false
-    @State private var background = PreviewBackground.checkerboard
+    @State private var background = PreviewBackground.automatic
     @State private var magnification = 1.0
     @State private var actualSize = false
     @State private var changingAsset = false
@@ -573,7 +573,7 @@ struct AssetPreview: View {
                 }), in: 1...4)
                 .frame(width: 64)
                 .accessibilityLabel("预览缩放")
-                .help("滚轮缩放，按住 Shift 滚动可平移")
+                .help("滚轮缩放，放大后可拖动图片")
                 Button { step(-1) } label: { Image(systemName: "chevron.left") }
                     .accessibilityLabel("上一张").keyboardShortcut(.leftArrow, modifiers: [])
                     .disabled(assets.count < 2 || changingAsset)
@@ -587,15 +587,18 @@ struct AssetPreview: View {
                 let size = displaySize(in: geometry.size)
                 let pixels = targetSize(for: size)
                 ZStack {
-                    background.surface
+                    background.surface(hasTransparency: decodedAssetID == current.id && decoded?.hasTransparency == true)
                     if let decoded, decodedAssetID == current.id {
                         if size.width + 24 > geometry.size.width || size.height + 24 > geometry.size.height {
                             ScrollView([.horizontal, .vertical]) {
-                                picture(decoded, size: size).padding(12)
+                                picture(decoded.image, size: size)
+                                    .padding(12)
+                                    .overlay { PreviewPanSurface().accessibilityHidden(true) }
                             }
                             .defaultScrollAnchor(.center)
+                            .accessibilityIdentifier("AssetCrate.Preview.Canvas")
                         } else {
-                            picture(decoded, size: size)
+                            picture(decoded.image, size: size)
                         }
                     } else if unavailable {
                         ContentUnavailableView(current.mimeType == "image/svg+xml" ? "此 SVG 超出静态预览范围" : "原图不可用",
@@ -618,7 +621,7 @@ struct AssetPreview: View {
                     try? await Task.sleep(for: .milliseconds(65))
                     guard !Task.isCancelled else { return }
                     let url = await Task.detached { snapshot.originalURL(for: asset) }.value
-                    let image: CGImage?
+                    let image: ImageLoader.RenderedImage?
                     if let url { image = await loader.preview(url, mime: asset.mimeType, maxPixels: pixels) }
                     else { image = nil }
                     guard !Task.isCancelled else { return }
@@ -676,6 +679,56 @@ struct AssetPreview: View {
     }
 }
 
+private struct PreviewPanSurface: NSViewRepresentable {
+    func makeNSView(context: Context) -> Surface { Surface() }
+    func updateNSView(_ view: Surface, context: Context) {}
+
+    final class Surface: NSView {
+        private var drag: (pointer: NSPoint, origin: NSPoint)?
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .openHand)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let clip = enclosingScrollView?.contentView else {
+                super.mouseDown(with: event)
+                return
+            }
+            drag = (event.locationInWindow, clip.bounds.origin)
+            NSCursor.closedHand.set()
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let drag, let scroll = enclosingScrollView else { return }
+            let clip = scroll.contentView
+            let dx = event.locationInWindow.x - drag.pointer.x
+            let dy = event.locationInWindow.y - drag.pointer.y
+            var bounds = clip.bounds
+            bounds.origin = NSPoint(x: drag.origin.x - dx, y: drag.origin.y + (clip.isFlipped ? dy : -dy))
+            clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+            scroll.reflectScrolledClipView(clip)
+            NSCursor.closedHand.set()
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard drag != nil else { return }
+            drag = nil
+            let inside = visibleRect.contains(convert(event.locationInWindow, from: nil))
+            (inside ? NSCursor.openHand : NSCursor.arrow).set()
+            window?.invalidateCursorRects(for: self)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil, drag != nil {
+                drag = nil
+                NSCursor.arrow.set()
+            }
+        }
+    }
+}
+
 private struct PreviewWheel: NSViewRepresentable {
     let scroll: (CGFloat) -> Void
 
@@ -709,15 +762,17 @@ private struct PreviewWheel: NSViewRepresentable {
 }
 
 private enum PreviewBackground: String, CaseIterable {
+    case automatic = "自动"
     case checkerboard = "棋盘格"
     case black = "黑色"
     case white = "白色"
 
-    @ViewBuilder var surface: some View {
+    @ViewBuilder func surface(hasTransparency: Bool = false) -> some View {
         switch self {
         case .black: Color.black
         case .white: Color.white
-        case .checkerboard:
+        case .automatic where !hasTransparency: Color(nsColor: .windowBackgroundColor)
+        case .automatic, .checkerboard:
             Canvas { context, size in
                 let unit = 12.0
                 let rows = Int(ceil(size.height / unit))

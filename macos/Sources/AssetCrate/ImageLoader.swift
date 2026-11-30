@@ -3,6 +3,11 @@ import Foundation
 import CoreGraphics
 
 actor ImageLoader {
+    struct RenderedImage: Sendable {
+        let image: CGImage
+        let hasTransparency: Bool
+    }
+
     struct ThumbnailSource: Equatable, Sendable {
         let id: String
         let path: String
@@ -21,11 +26,11 @@ actor ImageLoader {
     private final class ThumbnailCache: @unchecked Sendable {
         final class Entry {
             let source: ThumbnailSource
-            let image: CGImage
+            let result: RenderedImage
 
-            init(source: ThumbnailSource, image: CGImage) {
+            init(source: ThumbnailSource, result: RenderedImage) {
                 self.source = source
-                self.image = image
+                self.result = result
             }
         }
 
@@ -39,9 +44,9 @@ actor ImageLoader {
 
     private nonisolated let thumbnails = ThumbnailCache()
 
-    nonisolated func cachedThumbnail(for source: ThumbnailSource) -> CGImage? {
+    nonisolated func cachedThumbnail(for source: ThumbnailSource) -> RenderedImage? {
         guard let entry = thumbnails.entries.object(forKey: source.id as NSString), entry.source == source else { return nil }
-        return entry.image
+        return entry.result
     }
 
     static func canLoadThumbnail(for asset: LibraryAsset) -> Bool {
@@ -55,7 +60,7 @@ actor ImageLoader {
         }
     }
 
-    func thumbnail(for asset: LibraryAsset, in snapshot: LibrarySnapshot) -> CGImage? {
+    func thumbnail(for asset: LibraryAsset, in snapshot: LibrarySnapshot) -> RenderedImage? {
         guard !Task.isCancelled else { return nil }
         let source = ThumbnailSource(asset)
         if let image = cachedThumbnail(for: source) { return image }
@@ -63,17 +68,18 @@ actor ImageLoader {
         if image == nil, asset.mediaKind == .image, asset.mimeType != "image/svg+xml" {
             image = snapshot.originalURL(for: asset).flatMap { AssetImageIO.thumbnail($0, maxPixels: 400) }
         }
-        if let image {
-            thumbnails.entries.setObject(.init(source: source, image: image), forKey: source.id as NSString,
-                                         cost: image.bytesPerRow * image.height)
-        }
-        return image
+        guard let image else { return nil }
+        let result = RenderedImage(image: image, hasTransparency: asset.mediaKind == .image && AssetImageIO.containsTransparency(image))
+        thumbnails.entries.setObject(.init(source: source, result: result), forKey: source.id as NSString,
+                                     cost: image.bytesPerRow * image.height)
+        return result
     }
 
-    func preview(_ url: URL, mime: String, maxPixels: Int) -> CGImage? {
+    func preview(_ url: URL, mime: String, maxPixels: Int) -> RenderedImage? {
         guard !Task.isCancelled else { return nil }
-        if mime == "image/svg+xml" { return AssetMedia.svgPreview(url, maxPixels: maxPixels) }
-        return AssetImageIO.thumbnail(url, maxPixels: maxPixels)
+        let image = mime == "image/svg+xml" ? AssetMedia.svgPreview(url, maxPixels: maxPixels)
+            : AssetImageIO.thumbnail(url, maxPixels: maxPixels)
+        return image.map { RenderedImage(image: $0, hasTransparency: AssetImageIO.containsTransparency($0)) }
     }
 
 }

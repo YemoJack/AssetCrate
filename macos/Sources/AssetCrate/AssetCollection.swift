@@ -565,10 +565,10 @@ private final class AssetItem: NSCollectionViewItem {
         picture.image = NSImage(systemSymbolName: kind.symbol, accessibilityDescription: nil)
     }
 
-    private func showThumbnail(_ image: CGImage) {
-        stage.checkered = [.first, .last, .premultipliedFirst, .premultipliedLast].contains(image.alphaInfo)
+    private func showThumbnail(_ thumbnail: ImageLoader.RenderedImage) {
+        stage.checkered = thumbnail.hasTransparency
         picture.contentTintColor = nil
-        picture.image = NSImage(cgImage: image, size: .zero)
+        picture.image = NSImage(cgImage: thumbnail.image, size: .zero)
     }
 
     private func addBadge(_ symbol: String, _ label: String, _ color: NSColor) {

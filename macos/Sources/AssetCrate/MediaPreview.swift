@@ -255,7 +255,7 @@ private struct AudioPreview: View {
             let thumbnail = await loader.thumbnail(for: asset, in: snapshot)
             do {
                 try Task.checkCancellation()
-                wave = thumbnail
+                wave = thumbnail?.image
                 let audio = try AVAudioPlayer(contentsOf: url)
                 if audio.prepareToPlay() || asset.mimeType != "audio/ogg" {
                     player = audio
