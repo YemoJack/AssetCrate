@@ -385,10 +385,8 @@ private final class AssetItem: NSCollectionViewItem {
     private let overlayCard = NSView()
     private let overlayTitle = NSTextField(labelWithString: "")
     private let overlayMeta = NSTextField(labelWithString: "")
-    private let overlayDot = NSView()
     private let listName = NSTextField(labelWithString: "")
     private let info = NSTextField(labelWithString: "")
-    private let listDot = NSView()
     private let badgePill = NSView()
     private let badges = NSStackView()
     private var layoutConstraints: [NSLayoutConstraint] = []
@@ -409,7 +407,6 @@ private final class AssetItem: NSCollectionViewItem {
         let loader: ObjectIdentifier
     }
     private var hovered = false
-    private var reviewColor: NSColor = .systemOrange
 
     override func loadView() {
         let content = AssetItemView()
@@ -442,9 +439,6 @@ private final class AssetItem: NSCollectionViewItem {
         overlayMeta.textColor = NSColor.white.withAlphaComponent(0.84)
         overlayMeta.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        overlayDot.wantsLayer = true
-        overlayDot.layer?.cornerRadius = 3
-
         listName.lineBreakMode = .byTruncatingTail
         listName.font = .systemFont(ofSize: 12.5, weight: .medium)
         listName.textColor = .labelColor
@@ -453,9 +447,6 @@ private final class AssetItem: NSCollectionViewItem {
         info.textColor = .secondaryLabelColor
         info.lineBreakMode = .byTruncatingTail
 
-        listDot.wantsLayer = true
-        listDot.layer?.cornerRadius = 3.5
-
         badgePill.wantsLayer = true
         badgePill.layer?.cornerRadius = 6
 
@@ -463,7 +454,7 @@ private final class AssetItem: NSCollectionViewItem {
         badges.spacing = 4
         badges.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        for child in [stage, listName, info, listDot] {
+        for child in [stage, listName, info] {
             child.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(child)
         }
@@ -471,7 +462,7 @@ private final class AssetItem: NSCollectionViewItem {
             child.translatesAutoresizingMaskIntoConstraints = false
             stage.addSubview(child)
         }
-        for child in [overlayTitle, overlayMeta, overlayDot] {
+        for child in [overlayTitle, overlayMeta] {
             child.translatesAutoresizingMaskIntoConstraints = false
             overlayCard.addSubview(child)
         }
@@ -479,10 +470,6 @@ private final class AssetItem: NSCollectionViewItem {
         badgePill.addSubview(badges)
 
         NSLayoutConstraint.activate([
-            listDot.widthAnchor.constraint(equalToConstant: 7),
-            listDot.heightAnchor.constraint(equalToConstant: 7),
-            overlayDot.widthAnchor.constraint(equalToConstant: 6),
-            overlayDot.heightAnchor.constraint(equalToConstant: 6),
             badges.topAnchor.constraint(equalTo: badgePill.topAnchor, constant: 3),
             badges.bottomAnchor.constraint(equalTo: badgePill.bottomAnchor, constant: -3),
             badges.leadingAnchor.constraint(equalTo: badgePill.leadingAnchor, constant: 5),
@@ -494,9 +481,7 @@ private final class AssetItem: NSCollectionViewItem {
             overlayCard.trailingAnchor.constraint(lessThanOrEqualTo: stage.trailingAnchor, constant: -8),
             overlayTitle.topAnchor.constraint(equalTo: overlayCard.topAnchor, constant: 5),
             overlayTitle.leadingAnchor.constraint(equalTo: overlayCard.leadingAnchor, constant: 8),
-            overlayTitle.trailingAnchor.constraint(equalTo: overlayDot.leadingAnchor, constant: -6),
-            overlayDot.centerYAnchor.constraint(equalTo: overlayTitle.centerYAnchor),
-            overlayDot.trailingAnchor.constraint(equalTo: overlayCard.trailingAnchor, constant: -8),
+            overlayTitle.trailingAnchor.constraint(equalTo: overlayCard.trailingAnchor, constant: -8),
             overlayMeta.topAnchor.constraint(equalTo: overlayTitle.bottomAnchor, constant: 1),
             overlayMeta.leadingAnchor.constraint(equalTo: overlayCard.leadingAnchor, constant: 8),
             overlayMeta.trailingAnchor.constraint(equalTo: overlayCard.trailingAnchor, constant: -8),
@@ -549,10 +534,6 @@ private final class AssetItem: NSCollectionViewItem {
             if asset.favorite { addBadge("star.fill", "已收藏", .systemYellow) }
             if count > 1 { addBadge("square.stack", "属于 \(count) 个项目", .labelColor.withAlphaComponent(0.75)) }
         }
-        let review = AssetReview(rawValue: asset.reviewStatus) ?? .inbox
-        reviewColor = review == .approved ? .systemGreen : review == .archived ? .systemGray : .systemOrange
-        overlayDot.toolTip = review.label
-        listDot.toolTip = review.label
         refreshAppearance()
         let source = ImageSource(thumbnail: .init(asset), loader: next.loader)
         guard source != imageSource else { return }
@@ -603,8 +584,6 @@ private final class AssetItem: NSCollectionViewItem {
     private func refreshAppearance() {
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            overlayDot.layer?.backgroundColor = reviewColor.cgColor
-            listDot.layer?.backgroundColor = reviewColor.cgColor
             overlayCard.layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.72).cgColor
             badgePill.layer?.backgroundColor = (isDark ? NSColor(white: 0.14, alpha: 0.85) : NSColor(white: 1.0, alpha: 0.88)).cgColor
             let stageFill = isDark ? NSColor(white: 0.14, alpha: 1.0) : NSColor(white: 0.965, alpha: 1.0)
@@ -643,7 +622,6 @@ private final class AssetItem: NSCollectionViewItem {
         if mode == .grid {
             listName.isHidden = true
             info.isHidden = true
-            listDot.isHidden = true
             layoutConstraints = [
                 stage.topAnchor.constraint(equalTo: view.topAnchor),
                 stage.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -657,7 +635,6 @@ private final class AssetItem: NSCollectionViewItem {
         } else {
             listName.isHidden = false
             info.isHidden = false
-            listDot.isHidden = false
             layoutConstraints = [
                 stage.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
                 stage.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
@@ -671,10 +648,8 @@ private final class AssetItem: NSCollectionViewItem {
                 listName.centerYAnchor.constraint(equalTo: view.centerYAnchor),
                 listName.trailingAnchor.constraint(lessThanOrEqualTo: info.leadingAnchor, constant: -14),
                 info.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.52),
-                info.trailingAnchor.constraint(equalTo: listDot.leadingAnchor, constant: -12),
+                info.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
                 info.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-                listDot.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-                listDot.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
             ]
         }
         NSLayoutConstraint.activate(layoutConstraints)

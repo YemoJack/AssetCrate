@@ -54,9 +54,7 @@ extension LibraryStore {
               !overlaps(projectRoot, profile.appendingPathComponent("thumbnails")),
               !overlaps(projectRoot, library.indexURL) else { throw MutationError.unsafeDirectory }
         let scope: LibraryScope = request.categoryId.map { .category(project.id, $0) } ?? .project(project.id)
-        let candidates = library.matching(scope, query: "").filter {
-            $0.reviewStatus == AssetReview.approved.rawValue
-        }.sorted { $0.id < $1.id }
+        let candidates = library.matching(scope, query: "").sorted { $0.id < $1.id }
         let assignments = Dictionary(uniqueKeysWithValues: library.memberships.filter { $0.projectID == project.id }
             .map { ($0.assetID, $0) })
 

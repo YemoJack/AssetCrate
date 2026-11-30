@@ -251,7 +251,7 @@ test('binds the HTTP API to loopback and requires a token for every route', asyn
 test('MCP and HTTP writes respect the native process lock and require an approved batch', { timeout: 10_000 }, async t => {
   const helper = process.env.ASSETCRATE_LIBRARY_CLI;
   if (!helper) return t.skip('Set ASSETCRATE_LIBRARY_CLI to a built macOS library helper.');
-  const { index, profile } = createLibrary(t);
+  const { db, index, profile } = createLibrary(t);
   const client = new Client({ name: 'assetcrate-writer-test', version: '1.0.0' });
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -285,9 +285,13 @@ test('MCP and HTTP writes respect the native process lock and require an approve
 
   const destination = join(profile, 'game assets');
   mkdirSync(destination);
+  const cave = join(profile, 'cave.png');
+  writeFileSync(cave, 'inbox asset');
+  db.prepare("UPDATE assets SET file_path = ? WHERE id = 'cave'").run(cave);
   const sync = await call('sync_project_assets', { projectId: 'game', destination, manifest: 'json' });
   assert.ok(!sync.isError, JSON.stringify(sync.content));
-  assert.equal(sync.structuredContent.copied, 1);
+  assert.equal(sync.structuredContent.copied, 2);
+  assert.deepEqual(sync.structuredContent.resources.map(asset => asset.assetId).sort(), ['cave', 'forest']);
   assert.equal(sync.structuredContent.manifestPath, 'Game/assetcrate-assets.json');
 
   const api = startHttpApi(openLibrary(index), { port: 0, token: 'integration-test-token' });

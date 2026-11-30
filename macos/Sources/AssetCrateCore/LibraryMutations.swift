@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GRDB
 
@@ -53,6 +54,18 @@ enum MutationError: LocalizedError {
         case .noExport: return "当前范围没有可导出的素材。"
         case .unsafeDirectory: return "目标目录已被文件或链接占用。"
         case .invalidArchivedProject: return "该项目已恢复或不存在。"
+        }
+    }
+}
+
+private enum AssetRenameError: LocalizedError {
+    case invalidName, nameInUse, rollbackFailed(URL)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidName: return "请输入有效的文件名。请避免路径符号、控制字符、开头或结尾的句点。"
+        case .nameInUse: return "目标位置已有同名文件，请换一个名称。"
+        case .rollbackFailed(let url): return "无法还原文件名。请检查文件是否仍在 \(url.path)。"
         }
     }
 }
@@ -178,6 +191,57 @@ extension LibraryStore {
                         try db.execute(sql: "UPDATE assets SET \(column) = ? WHERE id = ?", arguments: [value, id.databaseValue])
                     }
                 }
+            }
+        }
+    }
+
+    public static func renameAsset(_ id: String, to stem: String, in location: URL) throws {
+        try withWritableIndex(location) { index, queue in
+            var moved: (from: URL, to: URL, identity: String)?
+            do {
+                try queue.write { db in
+                    guard let row = try Row.fetchOne(db, sql: "SELECT * FROM assets WHERE id = ?", arguments: [id]) else {
+                        throw MutationError.invalidAssets
+                    }
+                    let asset = LibraryAsset(row: row)
+                    let ext = (asset.path as NSString).pathExtension
+                    let base = stem.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+                    let name = ext.isEmpty ? base : base + "." + ext
+                    guard !base.isEmpty, !base.hasPrefix("."), !base.hasSuffix("."),
+                          name.utf8.count <= 255, filename(name) == name,
+                          base.rangeOfCharacter(from: .controlCharacters) == nil,
+                          name.caseInsensitiveCompare("metadata.json") != .orderedSame else { throw AssetRenameError.invalidName }
+
+                    if asset.storageMode == "legacy_external" {
+                        try db.execute(sql: "UPDATE assets SET name = ? WHERE id = ?", arguments: [name, id])
+                        return
+                    }
+                    guard asset.storageMode == "managed" else { throw MutationError.invalidAssets }
+                    let profile = index.deletingLastPathComponent()
+                    let (_, assets) = try vaultLocation(db: db, profile: profile)
+                    guard let original = resolveOriginal(id: id, path: asset.path, managed: true, identity: nil, assets: assets),
+                          let state = try statIfPresent(original), isType(state, S_IFREG) else { throw CocoaError(.fileNoSuchFile) }
+                    let target = original.deletingLastPathComponent().appendingPathComponent(name)
+                    if target.path != original.path {
+                        guard renamex_np(original.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+                            let code = errno
+                            if code == EEXIST { throw AssetRenameError.nameInUse }
+                            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+                        }
+                        moved = (original, target, FileState(state).identity)
+                    }
+                    let updatedPath = moved?.to.path ?? original.path
+                    try db.execute(sql: "UPDATE assets SET name = ?, file_path = ? WHERE id = ?", arguments: [name, updatedPath, id])
+                }
+            } catch {
+                if let moved {
+                    guard let info = try? statIfPresent(moved.to), isType(info, S_IFREG),
+                          FileState(info).identity == moved.identity,
+                          renamex_np(moved.to.path, moved.from.path, UInt32(RENAME_EXCL)) == 0 else {
+                        throw AssetRenameError.rollbackFailed(moved.to)
+                    }
+                }
+                throw error
             }
         }
     }

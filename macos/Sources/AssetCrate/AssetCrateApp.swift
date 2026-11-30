@@ -73,7 +73,7 @@ struct AssetCrateApp: App {
 }
 
 enum AssetFileAction: Int, CaseIterable {
-    case copyFile, copyPath, reveal, export, openDefault
+    case copyFile, copyPath, reveal, export, openDefault, rename
 
     var title: String {
         switch self {
@@ -82,6 +82,7 @@ enum AssetFileAction: Int, CaseIterable {
         case .reveal: "在 Finder 中显示"
         case .export: "导出…"
         case .openDefault: "用默认应用打开"
+        case .rename: "重命名…"
         }
     }
 }
@@ -93,6 +94,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var loading = false
     @Published var feedback: Feedback?
     @Published var settingsFeedback: Feedback?
+    @Published var assetToRename: LibraryAsset?
     @Published var scope: LibraryScope = .all
     @Published var query = ""
     @Published var selection: Set<String> = []
@@ -386,10 +388,22 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func syncApprovedAssets(_ scope: LibraryScope) {
-        guard !loading, let project = scope.projectID else { return }
+    func syncProjectAssets(_ scope: LibraryScope) {
+        guard !loading else { return }
+        let project: String
+        let category: String?
+        switch scope {
+        case .project(let id):
+            project = id
+            category = nil
+        case .category(let id, let categoryID):
+            project = id
+            category = categoryID
+        default:
+            return
+        }
         let panel = NSOpenPanel()
-        panel.message = "选择工程中的目标素材文件夹。将同步该范围内已采纳的素材。"
+        panel.message = "选择工程中的目标素材文件夹。将同步该范围内的全部素材。"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
@@ -400,8 +414,6 @@ final class Workspace: ObservableObject {
         panel.accessoryView = manifest
         panel.isAccessoryViewDisclosed = true
         guard panel.runModal() == .OK, let destination = panel.url else { return }
-        let category: String?
-        if case .category(_, let id) = scope { category = id } else { category = nil }
         let format = manifest.indexOfSelectedItem > 0 ? formats[manifest.indexOfSelectedItem - 1] : nil
         let request = ProjectSyncRequest(projectId: project, categoryId: category, destination: destination.path, manifest: format)
         perform("无法同步素材", reload: false) { index in
@@ -506,6 +518,8 @@ final class Workspace: ObservableObject {
 
     func performFileAction(_ action: AssetFileAction, for asset: LibraryAsset) {
         switch action {
+        case .rename:
+            if !loading { assetToRename = asset }
         case .openDefault:
             openWithDefaultApp(asset)
         case .export:
@@ -527,6 +541,19 @@ final class Workspace: ObservableObject {
                 feedback = Feedback(title: "无法复制", message: "无法将 \(asset.name) 写入剪贴板。")
             }
         }
+    }
+
+    func renameAsset(_ asset: LibraryAsset, to name: String) async throws {
+        guard !loading else { throw CocoaError(.fileLocking, userInfo: [NSLocalizedDescriptionKey: "素材库正在使用，请稍后重试。"]) }
+        guard let index = snapshot?.indexURL else { throw LibraryError.invalidIndex }
+        loading = true
+        defer { loading = false }
+        await pendingEdits?.value
+        let result = try await Task.detached(priority: .userInitiated) {
+            try LibraryStore.renameAsset(asset.id, to: name, in: index)
+            return try LibraryStore.open(index)
+        }.value
+        applySnapshot(result)
     }
 
     func openFile(_ asset: LibraryAsset, in snapshot: LibrarySnapshot, using strategy: AssetPreviewStrategy) async {

@@ -18,7 +18,6 @@ struct WorkspaceView: View {
     @State private var showsInspector = true
     @State private var showsLibraryActions = false
     @State private var showsLayoutPopover = false
-    @State private var review: AssetReview?
     @State private var format: String?
     @State private var mediaKind: AssetMediaKind?
     @State private var tag: String?
@@ -104,6 +103,11 @@ struct WorkspaceView: View {
                 ProjectEditor(draft: draft, snapshot: snapshot) { workspace.change($0, navigate: true) }
             }
         }
+        .sheet(item: $workspace.assetToRename) { asset in
+            AssetRenameEditor(asset: asset) { name in
+                try await workspace.renameAsset(asset, to: name)
+            }
+        }
         .sheet(item: $assignment) { draft in
             if let snapshot = workspace.snapshot {
                 ProjectAssignment(draft: draft, snapshot: snapshot) { ids, targets in
@@ -117,8 +121,7 @@ struct WorkspaceView: View {
     private func assets(in scope: LibraryScope) -> [LibraryAsset] {
         let matching = workspace.snapshot?.matching(scope, query: workspace.query) ?? []
         return sorting.order(matching.filter { asset in
-            (review == nil || asset.reviewStatus == review?.rawValue)
-                && (format == nil || asset.mimeType == format)
+            (format == nil || asset.mimeType == format)
                 && (mediaKind == nil || asset.mediaKind == mediaKind)
                 && (tag == nil || asset.tags.contains(tag ?? ""))
                 && asset.rating >= rating && (!favoritesOnly || asset.favorite)
@@ -396,7 +399,7 @@ struct WorkspaceView: View {
     // MARK: - 中栏画布 + 单层悬浮胶囊顶栏
 
     private var activeFilterCount: Int {
-        (review != nil ? 1 : 0) + (format != nil ? 1 : 0) + (mediaKind != nil ? 1 : 0) + (tag != nil ? 1 : 0) + (rating > 0 ? 1 : 0) + (favoritesOnly ? 1 : 0)
+        (format != nil ? 1 : 0) + (mediaKind != nil ? 1 : 0) + (tag != nil ? 1 : 0) + (rating > 0 ? 1 : 0) + (favoritesOnly ? 1 : 0)
     }
 
     private var scopeTitle: String {
@@ -662,9 +665,6 @@ struct WorkspaceView: View {
     }
 
     private func scopeOverview(_ assets: [LibraryAsset]) -> some View {
-        let approved = assets.filter { $0.reviewStatus == AssetReview.approved.rawValue }.count
-        let inbox = assets.filter { $0.reviewStatus == AssetReview.inbox.rawValue }.count
-        let archived = assets.filter { $0.reviewStatus == AssetReview.archived.rawValue }.count
         let totalSize = assets.reduce(Int64(0)) { $0 + $1.size }
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -675,19 +675,6 @@ struct WorkspaceView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("审核进度").font(.caption).foregroundStyle(.secondary)
-                    HStack(spacing: 10) {
-                        statPill("已采纳", count: approved, color: .green)
-                        statPill("待筛选", count: inbox, color: .orange)
-                        statPill("已归档", count: archived, color: .secondary)
-                    }
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(pillFill, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(subtleBorder, lineWidth: 1))
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text("快捷操作").font(.caption).foregroundStyle(.secondary)
@@ -705,11 +692,12 @@ struct WorkspaceView: View {
                     .disabled(!workspace.canImport)
 
                     if let projectID = workspace.scope.projectID,
+                       workspace.scope != .uncategorized(projectID),
                        workspace.snapshot?.projects.first(where: { $0.id == projectID })?.archived == false {
                         Button {
-                            workspace.syncApprovedAssets(workspace.scope)
+                            workspace.syncProjectAssets(workspace.scope)
                         } label: {
-                            Label("同步已采纳素材到工程…", systemImage: "arrow.triangle.2.circlepath")
+                            Label("同步素材到工程…", systemImage: "arrow.triangle.2.circlepath")
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 8)
@@ -717,7 +705,7 @@ struct WorkspaceView: View {
                                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(subtleBorder, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
-                        .disabled(workspace.loading || approved == 0)
+                        .disabled(workspace.loading)
                     }
                 }
 
@@ -728,18 +716,6 @@ struct WorkspaceView: View {
             }
             .padding(16)
         }
-    }
-
-    private func statPill(_ label: String, count: Int, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 4) {
-                Circle().fill(color).frame(width: 6, height: 6)
-                Text(label).font(.caption2).foregroundStyle(.secondary)
-            }
-            Text("\(count)")
-                .font(.system(size: 15, weight: .semibold, design: .rounded).monospacedDigit())
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func chromeIconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
@@ -769,10 +745,6 @@ struct WorkspaceView: View {
 
     private var filters: some View {
         Menu {
-            Picker("审核状态", selection: $review) {
-                Text("全部").tag(AssetReview?.none)
-                ForEach(AssetReview.allCases) { review in Text(review.label).tag(Optional(review)) }
-            }
             Picker("素材类型", selection: $mediaKind) {
                 Text("全部").tag(AssetMediaKind?.none)
                 ForEach(AssetMediaKind.allCases, id: \.self) { kind in
@@ -802,7 +774,6 @@ struct WorkspaceView: View {
             if activeFilterCount > 0 {
                 Divider()
                 Button("清除全部筛选") {
-                    review = nil
                     format = nil
                     mediaKind = nil
                     tag = nil
@@ -836,11 +807,6 @@ struct WorkspaceView: View {
                 .font(.caption.weight(.semibold).monospacedDigit())
                 .padding(.horizontal, 4)
             Button("归类") { assignment = AssignmentDraft(assets: ids, target: nil) }
-            Menu("审核") {
-                ForEach(AssetReview.allCases) { status in
-                    Button(status.label) { workspace.edit([.review(status)], ids: ids) }
-                }
-            }
             Button("收藏") { workspace.edit([.favorite(true)], ids: ids) }
             if let project = workspace.scope.projectID,
                workspace.snapshot?.projects.first(where: { $0.id == project })?.archived == false {
@@ -910,7 +876,9 @@ struct WorkspaceView: View {
         }
         Button("导出…") { workspace.export(nil, scope: scope) }
         switch scope {
-        case .project, .category: Button("同步已采纳素材到工程…") { workspace.syncApprovedAssets(scope) }
+        case .project, .category:
+            Button("同步素材到工程…") { workspace.syncProjectAssets(scope) }
+                .disabled(workspace.loading)
         default: EmptyView()
         }
     }

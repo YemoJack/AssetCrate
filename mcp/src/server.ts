@@ -80,7 +80,7 @@ export function createMcpServer(library: Library) {
   }, async ({ batchId }) => result({ batch: await changes.undo(batchId) }));
 
   server.registerTool('sync_project_assets', {
-    description: 'Copy approved project/category assets into an existing local engineering directory, '
+    description: 'Copy all assets in a project or category (including subcategories) into an existing local engineering directory, '
       + 'optionally generating a JSON, TypeScript, or Swift manifest. '
       + 'Existing files with different contents are preserved.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },

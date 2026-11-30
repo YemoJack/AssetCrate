@@ -277,7 +277,7 @@ public enum LibraryStore {
     }
 }
 
-private func resolveOriginal(id: String, path: String, managed: Bool, identity: String?, assets: URL) -> URL? {
+func resolveOriginal(id: String, path: String, managed: Bool, identity: String?, assets: URL) -> URL? {
     guard let url = absoluteFileURL(path), let resolved = canonicalFileURL(url) else { return nil }
     if managed {
         let directory = url.deletingLastPathComponent()

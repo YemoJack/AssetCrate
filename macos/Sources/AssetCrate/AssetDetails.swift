@@ -59,7 +59,6 @@ struct AssetInspector: View {
                 previewCard
                 headerSummary
                 actionRow
-                reviewSection
                 tagsSection
                 membershipsSection
                 notesSection
@@ -139,11 +138,27 @@ struct AssetInspector: View {
 
     private var headerSummary: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(asset.name)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .textSelection(.enabled)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(asset.name)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+                Button {
+                    workspace.performFileAction(.rename, for: asset)
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("重命名素材")
+                .help("重命名素材")
+                .disabled(workspace.loading)
+            }
             Text(specLine)
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
@@ -240,23 +255,6 @@ struct AssetInspector: View {
                     .accessibilityLabel("更多文件操作")
                 }
             }
-        }
-    }
-
-    private var reviewSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            sectionTitle("审核状态")
-            Picker("审核状态", selection: Binding(
-                get: { AssetReview(rawValue: asset.reviewStatus) ?? .inbox },
-                set: { edit(.review($0)) }
-            )) {
-                ForEach(AssetReview.allCases) { review in
-                    Text(review.label).tag(review)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .disabled(workspace.loading)
         }
     }
 
