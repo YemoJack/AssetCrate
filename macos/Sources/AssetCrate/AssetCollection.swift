@@ -47,6 +47,7 @@ struct AssetCollection: NSViewRepresentable {
         collection.onSelectionChanged = { [weak coordinator] in coordinator?.publishSelection() }
         collection.onDelete = { [weak coordinator] in coordinator?.input.onDelete() }
         collection.onRating = { [weak coordinator] in coordinator?.input.onRating($0) }
+        collection.fileMenu = { [weak coordinator] in coordinator?.fileMenu(at: $0) }
         collection.onOpen = { [weak coordinator] path, action in
             guard let coordinator, let asset = coordinator.asset(at: path) else { return }
             coordinator.input.onOpen(asset, action)
@@ -74,7 +75,6 @@ struct AssetCollection: NSViewRepresentable {
             [weak self] collection, path, id in
             guard let self, let asset = self.assetsByID[id] else { return nil }
             let item = collection.makeItem(withIdentifier: Self.identifier, for: path) as! AssetItem
-            item.onFileAction = { [weak self] in self?.input.onFileAction($0, $1) }
             item.configure(asset, mode: self.input.mode, snapshot: self.input.snapshot, loader: self.input.loader)
             return item
         }
@@ -154,6 +154,24 @@ struct AssetCollection: NSViewRepresentable {
             dataSource.itemIdentifier(for: path).flatMap { assetsByID[$0] }
         }
 
+        func fileMenu(at path: IndexPath) -> NSMenu? {
+            guard let asset = asset(at: path) else { return nil }
+            let menu = NSMenu()
+            for action in AssetFileAction.allCases {
+                let item = menu.addItem(withTitle: action.title, action: #selector(performFileAction(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = action.rawValue
+                item.representedObject = asset
+            }
+            return menu
+        }
+
+        @objc private func performFileAction(_ sender: NSMenuItem) {
+            guard let action = AssetFileAction(rawValue: sender.tag),
+                  let asset = sender.representedObject as? LibraryAsset else { return }
+            input.onFileAction(action, asset)
+        }
+
         private func refreshVisibleItems() {
             for case let item as AssetItem in collection.visibleItems() {
                 guard let path = collection.indexPath(for: item), let asset = asset(at: path) else { continue }
@@ -198,6 +216,7 @@ struct AssetCollection: NSViewRepresentable {
 
     final class CollectionView: NSCollectionView {
         var onOpen: ((IndexPath, AssetOpenAction) -> Void)?
+        var fileMenu: ((IndexPath) -> NSMenu?)?
         var onSelectionChanged: (() -> Void)?
         var onDelete: (() -> Void)?
         var onRating: ((Int) -> Void)?
@@ -253,6 +272,12 @@ struct AssetCollection: NSViewRepresentable {
         override func mouseExited(with event: NSEvent) {
             if event.trackingArea === hoverTracking { clearHover() }
             super.mouseExited(with: event)
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            let point = convert(event.locationInWindow, from: nil)
+            guard let path = indexPathForItem(at: point) else { return super.menu(for: event) }
+            return fileMenu?(path)
         }
 
         @objc func previewClickedItem(_ gesture: NSClickGestureRecognizer) {
@@ -355,7 +380,6 @@ struct AssetDragReference: Codable {
 
 @MainActor
 private final class AssetItem: NSCollectionViewItem {
-    var onFileAction: ((AssetFileAction, LibraryAsset) -> Void)?
     private let stage = StageView()
     private let picture = NSImageView()
     private let overlayCard = NSView()
@@ -367,7 +391,6 @@ private final class AssetItem: NSCollectionViewItem {
     private let listDot = NSView()
     private let badgePill = NSView()
     private let badges = NSStackView()
-    private let fileActionsButton = NSButton()
     private var layoutConstraints: [NSLayoutConstraint] = []
     private var loading: Task<Void, Never>?
     private var mode: GridMode?
@@ -440,16 +463,7 @@ private final class AssetItem: NSCollectionViewItem {
         badges.spacing = 4
         badges.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        fileActionsButton.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)
-        fileActionsButton.imagePosition = .imageOnly
-        fileActionsButton.isBordered = false
-        fileActionsButton.target = self
-        fileActionsButton.action = #selector(showFileActions(_:))
-        fileActionsButton.toolTip = "文件操作"
-        fileActionsButton.wantsLayer = true
-        fileActionsButton.layer?.cornerRadius = 6
-
-        for child in [stage, listName, info, listDot, fileActionsButton] {
+        for child in [stage, listName, info, listDot] {
             child.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(child)
         }
@@ -465,9 +479,6 @@ private final class AssetItem: NSCollectionViewItem {
         badgePill.addSubview(badges)
 
         NSLayoutConstraint.activate([
-            fileActionsButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            fileActionsButton.widthAnchor.constraint(equalToConstant: 24),
-            fileActionsButton.heightAnchor.constraint(equalToConstant: 24),
             listDot.widthAnchor.constraint(equalToConstant: 7),
             listDot.heightAnchor.constraint(equalToConstant: 7),
             overlayDot.widthAnchor.constraint(equalToConstant: 6),
@@ -480,7 +491,7 @@ private final class AssetItem: NSCollectionViewItem {
             badgePill.trailingAnchor.constraint(equalTo: stage.trailingAnchor, constant: -8),
             overlayCard.leadingAnchor.constraint(equalTo: stage.leadingAnchor, constant: 8),
             overlayCard.bottomAnchor.constraint(equalTo: stage.bottomAnchor, constant: -8),
-            overlayCard.trailingAnchor.constraint(lessThanOrEqualTo: fileActionsButton.leadingAnchor, constant: -6),
+            overlayCard.trailingAnchor.constraint(lessThanOrEqualTo: stage.trailingAnchor, constant: -8),
             overlayTitle.topAnchor.constraint(equalTo: overlayCard.topAnchor, constant: 5),
             overlayTitle.leadingAnchor.constraint(equalTo: overlayCard.leadingAnchor, constant: 8),
             overlayTitle.trailingAnchor.constraint(equalTo: overlayDot.leadingAnchor, constant: -6),
@@ -492,22 +503,6 @@ private final class AssetItem: NSCollectionViewItem {
             overlayMeta.bottomAnchor.constraint(equalTo: overlayCard.bottomAnchor, constant: -5),
         ])
         refreshAppearance()
-    }
-
-    @objc private func showFileActions(_ sender: NSButton) {
-        let menu = NSMenu()
-        for action in AssetFileAction.allCases {
-            let item = menu.addItem(withTitle: action.title, action: #selector(performFileAction(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = action.rawValue
-        }
-        let bottom = sender.isFlipped ? sender.bounds.maxY : sender.bounds.minY
-        menu.popUp(positioning: nil, at: NSPoint(x: sender.bounds.minX, y: bottom), in: sender)
-    }
-
-    @objc private func performFileAction(_ sender: NSMenuItem) {
-        guard let action = AssetFileAction(rawValue: sender.tag), let asset = configuration?.asset else { return }
-        onFileAction?(action, asset)
     }
 
     override var isSelected: Bool {
@@ -542,7 +537,6 @@ private final class AssetItem: NSCollectionViewItem {
         listName.stringValue = asset.name
         view.setAccessibilityLabel(asset.name)
         view.setAccessibilityIdentifier(asset.name)
-        fileActionsButton.setAccessibilityLabel("文件操作 \(asset.name)")
         let dimensions: String? = [.image, .video].contains(asset.mediaKind) && asset.width > 0 && asset.height > 0 ? "\(asset.width)×\(asset.height)" : nil
         let duration = asset.durationMS.map(assetDuration)
         let size = ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file)
@@ -613,9 +607,6 @@ private final class AssetItem: NSCollectionViewItem {
             listDot.layer?.backgroundColor = reviewColor.cgColor
             overlayCard.layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.72).cgColor
             badgePill.layer?.backgroundColor = (isDark ? NSColor(white: 0.14, alpha: 0.85) : NSColor(white: 1.0, alpha: 0.88)).cgColor
-            fileActionsButton.isHidden = !(isSelected || hovered)
-            fileActionsButton.contentTintColor = .white
-            fileActionsButton.layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.72).cgColor
             let stageFill = isDark ? NSColor(white: 0.14, alpha: 1.0) : NSColor(white: 0.965, alpha: 1.0)
             if mode == .list {
                 overlayCard.isHidden = true
@@ -654,7 +645,6 @@ private final class AssetItem: NSCollectionViewItem {
             info.isHidden = true
             listDot.isHidden = true
             layoutConstraints = [
-                fileActionsButton.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -8),
                 stage.topAnchor.constraint(equalTo: view.topAnchor),
                 stage.leadingAnchor.constraint(equalTo: view.leadingAnchor),
                 stage.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -669,7 +659,6 @@ private final class AssetItem: NSCollectionViewItem {
             info.isHidden = false
             listDot.isHidden = false
             layoutConstraints = [
-                fileActionsButton.centerYAnchor.constraint(equalTo: view.centerYAnchor),
                 stage.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
                 stage.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
                 stage.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
@@ -685,7 +674,7 @@ private final class AssetItem: NSCollectionViewItem {
                 info.trailingAnchor.constraint(equalTo: listDot.leadingAnchor, constant: -12),
                 info.centerYAnchor.constraint(equalTo: view.centerYAnchor),
                 listDot.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-                listDot.trailingAnchor.constraint(equalTo: fileActionsButton.leadingAnchor, constant: -8),
+                listDot.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
             ]
         }
         NSLayoutConstraint.activate(layoutConstraints)
