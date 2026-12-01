@@ -102,6 +102,7 @@ final class Workspace: ObservableObject {
     @Published var feedback: Feedback?
     @Published var settingsFeedback: Feedback?
     @Published var assetToRename: LibraryAsset?
+    @Published var projectSyncDraft: ProjectSyncDraft?
     @Published var scope: LibraryScope = .all
     @Published var query = ""
     @Published var selection: Set<String> = []
@@ -438,40 +439,18 @@ final class Workspace: ObservableObject {
     }
 
     func syncProjectAssets(_ scope: LibraryScope) {
-        guard !loading else { return }
-        let project: String
-        let category: String?
+        guard !loading, let snapshot, let projectID = scope.projectID,
+              let project = snapshot.projects.first(where: { $0.id == projectID }) else { return }
+        let category: LibraryCategory?
         switch scope {
-        case .project(let id):
-            project = id
-            category = nil
-        case .category(let id, let categoryID):
-            project = id
-            category = categoryID
-        default:
-            return
+        case .project: category = nil
+        case .category(_, let id):
+            guard let target = snapshot.categories.first(where: { $0.id == id && $0.projectID == projectID }) else { return }
+            category = target
+        default: return
         }
-        let panel = NSOpenPanel()
-        panel.message = "选择工程中的目标素材文件夹。将同步该范围内的全部素材。"
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        let formats: [ResourceManifestFormat] = [.json, .typescript, .swift]
-        let manifest = NSPopUpButton()
-        manifest.addItems(withTitles: ["不生成资源清单", "JSON 资源清单", "TypeScript 资源清单", "Swift 资源清单"])
-        manifest.sizeToFit()
-        panel.accessoryView = manifest
-        panel.isAccessoryViewDisclosed = true
-        guard panel.runModal() == .OK, let destination = panel.url else { return }
-        let format = manifest.indexOfSelectedItem > 0 ? formats[manifest.indexOfSelectedItem - 1] : nil
-        let request = ProjectSyncRequest(projectId: project, categoryId: category, destination: destination.path, manifest: format)
-        perform("无法同步素材", reload: false) { index in
-            try LibraryStore.syncProject(request, in: index)
-        } completed: { [weak self] result in
-            let summary = "已复制 \(result.copied) 项，复用 \(result.reused) 项，失败 \(result.problems.count) 项。"
-            let detail = ([summary, result.manifestPath].compactMap { $0 } + result.problems.prefix(5)).joined(separator: "\n")
-            self?.feedback = .init(title: "同步结果", message: detail, reveal: destination)
-        }
+        projectSyncDraft = ProjectSyncDraft(index: snapshot.indexURL, projectId: project.id, categoryId: category?.id,
+                                            title: category.map { "\(project.name) / \($0.name)" } ?? project.name)
     }
 
     func relocateVault() {

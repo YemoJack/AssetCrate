@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -293,6 +294,34 @@ test('MCP and HTTP writes respect the native process lock and require an approve
   assert.equal(sync.structuredContent.copied, 2);
   assert.deepEqual(sync.structuredContent.resources.map(asset => asset.assetId).sort(), ['cave', 'forest']);
   assert.equal(sync.structuredContent.manifestPath, 'Game/assetcrate-assets.json');
+
+  const incrementalDestination = join(profile, 'incremental assets');
+  mkdirSync(incrementalDestination);
+  db.prepare("UPDATE assets SET sha256 = ? WHERE id = 'forest'").run(createHash('sha256').update('original image').digest('hex'));
+  const incrementalRequest = { projectId: 'game', destination: incrementalDestination, manifest: 'json' };
+  const preview = await call('sync_project_assets', { ...incrementalRequest, mode: 'preview' });
+  assert.ok(!preview.isError, JSON.stringify(preview.content));
+  assert.deepEqual(preview.structuredContent.entries.map(asset => asset.status), ['added', 'added']);
+  assert.deepEqual(readdirSync(incrementalDestination), []);
+
+  const added = await call('sync_project_assets', { ...incrementalRequest, mode: 'incremental' });
+  assert.ok(!added.isError, JSON.stringify(added.content));
+  assert.equal(added.structuredContent.added, 2, JSON.stringify(added.structuredContent.problems));
+  const paths = Object.fromEntries(added.structuredContent.resources.map(asset => [
+    asset.assetId, join(incrementalDestination, asset.path),
+  ]));
+  writeFileSync(paths.forest, 'engineering edit');
+  writeFileSync(cave, 'new source revision');
+  const checked = await call('sync_project_assets', { ...incrementalRequest, mode: 'preview' });
+  assert.deepEqual(Object.fromEntries(checked.structuredContent.entries.map(asset => [asset.assetId, asset.status])), {
+    cave: 'updated', forest: 'conflict',
+  });
+  const appliedSync = await call('sync_project_assets', { ...incrementalRequest, mode: 'incremental' });
+  assert.ok(!appliedSync.isError, JSON.stringify(appliedSync.content));
+  assert.equal(appliedSync.structuredContent.updated, 1);
+  assert.equal(appliedSync.structuredContent.skipped, 1);
+  assert.equal(readFileSync(paths.cave, 'utf8'), 'new source revision');
+  assert.equal(readFileSync(paths.forest, 'utf8'), 'engineering edit');
 
   const api = startHttpApi(openLibrary(index), { port: 0, token: 'integration-test-token' });
   t.after(() => new Promise((resolve, reject) => api.close(error => error ? reject(error) : resolve())));

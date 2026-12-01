@@ -123,6 +123,9 @@ struct WorkspaceView: View {
                 try await workspace.renameAsset(asset, to: name)
             }
         }
+        .sheet(item: $workspace.projectSyncDraft) { draft in
+            ProjectSyncSheet(draft: draft)
+        }
         .sheet(item: $assignment) { draft in
             if let snapshot = workspace.snapshot {
                 ProjectAssignment(draft: draft, snapshot: snapshot) { ids, targets in

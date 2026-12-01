@@ -2,7 +2,7 @@
 
 AssetCrate 是一款面向开发者的 macOS 素材管理应用。图片、视频、音频、PDF、字体和 3D 模型保存在本机托管库中，可按项目整理、检索和交付到工程目录。
 
-当前版本为 **0.9.3**，已在 macOS 27.2 arm64 上验证日常素材管理和工程交付流程。
+当前版本为 **0.9.4**，已在 macOS 27.2 arm64 上验证日常素材管理和工程交付流程。
 
 ## 桌面工作台
 
@@ -33,7 +33,11 @@ Swift 构建缓存和打包产物位于项目根目录的 `build/`。构建生�
 
 ## 工程同步与灾难恢复
 
-在项目或分类的右键菜单选择「同步素材到工程…」。同步整个项目，或所选分类及其子分类中的全部素材。选择 Unity、Godot、Xcode 或 Web 工程中的目标目录，按需生成 JSON、TypeScript、Swift 资源清单。同步保留项目与分类目录层级，用编号解决同名冲突，并在重复同步时复用字节相同的文件。生成的清单使用相对于所选目标目录的路径。
+在项目或分类的右键菜单选择「同步素材到工程…」。同步整个项目，或所选分类及其子分类中的全部素材。选择 Unity、Godot、Xcode 或 Web 工程中的目标目录，按需生成 JSON、TypeScript、Swift 资源清单。工作台记住每个项目或分类上次使用的目录和清单格式。
+
+预览会列出新增、更新、未变化、冲突和已移出范围的素材。增量同步沿用已交付素材的相对路径。工程文件内容与上次交付一致时可安全更新，与当前素材一致时直接复用。工程里的本地修改和同名异内容文件默认跳过，可在预览中逐项勾选后确认覆盖。已移出范围的文件留在工程中，新清单只收录当前范围内已核验的文件。
+
+「重置该目录同步记录」会用当前项目和分类路径重新规划下次同步。交付记录保存在素材库 SQLite 索引内。从托管目录重建索引后，增量同步按初次规则重新建立记录。
 
 | 位置 | 内容 |
 | --- | --- |
@@ -67,6 +71,8 @@ ASSETCRATE_INDEX = "/absolute/path/to/dev-asset-vault.sqlite"
 ```
 
 先用 `list_projects` 和 `list_categories` 取得 ID，再用 `search_assets` 组合筛选。可叠加媒体大类 `mediaKind`（`image`、`audio`、`model`、`video`、`document`、`font`）、扩展名 `format` 和 `mimeType`。项目分类默认包含子分类，多个标签需要全部匹配。素材结果包含媒体大类及可用的原文件和预览路径，`find_duplicates` 按索引中已有的 SHA-256 分组。用 `sync_project_assets` 将项目或分类范围内的全部素材交付到指定的本地工程目录。
+
+调用 `sync_project_assets` 时可传 `mode: "preview"` 查看差异，或传 `mode: "incremental"` 执行增量同步并默认跳过冲突。省略 `mode` 时沿用原有复制和编号避让行为。签名包内的原生助手也接受相同请求，把 JSON 写入 `assetcrate-library sync <索引路径>` 的标准输入即可。
 
 写入和同步使用签名 App 包内的 `Contents/Helpers/assetcrate-library`，也可用 `ASSETCRATE_LIBRARY_CLI` 指定它的绝对路径。Agent 写入流程如下。
 

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import GRDB
+import SQLite3
 
 public struct LibraryAsset: Identifiable, Equatable, Sendable {
     public let id: String
@@ -189,7 +190,20 @@ public enum LibraryStore {
         var configuration = Configuration()
         configuration.readonly = true
         configuration.busyMode = .timeout(2)
-        return try DatabaseQueue(path: index.path, configuration: configuration)
+        do {
+            return try DatabaseQueue(path: index.path, configuration: configuration)
+        } catch let error as DatabaseError where error.resultCode == .SQLITE_CANTOPEN {
+            // Some WAL indexes need a writable connection to initialize their sidecars after the last writer closes.
+            // This temporary connection opens the existing database and only runs a schema query.
+            var connection: OpaquePointer?
+            let result = sqlite3_open_v2(index.path, &connection, SQLITE_OPEN_READWRITE, nil)
+            defer { if let connection { sqlite3_close(connection) } }
+            guard result == SQLITE_OK, let connection else { throw error }
+            sqlite3_busy_timeout(connection, 2_000)
+            guard sqlite3_exec(connection, "SELECT name FROM sqlite_master LIMIT 1", nil, nil, nil) == SQLITE_OK
+            else { throw error }
+            return try DatabaseQueue(path: index.path, configuration: configuration)
+        }
     }
 
     public static func create(in directory: URL) throws -> URL {

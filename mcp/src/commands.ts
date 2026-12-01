@@ -30,6 +30,7 @@ export const syncInput = z.strictObject({
   categoryId: identifier.optional(),
   destination: z.string().startsWith('/').max(4096),
   manifest: z.enum(['json', 'typescript', 'swift']).optional(),
+  mode: z.enum(['preview', 'incremental']).optional(),
 });
 
 function executable() {

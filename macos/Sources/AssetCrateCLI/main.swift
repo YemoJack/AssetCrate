@@ -29,7 +29,15 @@ func run() async throws {
     case ("apply", 4), ("undo", 4):
         try output(LibraryStore.executeAgentBatch(args[3], undo: args[1] == "undo", in: index))
     case ("sync", 3):
-        try output(LibraryStore.syncProject(readRequest(ProjectSyncRequest.self), in: index))
+        let request = try readRequest(ProjectSyncRequest.self)
+        switch request.mode {
+        case .preview:
+            try output(LibraryStore.previewProjectSync(request, in: index))
+        case .incremental:
+            try output(LibraryStore.syncProjectIncrementally(request, in: index))
+        case nil:
+            try output(LibraryStore.syncProject(request, in: index))
+        }
     case ("mirror", 3):
         try output(LibraryStore.refreshPortableMetadata(in: index))
     case ("rebuild", 4) where args[3].hasPrefix("/"):

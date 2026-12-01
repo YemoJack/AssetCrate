@@ -14,7 +14,7 @@ function result(data: Record<string, unknown>) {
 }
 
 export function createMcpServer(library: Library) {
-  const server = new McpServer({ name: 'assetcrate', version: '0.9.3' });
+  const server = new McpServer({ name: 'assetcrate', version: '0.9.4' });
   const changes = libraryCommands(library);
 
   server.registerTool('search_assets', {
@@ -82,8 +82,9 @@ export function createMcpServer(library: Library) {
   server.registerTool('sync_project_assets', {
     description: 'Copy all assets in a project or category (including subcategories) into an existing local engineering directory, '
       + 'optionally generating a JSON, TypeScript, or Swift manifest. '
-      + 'Existing files with different contents are preserved.',
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      + 'Set mode to preview for a read-only change list, or incremental to update files that still match their last '
+      + 'delivery and skip conflicts. Omitting mode preserves the original copy behavior.',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     inputSchema: syncInput,
   }, async input => result(await changes.sync(input)));
 
