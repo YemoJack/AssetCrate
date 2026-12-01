@@ -548,7 +548,7 @@ struct WorkspaceView: View {
             .frame(height: 34)
 
             if hasFilters {
-                FilterChipsLayout {
+                ChipLayout {
                     if let mediaKind {
                         filterChip("类型 \(mediaKind.label)") { self.mediaKind = nil }
                     }
@@ -790,8 +790,7 @@ struct WorkspaceView: View {
             if let snapshot = workspace.snapshot, let asset = selected {
                 AssetInspector(snapshot: snapshot, asset: asset, loader: workspace.loader, workspace: workspace,
                                onPreview: { openAsset(asset, action: .open) },
-                               onVersionHistory: { versionHistory = VersionHistoryRequest(id: asset.id, index: snapshot.indexURL) },
-                               onAssign: { assignment = AssignmentDraft(assets: [asset.id], target: nil) })
+                               onVersionHistory: { versionHistory = VersionHistoryRequest(id: asset.id, index: snapshot.indexURL) })
                     .id(asset.id)
             } else {
                 scopeOverview(assets)
@@ -1108,7 +1107,7 @@ struct SidebarRowChrome: View {
     }
 }
 
-private struct FilterChipsLayout: Layout {
+struct ChipLayout: Layout {
     private let spacing: CGFloat = 6
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {

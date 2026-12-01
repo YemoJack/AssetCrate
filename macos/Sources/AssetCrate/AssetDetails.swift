@@ -4,22 +4,20 @@ import AssetCrateCore
 import SwiftUI
 
 struct AssetInspector: View {
+    private static let horizontalInset: CGFloat = 16
+
     let snapshot: LibrarySnapshot
     let asset: LibraryAsset
     let loader: ImageLoader
     @ObservedObject var workspace: Workspace
     let onPreview: () -> Void
     let onVersionHistory: () -> Void
-    let onAssign: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(AssetShortcut.orderKey) private var shortcutOrder = ""
     @State private var shortcutsExpanded = false
     @State private var image: ImageLoader.RenderedImage?
     @State private var original: URL?
-    @State private var tagDraft = ""
-    @State private var addingTags = false
-    @FocusState private var tagEntryFocused: Bool
     @State private var notes = ""
     @State private var submittedNotes: String?
     @State private var notesEdited = false
@@ -52,13 +50,6 @@ struct AssetInspector: View {
         return parts.joined(separator: " · ")
     }
 
-    private var tagsToAdd: [String] {
-        var existing = Set(asset.tags)
-        return tagDraft.components(separatedBy: CharacterSet(charactersIn: ",，、").union(.newlines))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && existing.insert($0).inserted }
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -78,8 +69,7 @@ struct AssetInspector: View {
                 ForEach(snapshot.originalBackups.filter { $0.assetID == asset.id }) { backup in
                     originalBackupNotice(backup)
                 }
-                tagsSection
-                membershipsSection
+                AssetOrganization(snapshot: snapshot, asset: asset, leadingInset: Self.horizontalInset, workspace: workspace)
                 notesSection
                 if let generation = asset.generation {
                     generationSection(generation)
@@ -89,7 +79,7 @@ struct AssetInspector: View {
                 }
                 if original != nil { deleteAction }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Self.horizontalInset)
             .padding(.top, 8)
             .padding(.bottom, 20)
         }
@@ -366,165 +356,6 @@ struct AssetInspector: View {
         }
     }
 
-    private var tagsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                sectionTitle("标签")
-                Spacer()
-                Button {
-                    tagDraft = ""
-                    addingTags = true
-                } label: {
-                    Label("添加标签", systemImage: "plus").labelStyle(.iconOnly)
-                        .font(.system(size: 12, weight: .medium))
-                        .frame(width: 30, height: 30)
-                }
-                .buttonStyle(HoverButtonStyle())
-                .help("添加标签")
-                .accessibilityLabel("添加标签")
-                .disabled(workspace.loading)
-                .popover(isPresented: $addingTags, arrowEdge: .trailing) { tagEntry }
-            }
-            if !asset.tags.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(asset.tags, id: \.self) { tag in
-                            HStack(spacing: 4) {
-                                Text(tag)
-                                    .font(.system(size: 11.5))
-                                    .lineLimit(1)
-                                Button {
-                                    edit(.removeTag(tag))
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 24, height: 26)
-                                }
-                                .buttonStyle(HoverButtonStyle())
-                                .accessibilityLabel("移除标签 \(tag)")
-                                .disabled(workspace.loading)
-                            }
-                            .padding(.leading, 8)
-                            .padding(.trailing, 2)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(colorScheme == .dark ? 0.1 : 0.06),
-                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var tagEntry: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            TextField("标签名，多个用逗号分隔", text: $tagDraft)
-                .textFieldStyle(.roundedBorder)
-                .focused($tagEntryFocused)
-                .onSubmit(addTags)
-                .disabled(workspace.loading)
-            HStack {
-                Spacer()
-                Button("取消") { addingTags = false }
-                    .keyboardShortcut(.cancelAction)
-                Button("添加", action: addTags)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(tagsToAdd.isEmpty || workspace.loading)
-            }
-        }
-        .padding(12)
-        .frame(width: 242)
-        .defaultFocus($tagEntryFocused, true)
-    }
-
-    private var membershipsSection: some View {
-        let items = snapshot.memberships.filter { $0.assetID == asset.id }
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                sectionTitle("项目归属")
-                Spacer()
-                Button(action: onAssign) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(HoverButtonStyle())
-                .help("编辑项目归属")
-                .accessibilityLabel("编辑项目归属")
-                .disabled(workspace.loading)
-            }
-            if items.isEmpty {
-                Button(action: onAssign) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "folder.badge.plus")
-                            .font(.system(size: 12))
-                        Text("归属到项目或分类…")
-                            .font(.system(size: 12))
-                    }
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(borderStroke, lineWidth: 1)
-                    )
-                }
-                .buttonStyle(HoverButtonStyle())
-                .disabled(workspace.loading)
-            } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(items, id: \.projectID) { membership in
-                        if let project = snapshot.projects.first(where: { $0.id == membership.projectID }) {
-                            let category = snapshot.categories.first { $0.id == membership.categoryID && $0.projectID == project.id }
-                            let path = category.map(snapshot.categoryPath) ?? "未分类"
-                            HStack(spacing: 6) {
-                                Button {
-                                    workspace.scope = membership.categoryID.map { .category(project.id, $0) }
-                                        ?? .uncategorized(project.id)
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "folder")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
-                                        Text("\(project.name) / \(path)")
-                                            .font(.system(size: 12))
-                                            .lineLimit(1)
-                                    }
-                                    .padding(.horizontal, 6)
-                                    .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
-                                }
-                                .buttonStyle(HoverButtonStyle())
-                                Button {
-                                    workspace.change(.unassign(assets: [asset.id], project: project.id))
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 28, height: 30)
-                                }
-                                .buttonStyle(HoverButtonStyle())
-                                .accessibilityLabel("从 \(project.name) 移除")
-                                .disabled(workspace.loading || project.archived)
-                            }
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 2)
-                            .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(borderStroke, lineWidth: 1)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     private var notesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             sectionTitle("备注")
@@ -629,15 +460,6 @@ struct AssetInspector: View {
     }
 
     private func edit(_ change: AssetChange) { workspace.edit([change], ids: [asset.id]) }
-
-    private func addTags() {
-        let additions = tagsToAdd
-        guard !additions.isEmpty, !workspace.loading else { return }
-        workspace.edit([.addTags(additions)], ids: [asset.id], completed: {
-            addingTags = false
-            tagDraft = ""
-        })
-    }
 
     private func field(_ label: String, _ value: String) -> some View {
         GridRow {
