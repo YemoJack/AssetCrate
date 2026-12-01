@@ -23,6 +23,7 @@ public struct ProjectSyncPreview: Encodable, Sendable {
         public let detail: String?
         public let canOverwrite: Bool
         fileprivate let targetIdentity: String?
+        fileprivate var canReleasePath = false
 
         public var id: String { assetId }
 
@@ -81,6 +82,13 @@ extension LibraryStore {
         try executeIncrementalSync(request, preview: nil, overwriting: [], in: location)
     }
 
+    public static func rememberProjectSyncPreference(_ preview: ProjectSyncPreview, in location: URL) throws {
+        try withIncrementalSync(preview.request, in: location) { context, queue in
+            try context.validate(preview)
+            try queue.write { try SyncHistory.remember(context.request, db: $0) }
+        }
+    }
+
     public static func applyProjectSync(_ preview: ProjectSyncPreview, overwriting assetIDs: Set<String>,
                                         in location: URL) throws -> IncrementalProjectSyncResult {
         guard assetIDs.isSubset(of: Set(preview.entries.lazy.filter(\.canOverwrite).map(\.id))) else {
@@ -97,6 +105,18 @@ extension LibraryStore {
                     DELETE FROM assetcrate_sync_deliveries WHERE project_id = ? AND category_id = ? AND destination = ?
                     """, arguments: SyncHistory.key(context.request))
                 return db.changesCount
+            }
+        }
+    }
+
+    @discardableResult
+    public static func clearRemovedProjectSyncRecords(_ preview: ProjectSyncPreview, in location: URL) throws -> Int {
+        try withIncrementalSync(preview.request, in: location) { context, queue in
+            try context.validate(preview)
+            let active = Set(context.candidates.map(\.id))
+            let reviewed = preview.entries.filter { $0.status == .removed && !active.contains($0.id) }
+            return try queue.write { db in
+                try SyncHistory.remove(reviewed, for: context.request, db: db)
             }
         }
     }
@@ -121,13 +141,21 @@ extension LibraryStore {
     private static func executeIncrementalSync(_ request: ProjectSyncRequest, preview: ProjectSyncPreview?,
                                                 overwriting assetIDs: Set<String>, in location: URL) throws -> IncrementalProjectSyncResult {
         try withIncrementalSync(request, in: location) { context, queue in
-            if let preview, preview.rootIdentity != context.rootIdentity || preview.index != context.library.indexURL {
-                throw ProjectSyncError.changed
-            }
+            if let preview { try context.validate(preview) }
             let history = try queue.read { try SyncHistory.load(for: context.request, db: $0) }
             let plan = try context.plan(using: history)
             let expected = preview.map { Dictionary(uniqueKeysWithValues: $0.entries.map { ($0.id, $0) }) }
-            try queue.write { try SyncHistory.remember(context.request, db: $0) }
+            let released = plan.map(\.entry).filter(\.canReleasePath)
+            try queue.write { db in
+                // Release the old reservation before publishing any file that reuses its path.
+                for entry in released {
+                    try Task.checkCancellation()
+                    if let expected, expected[entry.id] != entry { throw ProjectSyncError.changed }
+                    guard try context.deliveryIsMissing(at: entry.path) else { throw ProjectSyncError.changed }
+                }
+                try SyncHistory.remove(released, for: context.request, db: db)
+                try SyncHistory.remember(context.request, db: db)
+            }
             var result = IncrementalProjectSyncResult()
             var verified: [DeliveredSyncFile] = []
             for candidate in plan {
@@ -244,6 +272,19 @@ private enum SyncHistory {
             """, arguments: key(request) + [resource.assetId, resource.name, resource.path, resource.sha256])
     }
 
+    @discardableResult
+    static func remove(_ entries: [ProjectSyncPreview.Entry], for request: ProjectSyncRequest, db: Database) throws -> Int {
+        var count = 0
+        for entry in entries {
+            try db.execute(sql: """
+                DELETE FROM assetcrate_sync_deliveries
+                WHERE project_id = ? AND category_id = ? AND destination = ? AND asset_id = ? AND path = ? AND sha256 = ?
+                """, arguments: key(request) + [entry.id, entry.path, entry.deliveredSha256])
+            count += db.changesCount
+        }
+        return count
+    }
+
     struct Delivery {
         let name: String
         let path: String
@@ -281,15 +322,38 @@ private struct DeliveredSyncFile {
 }
 
 private extension ProjectSyncContext {
+    func validate(_ preview: ProjectSyncPreview) throws {
+        guard preview.rootIdentity == rootIdentity, preview.index == library.indexURL else {
+            throw ProjectSyncError.changed
+        }
+    }
+
+    func deliveryIsMissing(at path: String) throws -> Bool {
+        let url = try targetURL(for: path, createParent: false)
+        return try statIfPresent(url) == nil
+    }
+
     func plan(using history: [String: SyncHistory.Delivery]) throws -> [SyncCandidate] {
         try checkRoot()
-        var usedPaths = Set(history.values.map { pathKey($0.path) })
+        let active = Set(candidates.map(\.id))
+        var removed: [SyncCandidate] = []
+        var usedPaths: Set<String> = []
+        for (id, record) in history.sorted(by: { $0.key < $1.key }) {
+            try Task.checkCancellation()
+            let inScope = active.contains(id)
+            let missing = !inScope && (try? deliveryIsMissing(at: record.path)) == true
+            if !missing { usedPaths.insert(pathKey(record.path)) }
+            if !inScope {
+                removed.append(.init(entry: .init(assetId: id, name: record.name, path: record.path, status: .removed,
+                                                  sourceSha256: nil, targetSha256: nil, deliveredSha256: record.hash,
+                                                  detail: missing ? "工程文件已不存在，同步时将清理交付记录。" : nil,
+                                                  canOverwrite: false, targetIdentity: nil, canReleasePath: missing)))
+            }
+        }
         var output: [SyncCandidate] = []
-        var active = Set<String>()
 
         for asset in candidates {
             try Task.checkCancellation()
-            active.insert(asset.id)
             let prior = history[asset.id]
             var path = prior?.path ?? ""
             var source: SyncFileContents?
@@ -329,12 +393,7 @@ private extension ProjectSyncContext {
                                                  detail: error.localizedDescription, canOverwrite: false, targetIdentity: nil)))
             }
         }
-        for (id, record) in history.sorted(by: { $0.key < $1.key }) where !active.contains(id) {
-            output.append(.init(entry: .init(assetId: id, name: record.name, path: record.path, status: .removed,
-                                             sourceSha256: nil, targetSha256: nil, deliveredSha256: record.hash,
-                                             detail: nil, canOverwrite: false, targetIdentity: nil)))
-        }
-        return output
+        return output + removed
     }
 
     func targetURL(for path: String, createParent: Bool) throws -> URL {

@@ -196,11 +196,94 @@ final class IncrementalProjectSyncTests: XCTestCase {
         }
     }
 
+    func testMissingRemovedDeliveryReleasesNameInTheSameSync() async throws {
+        let fixture = try await makeFixture()
+        let request = fixture.request(category: fixture.parent)
+        XCTAssertEqual(try LibraryStore.syncProjectIncrementally(request, in: fixture.index).added, 2)
+        try LibraryStore.changeProject(.assign(assets: [fixture.first.id], to: [ProjectPlacement(fixture.project)]), in: fixture.index)
+        let incoming = try makeDirectory("incoming", in: fixture.root)
+        let replacement = try png("hero.png", width: 48, in: incoming)
+        let imported = try await LibraryStore.importFiles([replacement], into: fixture.index,
+                                                          scope: .category(fixture.project, fixture.child))
+        XCTAssertEqual(imported.imported, 1)
+
+        let oldPath = "Game/Art/UI/hero.png"
+        let oldTarget = fixture.destination.appendingPathComponent(oldPath)
+        let occupied = try LibraryStore.previewProjectSync(request, in: fixture.index)
+        let incomingID = try XCTUnwrap(occupied.entries.first { $0.status == .added }?.id)
+        XCTAssertEqual(occupied.entries.first { $0.id == incomingID }?.path, "Game/Art/UI/hero (1).png")
+
+        try FileManager.default.removeItem(at: oldTarget)
+        let missing = try LibraryStore.previewProjectSync(request, in: fixture.index)
+        XCTAssertEqual(missing.entries.first { $0.id == incomingID }?.path, oldPath)
+        XCTAssertEqual(missing.entries.first { $0.id == fixture.first.id }?.status, .removed)
+        try Data("recreated engineering file".utf8).write(to: oldTarget)
+        let stale = try LibraryStore.applyProjectSync(missing, overwriting: [], in: fixture.index)
+        XCTAssertEqual(stale.skipped, 2)
+        XCTAssertEqual(try String(contentsOf: oldTarget, encoding: .utf8), "recreated engineering file")
+        XCTAssertTrue(try LibraryStore.previewProjectSync(request, in: fixture.index).entries.contains { $0.id == fixture.first.id })
+
+        try FileManager.default.removeItem(at: oldTarget)
+        let fresh = try LibraryStore.previewProjectSync(request, in: fixture.index)
+        let applied = try LibraryStore.applyProjectSync(fresh, overwriting: [], in: fixture.index)
+        XCTAssertEqual(applied.removed, 1)
+        XCTAssertEqual(applied.added, 1, applied.problems.joined(separator: "\n"))
+        XCTAssertEqual(try sha256(oldTarget), try sha256(replacement))
+        let repeated = try LibraryStore.previewProjectSync(request, in: fixture.index)
+        XCTAssertEqual(repeated.entries.map(\.status), [.unchanged, .unchanged])
+        XCTAssertEqual(repeated.entries.first { $0.id == incomingID }?.path, oldPath)
+    }
+
+    func testClearingReviewedRemovedDeliveryKeepsFilesAndOtherScopes() async throws {
+        let fixture = try await makeFixture()
+        let request = fixture.request(category: fixture.parent, manifest: .json)
+        let projectRequest = fixture.request()
+        _ = try LibraryStore.syncProjectIncrementally(request, in: fixture.index)
+        _ = try LibraryStore.syncProjectIncrementally(projectRequest, in: fixture.index)
+        let target = fixture.destination.appendingPathComponent("Game/Art/UI/hero.png")
+        let manifest = fixture.destination.appendingPathComponent("Game/Art/assetcrate-assets.json")
+        let oldManifest = try Data(contentsOf: manifest)
+
+        try LibraryStore.changeProject(.assign(assets: [fixture.first.id], to: [ProjectPlacement(fixture.project)]), in: fixture.index)
+        let removed = try LibraryStore.previewProjectSync(request, in: fixture.index)
+        XCTAssertEqual(removed.entries.first { $0.id == fixture.first.id }?.status, .removed)
+        try LibraryStore.changeProject(.assign(assets: [fixture.first.id], to: [ProjectPlacement(fixture.project, fixture.child)]),
+                                       in: fixture.index)
+        XCTAssertEqual(try LibraryStore.clearRemovedProjectSyncRecords(removed, in: fixture.index), 0)
+
+        try LibraryStore.changeProject(.assign(assets: [fixture.first.id], to: [ProjectPlacement(fixture.project)]), in: fixture.index)
+        let fresh = try LibraryStore.previewProjectSync(request, in: fixture.index)
+        XCTAssertEqual(try LibraryStore.clearRemovedProjectSyncRecords(fresh, in: fixture.index), 1)
+        XCTAssertEqual(try sha256(target), fixture.first.contentHash)
+        XCTAssertEqual(try Data(contentsOf: manifest), oldManifest)
+        XCTAssertEqual(try LibraryStore.previewProjectSync(request, in: fixture.index).entries.map(\.id), [fixture.second.id])
+        XCTAssertEqual(try LibraryStore.previewProjectSync(projectRequest, in: fixture.index)
+            .entries.first { $0.id == fixture.first.id }?.path, "Game/Art/UI/hero.png")
+    }
+
+    func testRememberingSuccessfulPreviewWritesOnlyScopedPreferences() async throws {
+        let fixture = try await makeFixture()
+        let request = fixture.request(category: fixture.parent, manifest: .swift)
+        let preview = try LibraryStore.previewProjectSync(request, in: fixture.index)
+        try LibraryStore.rememberProjectSyncPreference(preview, in: fixture.index)
+        let preference = try LibraryStore.projectSyncPreference(projectId: fixture.project, categoryId: fixture.parent, in: fixture.index)
+        XCTAssertEqual(preference?.destination, fixture.destination.path)
+        XCTAssertEqual(preference?.manifest, .swift)
+        XCTAssertNil(try LibraryStore.projectSyncPreference(projectId: fixture.project, categoryId: nil, in: fixture.index))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.destination.path), [])
+        XCTAssertFalse(try LibraryStore.previewProjectSync(request, in: fixture.index).hasDeliveryRecords)
+
+        let noManifest = try LibraryStore.previewProjectSync(fixture.request(category: fixture.parent), in: fixture.index)
+        try LibraryStore.rememberProjectSyncPreference(noManifest, in: fixture.index)
+        XCTAssertNil(try LibraryStore.projectSyncPreference(projectId: fixture.project, categoryId: fixture.parent, in: fixture.index)?.manifest)
+    }
+
     private struct Fixture {
         let root: URL
         let index: URL
         let project: String
         let parent: String
+        let child: String
         let destination: URL
         let first: LibraryAsset
         let second: LibraryAsset
@@ -224,7 +307,7 @@ final class IncrementalProjectSyncTests: XCTestCase {
         let imported = try await LibraryStore.importFiles([first, second], into: index, scope: .category(project, child))
         XCTAssertEqual(imported.imported, 2)
         let assets = try LibraryStore.open(index).assets
-        return Fixture(root: root, index: index, project: project, parent: parent, destination: destination,
+        return Fixture(root: root, index: index, project: project, parent: parent, child: child, destination: destination,
                        first: try XCTUnwrap(assets.first { $0.name == "hero.png" }),
                        second: try XCTUnwrap(assets.first { $0.name == "icon.png" }))
     }

@@ -23,7 +23,7 @@ struct ProjectSyncSheet: View {
     @State private var confirmation: Confirmation?
 
     private enum Confirmation: String, Identifiable {
-        case overwrite, reset
+        case overwrite, clearRemoved, reset
         var id: Self { self }
     }
 
@@ -37,6 +37,17 @@ struct ProjectSyncSheet: View {
         guard let entries = preview?.entries else { return [] }
         let grouped = Dictionary(grouping: entries, by: \.status)
         return [.conflict, .added, .updated, .unchanged, .removed].flatMap { grouped[$0] ?? [] }
+    }
+
+    private func syncLabel(for entries: [ProjectSyncPreview.Entry]) -> String {
+        let added = entries.lazy.filter { $0.status == .added }.count
+        let updated = entries.lazy.filter { $0.status == .updated }.count
+        let changes = [(added, "新增"), (updated, "更新"), (overwritten.count, "覆盖")]
+            .filter { $0.0 > 0 }
+            .map { "\($0.1) \($0.0)" }
+        if !changes.isEmpty { return "同步（\(changes.joined(separator: " · "))）" }
+        if entries.allSatisfy({ $0.status == .unchanged }) { return "确认同步（素材无变化）" }
+        return "同步"
     }
 
     var body: some View {
@@ -66,10 +77,15 @@ struct ProjectSyncSheet: View {
                 }
                 .frame(maxWidth: 230)
                 Spacer()
+                if preview?.entries.contains(where: { $0.status == .removed }) == true {
+                    Button("清理已移出记录…") { confirmation = .clearRemoved }
+                }
                 if preview?.hasDeliveryRecords == true {
                     Button("重置该目录同步记录…") { confirmation = .reset }
                 }
-                Button("刷新预览", action: refresh).disabled(request == nil)
+                if result == nil {
+                    Button("刷新预览") { refresh() }.disabled(request == nil)
+                }
             }
             .disabled(busy)
 
@@ -79,7 +95,18 @@ struct ProjectSyncSheet: View {
                     .textSelection(.enabled)
             }
             if let preview {
-                previewSummary(preview.entries)
+                HStack {
+                    previewSummary(preview.entries)
+                    Spacer()
+                    let eligible = Set(preview.entries.lazy.filter(\.canOverwrite).map(\.id))
+                    if eligible.count >= 2 {
+                        let allSelected = overwritten == eligible
+                        Button(allSelected ? "取消全部覆盖" : "勾选全部可覆盖项") {
+                            overwritten = allSelected ? [] : eligible
+                        }
+                        .disabled(busy)
+                    }
+                }
                 List(displayedEntries) { entry in entryRow(entry, root: preview.request.destination) }
             } else if let result {
                 resultView(result)
@@ -95,13 +122,14 @@ struct ProjectSyncSheet: View {
             HStack {
                 if let destination, result != nil {
                     Button("在 Finder 中显示") { NSWorkspace.shared.open(URL(fileURLWithPath: destination)) }
+                    Button("重新预览") { refresh() }.disabled(busy)
                 }
                 Spacer()
                 Button(result == nil ? "关闭" : "完成") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .disabled(busy)
                 if result == nil {
-                    Button(overwritten.isEmpty ? "同步" : "同步并覆盖 \(overwritten.count) 项…") {
+                    Button(preview.map { syncLabel(for: $0.entries) } ?? "同步") {
                         if overwritten.isEmpty { apply() } else { confirmation = .overwrite }
                     }
                     .keyboardShortcut(.defaultAction)
@@ -119,6 +147,11 @@ struct ProjectSyncSheet: View {
                 Alert(title: Text("覆盖 \(overwritten.count) 个工程文件？"),
                       message: Text("将用库内原件替换预览中勾选的目标文件。"),
                       primaryButton: .destructive(Text("同步并覆盖"), action: apply),
+                      secondaryButton: .cancel())
+            case .clearRemoved:
+                Alert(title: Text("清理已移出范围的同步记录？"),
+                      message: Text("工程文件和资源清单会保留。之后若有素材使用这些路径，将按初次同步的规则校验。"),
+                      primaryButton: .destructive(Text("清理记录"), action: clearRemoved),
                       secondaryButton: .cancel())
             case .reset:
                 Alert(title: Text("重置该目录同步记录？"),
@@ -201,19 +234,28 @@ struct ProjectSyncSheet: View {
             guard let preference else { return }
             destination = preference.destination
             manifest = preference.manifest
-            refresh()
+            refresh(remember: false)
         })
     }
 
-    private func refresh() {
+    private func refresh(remember: Bool = true) {
         guard let request, !busy else { return }
         preview = nil
         result = nil
         overwritten.removeAll()
         let index = draft.index
-        run({ try LibraryStore.previewProjectSync(request, in: index) }, onSuccess: {
-            preview = $0
-            destination = $0.request.destination
+        run({
+            let checked = try LibraryStore.previewProjectSync(request, in: index)
+            do {
+                if remember { try LibraryStore.rememberProjectSyncPreference(checked, in: index) }
+                return (checked, nil as String?)
+            } catch {
+                return (checked, "暂时无法保存同步设置。\(error.localizedDescription)")
+            }
+        }, onSuccess: { checked, warning in
+            preview = checked
+            destination = checked.request.destination
+            message = warning
         })
     }
 
@@ -232,6 +274,12 @@ struct ProjectSyncSheet: View {
         guard let request else { return }
         let index = draft.index
         run({ try LibraryStore.resetProjectSync(request, in: index) }, onSuccess: { _ in refresh() })
+    }
+
+    private func clearRemoved() {
+        guard let preview else { return }
+        let index = draft.index
+        run({ try LibraryStore.clearRemovedProjectSyncRecords(preview, in: index) }, onSuccess: { _ in refresh() })
     }
 
     private func run<T: Sendable>(_ operation: @escaping @Sendable () throws -> T, onSuccess: @escaping (T) -> Void) {
