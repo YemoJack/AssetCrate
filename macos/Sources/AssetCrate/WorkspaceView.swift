@@ -320,7 +320,7 @@ struct WorkspaceView: View {
                 SidebarRowChrome(title: "设置", symbol: "gearshape", count: nil,
                                  selected: false, indent: 0, colorScheme: colorScheme)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(HoverButtonStyle(cornerRadius: 8))
             .help("打开设置（⌘,）")
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -506,7 +506,7 @@ struct WorkspaceView: View {
     private func searchControls(resultCount: Int, scopedTotal: Int) -> some View {
         let outline = RoundedRectangle(cornerRadius: 17)
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text(scopeTitle)
                     .font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
@@ -518,21 +518,26 @@ struct WorkspaceView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 28)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HoverButtonStyle())
                 .keyboardShortcut("k")
                 .accessibilityLabel("聚焦素材搜索")
                 TextField("搜索文件名、标签、备注或提示词", text: $workspace.query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .focused($searching)
+                    .padding(.horizontal, 4)
+                    .frame(minHeight: 28)
+                    .modifier(ControlFeedback())
                 if !workspace.query.isEmpty {
                     Button { workspace.query = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 28)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(HoverButtonStyle())
                     .accessibilityLabel("清除搜索")
                 }
                 Rectangle().fill(subtleBorder).frame(width: 1, height: 14)
@@ -562,7 +567,8 @@ struct WorkspaceView: View {
         }
         .frame(maxWidth: 460)
         .background(pillFill, in: outline)
-        .overlay(outline.strokeBorder(subtleBorder, lineWidth: 1).allowsHitTesting(false))
+        .overlay(outline.strokeBorder(searching ? Color.accentColor.opacity(0.65) : subtleBorder,
+                                      lineWidth: 1).allowsHitTesting(false))
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.04), radius: 4, y: 1)
     }
 
@@ -614,7 +620,7 @@ struct WorkspaceView: View {
                             .frame(width: 34, height: 32)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(HoverButtonStyle(cornerRadius: 12))
                     .help("显示方式与缩略图大小")
                     .popover(isPresented: $showsLayoutPopover, arrowEdge: .bottom) {
                         VStack(alignment: .leading, spacing: 12) {
@@ -726,11 +732,13 @@ struct WorkspaceView: View {
             Image(systemName: "plus")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
+                .frame(width: 34, height: 32)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .frame(width: 34, height: 32)
+        .modifier(ControlFeedback(cornerRadius: 12))
         .disabled(workspace.snapshot == nil || workspace.loading)
         .accessibilityLabel("添加")
         .help("导入素材或新建项目")
@@ -838,10 +846,10 @@ struct WorkspaceView: View {
             Image(systemName: symbol)
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(.secondary)
-                .frame(width: 26, height: 26)
+                .frame(width: 32, height: 32)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HoverButtonStyle(cornerRadius: 8))
         .help(help)
         .accessibilityLabel(help)
     }
@@ -900,12 +908,13 @@ struct WorkspaceView: View {
             Image(systemName: hasFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
                 .font(.system(size: 12.5))
                 .foregroundStyle(hasFilters ? Color.accentColor : .secondary)
-                .frame(width: 26, height: 28)
+                .frame(width: 30, height: 28)
                 .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .modifier(ControlFeedback(cornerRadius: 9))
         .accessibilityLabel("筛选与排序")
         .help("筛选与排序")
     }

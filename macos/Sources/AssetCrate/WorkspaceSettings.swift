@@ -28,8 +28,10 @@ struct WorkspaceSettings: View {
     @ObservedObject var workspace: Workspace
     @Binding var appearance: AppearancePreference
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(AssetShortcut.orderKey) private var shortcutOrder = ""
     @State private var page = Page.library
+    @GestureState private var shortcutDrag: ShortcutDrag?
     @State private var formatKind = AssetMediaKind.image
     @State private var draftExceptions: Set<String> = []
     @State private var projectToDelete: (project: LibraryProject, index: URL)?
@@ -179,49 +181,110 @@ struct WorkspaceSettings: View {
         }
     }
 
+    private struct ShortcutDrag {
+        let shortcut: AssetShortcut
+        let offset: CGFloat
+    }
+
+    private static let shortcutRowHeight: CGFloat = 38
+
     private var shortcutSettings: some View {
         let shortcuts = AssetShortcut.ordered(from: shortcutOrder)
+        let displayed = shortcutDrag.map { reorderedShortcuts(shortcuts, moving: $0.shortcut, distance: $0.offset) } ?? shortcuts
         return VStack(alignment: .leading, spacing: 12) {
-            Text("前 \(AssetShortcut.visibleCount) 个可用按钮常显，其余通过最右侧的「更多」展开。")
+            Text("按住按钮名称并拖动。前 \(AssetShortcut.visibleCount) 个可用按钮常显，其余通过「更多」展开。")
                 .foregroundStyle(.secondary)
             GroupBox {
                 VStack(spacing: 0) {
-                    ForEach(Array(shortcuts.enumerated()), id: \.element) { offset, shortcut in
-                        if offset > 0 { Divider() }
-                        HStack(spacing: 10) {
-                            Label(shortcut.title, systemImage: shortcut.icon)
-                            Spacer()
-                            moveShortcutButton(shortcut, up: true, disabled: offset == 0)
-                            moveShortcutButton(shortcut, up: false, disabled: offset == shortcuts.count - 1)
-                        }
-                        .padding(.vertical, 6)
+                    ForEach(Array(shortcuts.enumerated()), id: \.element) { index, shortcut in
+                        let dragging = shortcutDrag?.shortcut == shortcut
+                        let position = displayed.firstIndex(of: shortcut) ?? index
+                        let offset = CGFloat(position - index) * Self.shortcutRowHeight
+                        shortcutRow(shortcut, index: index, count: shortcuts.count, dragging: dragging)
+                            .offset(y: dragging ? restrainedOffset(from: index, count: shortcuts.count) : offset)
+                            .animation(dragging || reduceMotion ? nil : .easeInOut(duration: 0.16), value: position)
+                            .zIndex(dragging ? 1 : 0)
                     }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
             }
             Button("恢复默认顺序") { shortcutOrder = "" }
-                .disabled(shortcuts == AssetShortcut.allCases)
+                .disabled(shortcuts == AssetShortcut.allCases || shortcutDrag != nil)
         }
     }
 
-    private func moveShortcutButton(_ shortcut: AssetShortcut, up: Bool, disabled: Bool) -> some View {
-        let title = up ? "上移" : "下移"
-        return Button {
-            var shortcuts = AssetShortcut.ordered(from: shortcutOrder)
-            guard let offset = shortcuts.firstIndex(of: shortcut) else { return }
-            let target = offset + (up ? -1 : 1)
-            guard shortcuts.indices.contains(target) else { return }
-            shortcuts.swapAt(offset, target)
-            shortcutOrder = shortcuts.map(\.rawValue).joined(separator: ",")
-        } label: {
-            Image(systemName: up ? "arrow.up" : "arrow.down")
-                .frame(width: 16)
+    private func shortcutRow(_ shortcut: AssetShortcut, index: Int, count: Int, dragging: Bool) -> some View {
+        HStack(spacing: 10) {
+            Label(shortcut.title, systemImage: shortcut.icon)
+            Spacer()
+            Image(systemName: "line.3.horizontal")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
         }
-        .controlSize(.small)
-        .disabled(disabled)
-        .help(title)
-        .accessibilityLabel("\(title)\(shortcut.title)")
-        .accessibilityIdentifier("AssetCrate.Settings.Shortcut.\(shortcut.rawValue).\(up ? "up" : "down")")
+        .padding(.horizontal, 9)
+        .frame(height: Self.shortcutRowHeight)
+        .background {
+            if dragging {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(.regularMaterial)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor.opacity(0.55)))
+                    .shadow(color: .black.opacity(0.16), radius: 5, y: 2)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if index < count - 1, !dragging { Divider() }
+        }
+        .modifier(ControlFeedback())
+        .highPriorityGesture(
+            LongPressGesture(minimumDuration: 0.2)
+                .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+                .updating($shortcutDrag) { phase, state, _ in
+                    switch phase {
+                    case .first(true): state = ShortcutDrag(shortcut: shortcut, offset: 0)
+                    case .second(true, let drag):
+                        state = ShortcutDrag(shortcut: shortcut, offset: drag?.translation.height ?? 0)
+                    default: break
+                    }
+                }
+                .onEnded { phase in
+                    if case .second(true, let drag?) = phase {
+                        moveShortcut(shortcut, distance: drag.translation.height)
+                    }
+                }
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("AssetCrate.Settings.Shortcut.\(shortcut.rawValue)")
+        .accessibilityAction(named: Text("上移")) {
+            moveShortcut(shortcut, distance: -Self.shortcutRowHeight)
+        }
+        .accessibilityAction(named: Text("下移")) {
+            moveShortcut(shortcut, distance: Self.shortcutRowHeight)
+        }
+    }
+
+    private func restrainedOffset(from index: Int, count: Int) -> CGFloat {
+        let offset = shortcutDrag?.offset ?? 0
+        return min(max(offset, -CGFloat(index) * Self.shortcutRowHeight),
+                   CGFloat(count - index - 1) * Self.shortcutRowHeight)
+    }
+
+    private func reorderedShortcuts(_ shortcuts: [AssetShortcut], moving shortcut: AssetShortcut,
+                                    distance: CGFloat) -> [AssetShortcut] {
+        guard let source = shortcuts.firstIndex(of: shortcut) else { return shortcuts }
+        let target = min(max(0, source + Int((distance / Self.shortcutRowHeight).rounded())), shortcuts.count - 1)
+        guard target != source else { return shortcuts }
+        var result = shortcuts
+        result.remove(at: source)
+        result.insert(shortcut, at: target)
+        return result
+    }
+
+    private func moveShortcut(_ shortcut: AssetShortcut, distance: CGFloat) {
+        let shortcuts = AssetShortcut.ordered(from: shortcutOrder)
+        let reordered = reorderedShortcuts(shortcuts, moving: shortcut, distance: distance)
+        guard reordered != shortcuts else { return }
+        shortcutOrder = reordered.map(\.rawValue).joined(separator: ",")
     }
 
     private var aboutPage: some View {

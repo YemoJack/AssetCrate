@@ -419,7 +419,8 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func edit(_ changes: [AssetChange], ids: Set<String>, completed: @escaping () -> Void = {}) {
+    func edit(_ changes: [AssetChange], ids: Set<String>, onFailure: @escaping () -> Void = {},
+              completed: @escaping () -> Void = {}) {
         guard !ids.isEmpty, !loading, let index = snapshot?.indexURL else { return }
         let previousEdit = pendingEdits
         pendingEdits = Task {
@@ -433,6 +434,7 @@ final class Workspace: ObservableObject {
                 completed()
             } catch {
                 feedback = Feedback(title: "无法保存素材", message: error.localizedDescription)
+                onFailure()
             }
         }
     }

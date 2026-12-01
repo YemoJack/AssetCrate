@@ -21,6 +21,9 @@ struct AssetInspector: View {
     @State private var addingTags = false
     @FocusState private var tagEntryFocused: Bool
     @State private var notes = ""
+    @State private var submittedNotes: String?
+    @State private var notesEdited = false
+    @FocusState private var notesFocused: Bool
     @State private var mediaDetail: String?
 
     private var fieldSurface: Color {
@@ -110,8 +113,13 @@ struct AssetInspector: View {
                 image = thumbnail
             }
         }
-        .onAppear { notes = asset.notes }
-        .onChange(of: asset.notes) { notes = asset.notes }
+        .onAppear { if !notesEdited { notes = asset.notes } }
+        .onChange(of: asset.notes) { _, current in
+            if !notesEdited { notes = current }
+        }
+        .onChange(of: notesFocused) { if !notesFocused { saveNotes() } }
+        .onChange(of: workspace.loading) { if !workspace.loading, !notesFocused { saveNotes() } }
+        .onDisappear { saveNotes() }
     }
 
     private struct SourceKey: Hashable {
@@ -185,7 +193,7 @@ struct AssetInspector: View {
                     .strokeBorder(borderStroke, lineWidth: 1)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HoverButtonStyle(cornerRadius: 12))
         .accessibilityLabel(asset.mediaKind == .document ? "打开 \(asset.name)" : "预览 \(asset.name)")
         .help("按设置中的打开方式查看素材")
         .disabled(original == nil)
@@ -206,10 +214,10 @@ struct AssetInspector: View {
                     Image(systemName: "pencil")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 22)
+                        .frame(width: 30, height: 30)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HoverButtonStyle())
                 .accessibilityLabel("重命名素材")
                 .help("重命名素材")
                 .disabled(workspace.loading)
@@ -231,9 +239,10 @@ struct AssetInspector: View {
                     } label: {
                         Image(systemName: score <= asset.rating ? "star.fill" : "star")
                             .font(.system(size: 13))
-                            .foregroundStyle(score <= asset.rating ? Color.accentColor : Color.secondary.opacity(0.55))
+                            .foregroundStyle(score <= asset.rating ? Color.accentColor : Color.secondary.opacity(0.65))
+                            .frame(width: 24, height: 30)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(HoverButtonStyle())
                     .accessibilityLabel("\(score) 星")
                 }
             }
@@ -244,10 +253,10 @@ struct AssetInspector: View {
                 Image(systemName: asset.favorite ? "heart.fill" : "heart")
                     .font(.system(size: 13))
                     .foregroundStyle(asset.favorite ? Color.pink : Color.secondary)
-                    .frame(width: 24, height: 22)
+                    .frame(width: 30, height: 30)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(HoverButtonStyle())
             .help(asset.favorite ? "取消收藏" : "加入收藏")
             .accessibilityLabel(asset.favorite ? "取消收藏" : "收藏")
         }
@@ -281,7 +290,7 @@ struct AssetInspector: View {
                         shortcutLabel(shortcutsExpanded ? "收起" : "更多",
                                       icon: shortcutsExpanded ? "chevron.up" : "chevron.down")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(HoverButtonStyle())
                     .help(shortcutsExpanded ? "收起更多操作" : "展开更多操作")
                     .accessibilityLabel(shortcutsExpanded ? "收起更多操作" : "展开更多操作")
                     .accessibilityIdentifier("AssetCrate.Inspector.MoreShortcuts")
@@ -319,7 +328,7 @@ struct AssetInspector: View {
         } label: {
             shortcutLabel(shortcut.label, icon: shortcut.icon)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HoverButtonStyle())
         .help(shortcut.title)
         .accessibilityLabel(shortcut.title)
         .accessibilityIdentifier("AssetCrate.Inspector.Shortcut.\(shortcut.rawValue)")
@@ -335,7 +344,7 @@ struct AssetInspector: View {
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 42)
+        .frame(height: 46)
         .contentShape(Rectangle())
     }
 
@@ -348,10 +357,11 @@ struct AssetInspector: View {
                 Label(AssetFileAction.delete.title, systemImage: "trash")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.red)
-                    .frame(minHeight: 24)
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: 30)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(HoverButtonStyle())
             .disabled(workspace.loading)
         }
     }
@@ -367,9 +377,9 @@ struct AssetInspector: View {
                 } label: {
                     Label("添加标签", systemImage: "plus").labelStyle(.iconOnly)
                         .font(.system(size: 12, weight: .medium))
-                        .frame(width: 22, height: 20)
+                        .frame(width: 30, height: 30)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HoverButtonStyle())
                 .help("添加标签")
                 .accessibilityLabel("添加标签")
                 .disabled(workspace.loading)
@@ -387,15 +397,17 @@ struct AssetInspector: View {
                                     edit(.removeTag(tag))
                                 } label: {
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 8.5, weight: .bold))
+                                        .font(.system(size: 9, weight: .bold))
                                         .foregroundStyle(.secondary)
+                                        .frame(width: 24, height: 26)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(HoverButtonStyle())
                                 .accessibilityLabel("移除标签 \(tag)")
                                 .disabled(workspace.loading)
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+                            .padding(.leading, 8)
+                            .padding(.trailing, 2)
+                            .padding(.vertical, 2)
                             .background(Color.primary.opacity(colorScheme == .dark ? 0.1 : 0.06),
                                         in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
@@ -436,10 +448,10 @@ struct AssetInspector: View {
                     Image(systemName: "plus")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 30, height: 30)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HoverButtonStyle())
                 .help("编辑项目归属")
                 .accessibilityLabel("编辑项目归属")
                 .disabled(workspace.loading)
@@ -462,7 +474,7 @@ struct AssetInspector: View {
                             .strokeBorder(borderStroke, lineWidth: 1)
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HoverButtonStyle())
                 .disabled(workspace.loading)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
@@ -483,22 +495,24 @@ struct AssetInspector: View {
                                             .font(.system(size: 12))
                                             .lineLimit(1)
                                     }
+                                    .padding(.horizontal, 6)
+                                    .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
                                 }
-                                .buttonStyle(.plain)
-                                Spacer(minLength: 4)
+                                .buttonStyle(HoverButtonStyle())
                                 Button {
                                     workspace.change(.unassign(assets: [asset.id], project: project.id))
                                 } label: {
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 9, weight: .semibold))
+                                        .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(.secondary)
+                                        .frame(width: 28, height: 30)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(HoverButtonStyle())
                                 .accessibilityLabel("从 \(project.name) 移除")
                                 .disabled(workspace.loading || project.archived)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
                             .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -513,29 +527,52 @@ struct AssetInspector: View {
 
     private var notesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                sectionTitle("备注")
-                Spacer()
-                if notes != asset.notes {
-                    Button("保存备注") { edit(.notes(notes)) }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color.accentColor)
-                        .disabled(workspace.loading)
-                }
-            }
-            TextField("添加备注…", text: $notes, axis: .vertical)
+            sectionTitle("备注")
+            TextField("添加备注…", text: Binding(get: { notes }, set: { value in
+                guard notes != value else { return }
+                notes = value
+                notesEdited = true
+            }), axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5))
                 .lineLimit(3...6)
+                .focused($notesFocused)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
-                .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(borderStroke, lineWidth: 1)
-                )
+                .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(notesFocused ? Color.accentColor : borderStroke, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .background {
+                    if notesFocused {
+                        NoteOutsideClick {
+                            notesFocused = false
+                            saveNotes()
+                        }
+                    }
+                }
+                .accessibilityIdentifier("AssetCrate.Inspector.Notes")
                 .disabled(workspace.loading)
+        }
+    }
+
+    private func saveNotes() {
+        guard notesEdited, !workspace.loading, let library = workspace.snapshot, library.indexURL == snapshot.indexURL,
+              let current = library.assets.first(where: { $0.id == asset.id }) else { return }
+        guard notes != (submittedNotes ?? current.notes) else {
+            if submittedNotes == nil { notesEdited = false }
+            return
+        }
+        let value = notes
+        submittedNotes = value
+        workspace.edit([.notes(value)], ids: [asset.id], onFailure: {
+            if submittedNotes == value { submittedNotes = nil }
+        }) {
+            guard submittedNotes == value else { return }
+            submittedNotes = nil
+            if notes == value { notesEdited = false }
         }
     }
 
@@ -596,16 +633,60 @@ struct AssetInspector: View {
     private func addTags() {
         let additions = tagsToAdd
         guard !additions.isEmpty, !workspace.loading else { return }
-        workspace.edit([.addTags(additions)], ids: [asset.id]) {
+        workspace.edit([.addTags(additions)], ids: [asset.id], completed: {
             addingTags = false
             tagDraft = ""
-        }
+        })
     }
 
     private func field(_ label: String, _ value: String) -> some View {
         GridRow {
             Text(label).foregroundStyle(.secondary)
             Text(value).textSelection(.enabled)
+        }
+    }
+}
+
+private struct NoteOutsideClick: NSViewRepresentable {
+    let endEditing: () -> Void
+
+    func makeNSView(context: Context) -> MonitorView { MonitorView() }
+    func updateNSView(_ view: MonitorView, context: Context) { view.endEditing = endEditing }
+
+    final class MonitorView: NSView {
+        var endEditing: (() -> Void)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            NotificationCenter.default.removeObserver(self)
+            guard let window else { return }
+
+            NotificationCenter.default.addObserver(self, selector: #selector(didResignKey),
+                                                   name: NSWindow.didResignKeyNotification, object: window)
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                guard let self, let window = self.window, let eventWindow = event.window else { return event }
+                if eventWindow !== window || !bounds.contains(convert(event.locationInWindow, from: nil)) {
+                    finishEditing()
+                }
+                return event
+            }
+        }
+
+        @objc private func didResignKey() { finishEditing() }
+
+        private func finishEditing() {
+            let action = endEditing
+            window?.makeFirstResponder(nil)
+            action?()
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            NotificationCenter.default.removeObserver(self)
         }
     }
 }
