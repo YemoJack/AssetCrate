@@ -399,9 +399,9 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func change(_ change: ProjectChange, navigate: Bool = false, fromSettings: Bool = false) {
+    func change(_ change: ProjectChange, navigate: Bool = false, fromSettings: Bool = false, onlyIfEmpty: Bool = false) {
         perform("无法保存项目", feedbackAt: fromSettings ? \.settingsFeedback : \.feedback) { index in
-            try LibraryStore.changeProject(change, in: index)
+            try LibraryStore.changeProject(change, in: index, onlyIfEmpty: onlyIfEmpty)
         } completed: { [weak self] destination in
             guard let self else { return }
             if case .archive(let id, true) = change, self.scope.projectID == id {
@@ -763,9 +763,9 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func deleteArchivedProject(_ project: LibraryProject) {
+    func deleteArchivedProject(_ project: LibraryProject, onlyIfEmpty: Bool = false) {
         perform("无法删除归档项目", feedbackAt: \.settingsFeedback) { index in
-            try LibraryStore.deleteArchivedProject(project.id, in: index)
+            try LibraryStore.deleteArchivedProject(project.id, in: index, onlyIfEmpty: onlyIfEmpty)
         } completed: { [weak self] result in
             guard let self, !result.problems.isEmpty else { return }
             let summary = "已移除 \(result.completed) 项独有素材。"

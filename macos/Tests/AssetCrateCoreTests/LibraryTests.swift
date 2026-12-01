@@ -780,6 +780,57 @@ final class LibraryTests: XCTestCase {
         XCTAssertNotNil(library.thumbnailURL(for: linked))
     }
 
+    func testUnconfirmedProjectAndCategoryDeletionRequiresAnEmptyTarget() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let project = try XCTUnwrap(LibraryStore.changeProject(.create(name: "项目", defaults: false), in: index)?.projectID)
+        guard case .category(_, let parent) = try LibraryStore.changeProject(
+            .createCategory(project: project, parent: nil, name: "父分类"), in: index
+        ), case .category(_, let child) = try LibraryStore.changeProject(
+            .createCategory(project: project, parent: parent, name: "子分类"), in: index
+        ) else { return XCTFail("Expected nested categories") }
+
+        let deleteProject = ProjectChange.delete(project: project)
+        let deleteParent = ProjectChange.deleteCategory(project: project, category: parent)
+        XCTAssertThrowsError(try LibraryStore.changeProject(deleteProject, in: index, onlyIfEmpty: true))
+        XCTAssertThrowsError(try LibraryStore.changeProject(deleteParent, in: index, onlyIfEmpty: true))
+        try LibraryStore.changeProject(.deleteCategory(project: project, category: child), in: index, onlyIfEmpty: true)
+
+        let source = root.appendingPathComponent("asset.png")
+        try Self.png.write(to: source)
+        let imported = try await LibraryStore.importFiles([source], into: index, scope: .category(project, parent))
+        XCTAssertEqual(imported.imported, 1)
+        XCTAssertThrowsError(try LibraryStore.changeProject(deleteParent, in: index, onlyIfEmpty: true))
+        let queue = try DatabaseQueue(path: index.path)
+        try await queue.write { db in
+            try db.execute(sql: """
+                INSERT OR IGNORE INTO assetcrate_mirror_dirty SELECT id FROM assets;
+                DROP TRIGGER assetcrate_mirror_membership_UPDATE;
+                CREATE TRIGGER assetcrate_mirror_membership_UPDATE AFTER UPDATE ON project_assets BEGIN
+                    INSERT OR REPLACE INTO assetcrate_mirror_dirty SELECT id FROM assets
+                        WHERE id = NEW.asset_id AND storage_mode = 'managed';
+                END;
+                """)
+        }
+        try queue.close()
+        try LibraryStore.changeProject(deleteParent, in: index)
+        let library = try LibraryStore.open(index)
+        let asset = try XCTUnwrap(library.assets.first)
+        XCTAssertEqual(library.matching(.uncategorized(project), query: "").map(\.id), [asset.id])
+        XCTAssertThrowsError(try LibraryStore.changeProject(deleteProject, in: index, onlyIfEmpty: true))
+
+        try LibraryStore.changeProject(.archive(project: project, archived: true), in: index)
+        XCTAssertThrowsError(try LibraryStore.deleteArchivedProject(project, in: index, onlyIfEmpty: true) { _ in
+            XCTFail("An unconfirmed deletion must not trash any files")
+        })
+        let emptyArchive = try XCTUnwrap(LibraryStore.changeProject(.create(name: "空归档", defaults: false), in: index)?.projectID)
+        try LibraryStore.changeProject(.archive(project: emptyArchive, archived: true), in: index)
+        XCTAssertEqual(try LibraryStore.deleteArchivedProject(emptyArchive, in: index, onlyIfEmpty: true).completed, 0)
+        let emptyProject = try XCTUnwrap(LibraryStore.changeProject(.create(name: "空项目", defaults: false), in: index)?.projectID)
+        XCTAssertEqual(try LibraryStore.changeProject(.delete(project: emptyProject), in: index, onlyIfEmpty: true), .all)
+        XCTAssertEqual(try LibraryStore.open(index).projects.map(\.id), [project])
+    }
+
     func testVaultMoveRollsBackFilesOnSQLiteFailureAndKeepsUnrelatedFiles() async throws {
         let root = try profile()
         let index = try LibraryStore.create(in: root)

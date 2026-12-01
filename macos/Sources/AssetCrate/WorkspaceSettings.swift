@@ -31,7 +31,7 @@ struct WorkspaceSettings: View {
     @State private var page = Page.library
     @State private var formatKind = AssetMediaKind.image
     @State private var draftExceptions: Set<String> = []
-    @State private var projectToDelete: LibraryProject?
+    @State private var projectToDelete: (project: LibraryProject, index: URL)?
 
     private static let formatsByKind = Dictionary(grouping: AssetMedia.formatLabels.sorted {
         $0.value.localizedStandardCompare($1.value) == .orderedAscending
@@ -102,11 +102,14 @@ struct WorkspaceSettings: View {
         .alert("删除归档项目", isPresented: Binding(
             get: { projectToDelete != nil },
             set: { if !$0 { projectToDelete = nil } }
-        ), presenting: projectToDelete) { project in
-            Button("删除项目", role: .destructive) { workspace.deleteArchivedProject(project) }
+        ), presenting: projectToDelete) { deletion in
+            Button("删除项目", role: .destructive) {
+                guard workspace.snapshot?.indexURL == deletion.index else { return }
+                workspace.deleteArchivedProject(deletion.project)
+            }
             Button("取消", role: .cancel) {}
-        } message: { project in
-            Text("将删除「\(project.name)」及其分类，并将只属于该项目的素材原文件移到废纸篓。仍属于其他项目的素材会保留。")
+        } message: { deletion in
+            Text("将删除「\(deletion.project.name)」及其分类，并将只属于该项目的素材原文件移到废纸篓。仍属于其他项目的素材会保留。")
         }
     }
 
@@ -162,7 +165,7 @@ struct WorkspaceSettings: View {
             formatPage(for: formatKind)
         case .archive:
             if let library = workspace.snapshot {
-                archivePage(library.projects.filter(\.archived))
+                archivePage(library)
             } else {
                 Text("未打开素材库").foregroundStyle(.secondary)
             }
@@ -351,12 +354,15 @@ struct WorkspaceSettings: View {
     }
 
     @ViewBuilder
-    private func archivePage(_ projects: [LibraryProject]) -> some View {
+    private func archivePage(_ library: LibrarySnapshot) -> some View {
+        let projects = library.projects.filter(\.archived)
+        let projectsWithContents = Set(library.categories.map(\.projectID)).union(library.memberships.map(\.projectID))
         if projects.isEmpty {
             Text("暂无归档项目").foregroundStyle(.secondary)
         } else {
             LazyVStack(alignment: .leading, spacing: 10) {
                 ForEach(projects) { project in
+                    let hasContents = projectsWithContents.contains(project.id)
                     GroupBox {
                         HStack {
                             Text(project.name).lineLimit(1)
@@ -365,8 +371,14 @@ struct WorkspaceSettings: View {
                                 workspace.change(.archive(project: project.id, archived: false), fromSettings: true)
                             }
                             .accessibilityLabel("恢复归档项目 \(project.name)")
-                            Button("删除…", role: .destructive) { projectToDelete = project }
-                                .accessibilityLabel("删除归档项目 \(project.name)")
+                            Button(hasContents ? "删除…" : "删除", role: .destructive) {
+                                if hasContents {
+                                    projectToDelete = (project, library.indexURL)
+                                } else {
+                                    workspace.deleteArchivedProject(project, onlyIfEmpty: true)
+                                }
+                            }
+                            .accessibilityLabel("删除归档项目 \(project.name)")
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)

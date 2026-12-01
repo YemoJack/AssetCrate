@@ -111,10 +111,17 @@ func preparePortableMetadata(_ db: Database) throws {
         END;
         """)
     for (operation, asset) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
+        let trigger = "assetcrate_mirror_membership_\(operation)"
+        let legacyTrigger = try Int.fetchOne(db, sql: """
+            SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ? AND instr(sql, 'INSERT OR REPLACE') > 0
+            """, arguments: [trigger]) != nil
+        if legacyTrigger { try db.execute(sql: "DROP TRIGGER \(trigger)") }
+        // Foreign-key actions can override INSERT OR REPLACE in a trigger. Handle duplicates with UPSERT.
         try db.execute(sql: """
-            CREATE TRIGGER IF NOT EXISTS assetcrate_mirror_membership_\(operation) AFTER \(operation) ON project_assets BEGIN
-                INSERT OR REPLACE INTO assetcrate_mirror_dirty SELECT id FROM assets
-                    WHERE id = \(asset).asset_id AND storage_mode = 'managed';
+            CREATE TRIGGER IF NOT EXISTS \(trigger) AFTER \(operation) ON project_assets BEGIN
+                INSERT INTO assetcrate_mirror_dirty SELECT id FROM assets
+                    WHERE id = \(asset).asset_id AND storage_mode = 'managed'
+                    ON CONFLICT(asset_id) DO NOTHING;
             END;
             """)
         for table in ["projects", "project_categories"] {

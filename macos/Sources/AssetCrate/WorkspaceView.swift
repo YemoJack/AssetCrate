@@ -14,6 +14,7 @@ struct WorkspaceView: View {
     @State private var scopeNavigation: Task<Void, Never>?
     @State private var canvasSize = CGSize.zero
     @State private var projectDraft: ProjectDraft?
+    @State private var projectDeletion: ProjectDeletion?
     @State private var syncDirectoryRevision = 0
     @State private var assetToLocate: String?
     @State private var assignment: AssignmentDraft?
@@ -38,6 +39,14 @@ struct WorkspaceView: View {
         let asset: LibraryAsset
         let action: AssetOpenAction
         var id: String { asset.id }
+    }
+
+    private struct ProjectDeletion: Identifiable {
+        let id = UUID()
+        let index: URL
+        let name: String
+        let details: String
+        let change: ProjectChange
     }
 
     private var sidebarFill: Color {
@@ -118,6 +127,24 @@ struct WorkspaceView: View {
             if let snapshot = workspace.snapshot {
                 ProjectEditor(draft: draft, snapshot: snapshot) { workspace.change($0, navigate: true) }
             }
+        }
+        .sheet(item: $projectDeletion) { deletion in
+            VStack(alignment: .leading, spacing: 16) {
+                Text("删除「\(deletion.name)」？").font(.headline)
+                Text(deletion.details)
+                HStack {
+                    Spacer()
+                    Button("取消") { projectDeletion = nil }
+                        .keyboardShortcut(.cancelAction)
+                    Button("删除", role: .destructive) {
+                        projectDeletion = nil
+                        guard workspace.snapshot?.indexURL == deletion.index else { return }
+                        workspace.change(deletion.change)
+                    }
+                }
+            }
+            .padding(20)
+            .frame(width: 380)
         }
         .sheet(item: $workspace.assetToRename) { asset in
             AssetRenameEditor(asset: asset) { name in
@@ -383,7 +410,8 @@ struct WorkspaceView: View {
         let categoriesByProject = Dictionary(grouping: snapshot.categories, by: \.projectID)
         let membersByProject = Dictionary(grouping: snapshot.memberships, by: \.projectID)
         return ForEach(projects) { project in
-            let categoriesByParent = Dictionary(grouping: categoriesByProject[project.id] ?? [], by: \.parentID)
+            let projectCategories = categoriesByProject[project.id] ?? []
+            let categoriesByParent = Dictionary(grouping: projectCategories, by: \.parentID)
             let projectMembers = membersByProject[project.id] ?? []
             let uncategorizedCount = projectMembers.filter { $0.categoryID == nil }.count
             let isExpanded = expandedProjects.contains(project.id)
@@ -403,7 +431,7 @@ struct WorkspaceView: View {
                     acceptsDrop: !project.archived,
                     onDrop: { receive($0, into: ProjectPlacement(project.id)) }
                 ) {
-                    projectActions(project, snapshot: snapshot)
+                    projectActions(project, memberCount: projectMembers.count, categoryCount: projectCategories.count)
                 }
                 if isExpanded {
                     NavigationAssetTarget(
@@ -431,7 +459,11 @@ struct WorkspaceView: View {
                         acceptsDrop: !project.archived,
                         onSelect: selectScope,
                         drop: { category, providers in receive(providers, into: ProjectPlacement(project.id, category.id)) },
-                        actions: { category in AnyView(categoryActions(category, archived: project.archived)) }
+                        actions: { category in
+                            let hasChildren = categoriesByParent[category.id]?.isEmpty == false
+                            let hasMembers = projectMembers.contains { $0.categoryID == category.id }
+                            return AnyView(categoryActions(category, archived: project.archived, hasContents: hasChildren || hasMembers))
+                        }
                     )
                 }
             }
@@ -901,7 +933,7 @@ struct WorkspaceView: View {
     }
 
     @ViewBuilder
-    private func projectActions(_ project: LibraryProject, snapshot: LibrarySnapshot) -> some View {
+    private func projectActions(_ project: LibraryProject, memberCount: Int, categoryCount: Int) -> some View {
         Button("重命名项目") { projectDraft = .rename(project) }
         Button(project.archived ? "恢复项目" : "归档项目") {
             workspace.change(.archive(project: project.id, archived: !project.archived))
@@ -909,17 +941,16 @@ struct WorkspaceView: View {
         if !project.archived { Button("新建分类") { projectDraft = .newCategory(project.id, nil) } }
         targetActions(.project(project.id), archived: project.archived)
         Divider()
-        Button("删除项目…", role: .destructive) {
-            let members = snapshot.memberships.filter { $0.projectID == project.id }.count
-            let categories = snapshot.categories.filter { $0.projectID == project.id }.count
-            if confirm("删除「\(project.name)」？", details: "将移除 \(categories) 个分类和 \(members) 项项目归属。素材仍保存在库中。") {
-                workspace.change(.delete(project: project.id), navigate: workspace.scope.projectID == project.id)
-            }
+        let hasContents = memberCount > 0 || categoryCount > 0
+        Button(hasContents ? "删除项目…" : "删除项目", role: .destructive) {
+            requestDeletion(.delete(project: project.id), name: project.name, hasContents: hasContents,
+                            details: "将移除 \(categoryCount) 个分类和 \(memberCount) 项项目归属。素材仍保存在库中。")
         }
+        .disabled(workspace.loading)
     }
 
     @ViewBuilder
-    private func categoryActions(_ category: LibraryCategory, archived: Bool) -> some View {
+    private func categoryActions(_ category: LibraryCategory, archived: Bool, hasContents: Bool) -> some View {
         if !archived {
             Button("编辑分类") { projectDraft = .editCategory(category) }
             Button("新建子分类") { projectDraft = .newCategory(category.projectID, category.id) }
@@ -927,12 +958,12 @@ struct WorkspaceView: View {
         targetActions(.category(category.projectID, category.id), archived: archived)
         if !archived {
             Divider()
-            Button("删除分类…", role: .destructive) {
-                if confirm("删除「\(category.name)」？", details: "子分类也会删除。受影响素材会归到项目内未分类。") {
-                    workspace.change(.deleteCategory(project: category.projectID, category: category.id),
-                                     navigate: workspace.scope == .category(category.projectID, category.id))
-                }
+            Button(hasContents ? "删除分类…" : "删除分类", role: .destructive) {
+                requestDeletion(.deleteCategory(project: category.projectID, category: category.id),
+                                name: category.name, hasContents: hasContents,
+                                details: "子分类也会删除。受影响素材会归到项目内未分类。")
             }
+            .disabled(workspace.loading)
         }
     }
 
@@ -958,13 +989,13 @@ struct WorkspaceView: View {
         }
     }
 
-    private func confirm(_ title: String, details: String) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = details
-        alert.addButton(withTitle: "删除").hasDestructiveAction = true
-        alert.addButton(withTitle: "取消")
-        return alert.runModal() == .alertFirstButtonReturn
+    private func requestDeletion(_ change: ProjectChange, name: String, hasContents: Bool, details: String) {
+        guard !workspace.loading, let index = workspace.snapshot?.indexURL else { return }
+        if hasContents {
+            projectDeletion = ProjectDeletion(index: index, name: name, details: details, change: change)
+        } else {
+            workspace.change(change, onlyIfEmpty: true)
+        }
     }
 }
 

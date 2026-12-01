@@ -42,7 +42,7 @@ public enum AssetChange: Sendable {
 
 enum MutationError: LocalizedError {
     case invalidName, duplicateName, invalidCategory, invalidAssets, invalidRating, noExport, unsafeDirectory
-    case invalidArchivedProject
+    case invalidArchivedProject, deletionRequiresConfirmation
 
     var errorDescription: String? {
         switch self {
@@ -54,6 +54,7 @@ enum MutationError: LocalizedError {
         case .noExport: return "当前范围没有可导出的素材。"
         case .unsafeDirectory: return "目标目录已被文件或链接占用。"
         case .invalidArchivedProject: return "该项目已恢复或不存在。"
+        case .deletionRequiresConfirmation: return "项目或分类已有内容，请重新选择删除并确认。"
         }
     }
 }
@@ -105,7 +106,7 @@ extension LibraryStore {
     }
 
     @discardableResult
-    public static func changeProject(_ change: ProjectChange, in location: URL) throws -> LibraryScope? {
+    public static func changeProject(_ change: ProjectChange, in location: URL, onlyIfEmpty: Bool = false) throws -> LibraryScope? {
         try withWritableIndex(location) { _, queue in
             try queue.write { db in
                 switch change {
@@ -126,6 +127,7 @@ extension LibraryStore {
                     try db.execute(sql: "UPDATE projects SET archived = ? WHERE id = ?", arguments: [archived, id])
                 case let .delete(id):
                     try checkProject(id, active: false, db: db)
+                    if onlyIfEmpty { try checkEmptyForDeletion(project: id, db: db) }
                     try db.execute(sql: "DELETE FROM projects WHERE id = ?", arguments: [id])
                     return .all
                 case let .createCategory(project, parent, name):
@@ -138,6 +140,7 @@ extension LibraryStore {
                 case let .deleteCategory(project, id):
                     try checkProject(project, active: true, db: db)
                     try checkCategory(id, project: project, db: db)
+                    if onlyIfEmpty { try checkEmptyForDeletion(project: project, category: id, db: db) }
                     try db.execute(sql: "DELETE FROM project_categories WHERE id = ?", arguments: [id])
                     return .project(project)
                 case let .assign(ids, destinations):
@@ -310,6 +313,20 @@ func checkCategory(_ id: String, project: String, db: Database) throws {
     guard try db.exists(sql: "SELECT 1 FROM project_categories WHERE id = ? AND project_id = ?", arguments: [id, project]) else {
         throw MutationError.invalidCategory
     }
+}
+
+func checkEmptyForDeletion(project: String, category: String? = nil, db: Database) throws {
+    let hasChildren: Bool
+    let hasMembers: Bool
+    if let category {
+        hasChildren = try db.exists(sql: "SELECT 1 FROM project_categories WHERE parent_id = ?", arguments: [category])
+        hasMembers = try db.exists(sql: "SELECT 1 FROM project_assets WHERE project_id = ? AND category_id = ?",
+                                   arguments: [project, category])
+    } else {
+        hasChildren = try db.exists(sql: "SELECT 1 FROM project_categories WHERE project_id = ?", arguments: [project])
+        hasMembers = try db.exists(sql: "SELECT 1 FROM project_assets WHERE project_id = ?", arguments: [project])
+    }
+    guard !hasChildren, !hasMembers else { throw MutationError.deletionRequiresConfirmation }
 }
 
 func checkAssets(_ ids: Set<String>, db: Database) throws {

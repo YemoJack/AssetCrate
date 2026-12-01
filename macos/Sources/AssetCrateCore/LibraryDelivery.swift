@@ -59,19 +59,20 @@ extension LibraryStore {
         }
     }
 
-    public static func deleteArchivedProject(_ project: String, in location: URL) throws -> DeliveryResult {
-        try deleteArchivedProject(project, in: location) { url in
+    public static func deleteArchivedProject(_ project: String, in location: URL, onlyIfEmpty: Bool = false) throws -> DeliveryResult {
+        try deleteArchivedProject(project, in: location, onlyIfEmpty: onlyIfEmpty) { url in
             try FileManager.default.trashItem(at: url, resultingItemURL: nil)
         }
     }
 
-    static func deleteArchivedProject(_ project: String, in location: URL,
+    static func deleteArchivedProject(_ project: String, in location: URL, onlyIfEmpty: Bool = false,
                                       trash: (URL) throws -> Void) throws -> DeliveryResult {
         try withWritableIndex(location) { index, queue in
             let library = try queue.read { try snapshot(db: $0, index: index) }
             guard library.projects.contains(where: { $0.id == project && $0.archived }) else {
                 throw MutationError.invalidArchivedProject
             }
+            if onlyIfEmpty { try queue.read { try checkEmptyForDeletion(project: project, db: $0) } }
             let exclusive = library.matching(.project(project), query: "").filter { library.projectCountByAsset[$0.id] == 1 }
             let result = deleteAssets(exclusive, library: library, queue: queue, trashLegacyOriginals: true, trash: trash)
             // Keep the project and any failed memberships available for retry.
