@@ -1,0 +1,344 @@
+import Darwin
+import Foundation
+import GRDB
+
+public struct AssetVersion: Codable, Equatable, Identifiable, Sendable {
+    public enum Source: String, Codable, Sendable {
+        case imported, baseline, file, clipboard, reread, external, restored
+    }
+
+    public var id: Int { number }
+    public let number: Int
+    public let objectPath: String
+    public let sha256: String
+    public let size: Int64
+    public let width: Int
+    public let height: Int
+    public let durationMS: Int64?
+    public let source: Source
+    public let createdAt: Int64
+    public let note: String?
+    public let restoredFrom: Int?
+
+    init(number: Int, original: URL, prepared: PreparedFile, source: Source, restoredFrom: Int? = nil) {
+        self.number = number
+        sha256 = prepared.hash
+        objectPath = "objects/\(prepared.hash).\(original.pathExtension.lowercased())"
+        size = prepared.state.size
+        width = prepared.media.width
+        height = prepared.media.height
+        durationMS = prepared.media.durationMS
+        self.source = source
+        createdAt = nowMilliseconds()
+        note = nil
+        self.restoredFrom = restoredFrom
+    }
+
+    init(row: Row) {
+        number = row["version"]
+        objectPath = row["object_path"]
+        sha256 = row["sha256"]
+        size = row["size"]
+        width = row["width"]
+        height = row["height"]
+        durationMS = row["duration_ms"]
+        source = Source(rawValue: row["source"]) ?? .baseline
+        createdAt = row["created_at"]
+        note = row["note"]
+        restoredFrom = row["restored_from"]
+    }
+
+    func insert(for id: String, db: Database) throws {
+        try db.execute(sql: """
+            INSERT INTO asset_versions
+                (asset_id, version, object_path, sha256, size, width, height, duration_ms, source, created_at, note, restored_from)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, arguments: [id, number, objectPath, sha256, size, width, height, durationMS,
+                              source.rawValue, createdAt, note, restoredFrom])
+    }
+
+    func confirm(for id: String, db: Database) throws {
+        try insert(for: id, db: db)
+        try db.execute(sql: "UPDATE assets SET current_version = ? WHERE id = ?", arguments: [number, id])
+    }
+}
+
+public struct AssetVersionHistory: Codable, Equatable, Sendable {
+    var schemaVersion = 1
+    let assetID: String
+    public let current: Int
+    public let versions: [AssetVersion]
+}
+
+enum AssetVersionError: LocalizedError {
+    case baselineRequired, invalidManifest, unavailable(Int), removeCurrent
+
+    var errorDescription: String? {
+        switch self {
+        case .baselineRequired: return "工作文件与原索引不一致，无法建立版本基线。请确认可用内容，再重新读取原件或选择文件更新。"
+        case .invalidManifest: return "版本清单格式无效，请检查托管目录中的 versions/index.json。"
+        case .unavailable(let number): return "v\(number) 的快照缺失、大小不符或 SHA-256 校验失败。"
+        case .removeCurrent: return "请先恢复其他版本，再移除这条记录。"
+        }
+    }
+}
+
+extension LibraryStore {
+    public static func versionHistory(for id: String, in location: URL) throws -> AssetVersionHistory? {
+        let index = try existingIndex(location)
+        return try reader(index).read { db in
+            guard try !OriginalUpdate.needsRecovery(in: db), try !VersionStorage.needsRecovery(in: db)
+            else { throw OriginalUpdateError.recoveryRequired(index) }
+            return try VersionStorage.history(for: id, db: db)
+        }
+    }
+
+    public static func versionPreviewURL(for id: String, version: Int, in location: URL) throws -> URL {
+        let library = try open(location)
+        guard let asset = library.assets.first(where: { $0.id == id && $0.storageMode == "managed" }),
+              let storage = VersionStorage(asset: asset, assets: library.assetsURL),
+              let item = try versionHistory(for: id, in: library.indexURL)?.versions.first(where: { $0.number == version })
+        else { throw AssetVersionError.unavailable(version) }
+        return try storage.verifiedObject(item).url
+    }
+
+    public static func restoreVersion(_ version: Int, for id: String, in location: URL) async throws -> OriginalUpdateResult {
+        let input = try versionPreviewURL(for: id, version: version, in: location)
+        return try await updateOriginal(id, input: input, in: location, sourceKind: .restored, restoredFrom: version,
+                                        trash: trashOriginal)
+    }
+
+    public static func removeVersion(_ version: Int, for id: String, in location: URL) throws {
+        try withWritableIndex(location, mirror: false) { index, queue in
+            try queue.write { db in
+                guard let history = try VersionStorage.history(for: id, db: db) else {
+                    throw AssetVersionError.unavailable(version)
+                }
+                guard version != history.current else { throw AssetVersionError.removeCurrent }
+                try db.execute(sql: "DELETE FROM asset_versions WHERE asset_id = ? AND version = ?", arguments: [id, version])
+            }
+            try VersionStorage.recover(in: queue, index: index)
+        }
+    }
+
+    @discardableResult
+    public static func ensureVersionBaseline(for id: String, in location: URL) async throws -> Bool {
+        let library = try open(location)
+        guard let asset = library.assets.first(where: { $0.id == id && $0.storageMode == "managed" })
+        else { throw MutationError.invalidAssets }
+        guard asset.currentVersion == nil else { return false }
+        guard let original = library.originalURL(for: asset), let state = try originalFileState(original),
+              let expected = asset.contentHash, let mime = mimeType(for: original),
+              try sha256(original) == expected else { throw AssetVersionError.baselineRequired }
+        let prepared = try await prepareFile(original, mime: mime, state: state)
+        guard prepared.hash == expected else { throw AssetVersionError.baselineRequired }
+        return try withWritableIndex(library.indexURL, mirror: false) { index, queue in
+            guard let row = try queue.read({ try Row.fetchOne($0, sql: "SELECT * FROM assets WHERE id = ?", arguments: [id]) })
+            else { throw MutationError.invalidAssets }
+            let latest = LibraryAsset(row: row)
+            guard latest.currentVersion == nil else { return false }
+            guard latest.storageMode == "managed", latest.path == asset.path, latest.contentHash == expected,
+                  let verified = try prepared.state.revalidateSource(original, hash: expected, verifyHash: true)
+            else { throw OriginalUpdateError.changed }
+            let version = AssetVersion(number: 1, original: original, prepared: prepared, source: .baseline)
+            let storage = VersionStorage(original: original)
+            try validatePortableAsset(id, beside: original)
+            try storage.save(version, from: original, state: verified)
+            try queue.write { db in
+                try db.execute(sql: "UPDATE assets SET file_identity = ?, file_modified = ?, file_changed = ?, file_status = 'ok' WHERE id = ?",
+                               arguments: [verified.identity, verified.modification, verified.change, id])
+                try version.confirm(for: id, db: db)
+            }
+            try VersionStorage.recover(in: queue, index: index)
+            return true
+        }
+    }
+}
+
+struct VersionStorage {
+    let original: URL
+    var root: URL { original.deletingLastPathComponent().appendingPathComponent("versions", isDirectory: true) }
+    var manifest: URL { root.appendingPathComponent("index.json") }
+    private var objects: URL { root.appendingPathComponent("objects", isDirectory: true) }
+
+    init(original: URL) { self.original = original }
+
+    init?(asset: LibraryAsset, assets: URL) {
+        guard safeChild(asset.id), let original = absoluteFileURL(asset.path), safeChild(original.lastPathComponent),
+              original.deletingLastPathComponent().path == assets.appendingPathComponent(asset.id).path else { return nil }
+        self.original = original
+    }
+
+    static func createSchema(_ db: Database) throws {
+        try db.execute(sql: """
+            CREATE TABLE IF NOT EXISTS asset_versions (
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE, version INTEGER NOT NULL,
+                object_path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, width INTEGER NOT NULL,
+                height INTEGER NOT NULL, duration_ms INTEGER, source TEXT NOT NULL, created_at INTEGER NOT NULL,
+                note TEXT, restored_from INTEGER, PRIMARY KEY (asset_id, version)
+            );
+            CREATE TABLE IF NOT EXISTS assetcrate_version_dirty (
+                asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE
+            );
+            CREATE TRIGGER IF NOT EXISTS assetcrate_version_added AFTER INSERT ON asset_versions BEGIN
+                INSERT INTO assetcrate_version_dirty VALUES (NEW.asset_id) ON CONFLICT DO NOTHING;
+            END;
+            CREATE TRIGGER IF NOT EXISTS assetcrate_version_removed AFTER DELETE ON asset_versions
+            WHEN EXISTS (SELECT 1 FROM assets WHERE id = OLD.asset_id) BEGIN
+                INSERT INTO assetcrate_version_dirty VALUES (OLD.asset_id) ON CONFLICT DO NOTHING;
+            END;
+            """)
+    }
+
+    static func history(for id: String, db: Database) throws -> AssetVersionHistory? {
+        guard try db.tableExists("asset_versions"),
+              let current = try Int.fetchOne(db, sql: "SELECT current_version FROM assets WHERE id = ?", arguments: [id])
+        else { return nil }
+        let versions = try Row.fetchAll(db, sql: "SELECT * FROM asset_versions WHERE asset_id = ? ORDER BY version",
+                                        arguments: [id]).map(AssetVersion.init)
+        return AssetVersionHistory(assetID: id, current: current, versions: versions)
+    }
+
+    static func needsRecovery(in db: Database) throws -> Bool {
+        try db.tableExists("assetcrate_version_dirty")
+            && Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM assetcrate_version_dirty)") == true
+    }
+
+    static func recover(in queue: DatabaseQueue, index: URL, assetID: String? = nil) throws {
+        let (_, assets) = try queue.read { try LibraryStore.vaultLocation(db: $0, profile: index.deletingLastPathComponent()) }
+        let dirty = try queue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT assets.* FROM assets JOIN assetcrate_version_dirty ON assetcrate_version_dirty.asset_id = assets.id
+                WHERE (? IS NULL OR assets.id = ?) ORDER BY assets.id
+                """, arguments: [assetID, assetID]).map(LibraryAsset.init)
+        }
+        for asset in dirty {
+            guard let storage = VersionStorage(asset: asset, assets: assets),
+                  let history = try queue.read({ try self.history(for: asset.id, db: $0) })
+            else { throw AssetVersionError.invalidManifest }
+            try storage.write(history)
+            try flushPortableAsset(asset.id, in: assets, queue: queue)
+            try storage.prune(keeping: Set(history.versions.map(\.objectPath)))
+            try queue.write { db in
+                try db.execute(sql: "DELETE FROM assetcrate_version_dirty WHERE asset_id = ?", arguments: [asset.id])
+            }
+        }
+    }
+
+    func readHistory(for id: String) throws -> (AssetVersionHistory, FileState)? {
+        guard try statIfPresent(root) != nil else { return nil }
+        try requireDirectory(root, create: false)
+        guard let info = try statIfPresent(manifest) else { return nil }
+        guard isType(info, S_IFREG), info.st_size <= 32 * 1024 * 1024,
+              canonicalFileURL(manifest)?.path == manifest.path else { throw AssetVersionError.invalidManifest }
+        let state = FileState(info)
+        let data = try Data(contentsOf: manifest)
+        let history = try JSONDecoder().decode(AssetVersionHistory.self, from: data)
+        guard try state.matches(manifest), history.schemaVersion == 1, history.assetID == id,
+              history.current > 0, history.versions.last?.number == history.current,
+              history.versions.map(\.number) == Array(Set(history.versions.map(\.number))).sorted(),
+              history.versions.allSatisfy({ valid($0) }) else { throw AssetVersionError.invalidManifest }
+        return (history, state)
+    }
+
+    func verifiedObject(_ version: AssetVersion) throws -> (url: URL, state: FileState) {
+        guard valid(version) else { throw AssetVersionError.invalidManifest }
+        return try verifiedObject(hash: version.sha256, size: version.size, version: version.number)
+    }
+
+    func verifiedObject(hash: String, size: Int64, version: Int) throws -> (url: URL, state: FileState) {
+        let path = "objects/\(hash).\(original.pathExtension.lowercased())"
+        guard isObjectPath(path) else { throw AssetVersionError.invalidManifest }
+        let url = root.appendingPathComponent(path)
+        guard canonicalFileURL(url)?.path == url.path, let info = try statIfPresent(url), isType(info, S_IFREG),
+              info.st_size == size, info.st_mode & 0o222 == 0 else { throw AssetVersionError.unavailable(version) }
+        let state = FileState(info)
+        guard try sha256(url) == hash, try state.matches(url) else { throw AssetVersionError.unavailable(version) }
+        return (url, state)
+    }
+
+    func save(_ version: AssetVersion, from source: URL, state: FileState) throws {
+        guard valid(version) else { throw AssetVersionError.invalidManifest }
+        try requireDirectory(root.deletingLastPathComponent(), create: false)
+        try requireDirectory(root, create: true)
+        try requireDirectory(objects, create: true)
+        let object = root.appendingPathComponent(version.objectPath)
+        if try statIfPresent(object) != nil {
+            _ = try verifiedObject(version)
+            return
+        }
+        let staged = objects.appendingPathComponent(".assetcrate-\(newIdentifier())")
+        defer { try? removeStagedFile(staged) }
+        try cloneOrCopy(source, to: staged)
+        guard chmod(staged.path, 0o444) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard let copied = try originalFileState(staged), copied.size == version.size,
+              try sha256(staged) == version.sha256, try copied.matches(staged),
+              try state.revalidateSource(source, hash: version.sha256) != nil
+        else { throw OriginalUpdateError.changed }
+        guard renamex_np(staged.path, object.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    func write(_ history: AssetVersionHistory) throws {
+        try requireDirectory(root, create: false)
+        if let info = try statIfPresent(manifest), !isType(info, S_IFREG) { throw AssetVersionError.invalidManifest }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        try encoder.encode(history).write(to: manifest, options: .atomic)
+    }
+
+    func prune(keeping paths: Set<String>) throws {
+        guard try statIfPresent(objects) != nil else { return }
+        try requireDirectory(objects, create: false)
+        for url in try FileManager.default.contentsOfDirectory(at: objects, includingPropertiesForKeys: nil) {
+            let name = url.lastPathComponent
+            let isStaged = name.hasPrefix(".assetcrate-") && UUID(uuidString: String(name.dropFirst(".assetcrate-".count))) != nil
+            let objectPath = "objects/\(name)"
+            if isStaged || (isObjectPath(objectPath) && !paths.contains(objectPath)) { try removeStagedFile(url) }
+        }
+    }
+
+    func removeFiles() throws {
+        guard try statIfPresent(root) != nil else { return }
+        try requireDirectory(root, create: false)
+        try prune(keeping: [])
+        try removeStagedFile(manifest)
+        _ = rmdir(objects.path)
+        _ = rmdir(root.path)
+    }
+
+    private func valid(_ version: AssetVersion) -> Bool {
+        version.number > 0 && version.size >= 0 && version.width >= 0 && version.height >= 0
+            && isObjectPath(version.objectPath)
+            && version.objectPath == "objects/\(version.sha256).\(original.pathExtension.lowercased())"
+            && (version.restoredFrom.map { $0 > 0 && $0 < version.number } ?? true)
+    }
+
+    private func isObjectPath(_ path: String) -> Bool {
+        let prefix = "objects/"
+        let suffix = "." + original.pathExtension.lowercased()
+        guard path.hasPrefix(prefix), path.hasSuffix(suffix), path.utf8.count == prefix.utf8.count + 64 + suffix.utf8.count
+        else { return false }
+        return path.dropFirst(prefix.count).dropLast(suffix.count).utf8.allSatisfy {
+            (48...57).contains($0) || (97...102).contains($0)
+        }
+    }
+}
+
+func cloneOrCopy(_ source: URL, to destination: URL) throws {
+    if clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 { return }
+    let code = errno
+    guard code == EXDEV || code == ENOTSUP || code == ENOSYS || code == EINVAL else {
+        throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    }
+    try FileManager.default.copyItem(at: source, to: destination)
+}
+
+func copyWorkingFile(_ source: URL, to destination: URL) throws {
+    try cloneOrCopy(source, to: destination)
+    if let info = try statIfPresent(destination), info.st_mode & 0o200 == 0,
+       chmod(destination.path, (info.st_mode & 0o777) | 0o200) != 0 {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+}

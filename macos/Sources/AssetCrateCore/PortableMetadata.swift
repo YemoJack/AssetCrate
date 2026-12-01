@@ -188,9 +188,9 @@ func flushPortableAsset(_ id: String, in assets: URL, queue: DatabaseQueue) thro
         guard let row = try Row.fetchOne(db, sql: "SELECT * FROM assets WHERE id = ? AND storage_mode = 'managed'", arguments: [id])
         else { return nil }
         let asset = LibraryAsset(row: row)
-        guard safeChild(id), let original = absoluteFileURL(asset.path), canonicalFileURL(original)?.path == original.path,
-              original.deletingLastPathComponent().path == assets.appendingPathComponent(id).path,
-              let info = try statIfPresent(original), isType(info, S_IFREG) else { throw CocoaError(.fileNoSuchFile) }
+        guard let storage = VersionStorage(asset: asset, assets: assets) else { throw CocoaError(.fileNoSuchFile) }
+        let original = storage.original
+        try requireDirectory(original.deletingLastPathComponent(), create: false)
         let memberships = try Row.fetchAll(db, sql: "SELECT * FROM project_assets WHERE asset_id = ? ORDER BY project_id",
                                            arguments: [id]).map {
             PortableMembership(projectId: $0["project_id"], categoryId: $0["category_id"], addedAt: $0["added_at"])
@@ -257,6 +257,7 @@ extension LibraryStore {
         var preparedThumbnails: [URL] = []
         var sources: [(URL, FileState, String)] = []
         var sidecars: [(URL, FileState)] = []
+        var absentOriginals: [URL] = []
         var published = false
         defer {
             try? removeStagedFile(staging)
@@ -268,6 +269,7 @@ extension LibraryStore {
             try createAssetsTable(db)
             try prepareImportSchema(db, vault: vault, assets: assets)
             try prepareProjects(db)
+            try VersionStorage.createSchema(db)
         }
         var result = PortableMetadataResult()
         do {
@@ -290,25 +292,103 @@ extension LibraryStore {
                       AssetReview(rawValue: item.reviewStatus) != nil, (0...5).contains(item.rating)
                 else { throw PortableMetadataError.invalid }
                 let original = dir.appendingPathComponent(item.filename)
-                guard let mime = mimeType(for: original), canonicalFileURL(original)?.path == original.path,
-                      let info = try statIfPresent(original), isType(info, S_IFREG) else { throw CocoaError(.fileNoSuchFile) }
-                let state = FileState(info)
-                let prepared = try await prepareFile(original, mime: mime, state: state)
-                guard item.sha256 == nil || item.sha256 == prepared.hash else { throw ImportError.sourceChanged }
+                guard let mime = mimeType(for: original) else { throw PortableMetadataError.invalid }
+                let state = try originalFileState(original)
+                let storage = VersionStorage(original: original)
+                var checks: [(URL, FileState, String)] = []
+                var history: AssetVersionHistory?
+                var manifestState: FileState?
+                var currentObject: (url: URL, state: FileState)?
+                var verifiedObjects: [String: (url: URL, state: FileState)] = [:]
+                var invalidObjects: Set<String> = []
+                if let (manifest, fileState) = try storage.readHistory(for: id) {
+                    history = manifest
+                    manifestState = fileState
+                    for version in manifest.versions {
+                        if verifiedObjects[version.objectPath] == nil, !invalidObjects.contains(version.objectPath) {
+                            do {
+                                let object = try storage.verifiedObject(version)
+                                checks.append((object.url, object.state, version.sha256))
+                                verifiedObjects[version.objectPath] = object
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch { invalidObjects.insert(version.objectPath) }
+                        }
+                        if let object = verifiedObjects[version.objectPath], object.state.size == version.size {
+                            if version.number == manifest.current { currentObject = object }
+                        } else {
+                            result.problems.append("\(id) · \(AssetVersionError.unavailable(version.number).localizedDescription)")
+                        }
+                    }
+                }
+
+                let current = history?.versions.last
+                let workingHash: String?
+                if let state {
+                    let observedHash = try sha256(original)
+                    guard try state.matches(original) else { throw ImportError.sourceChanged }
+                    workingHash = observedHash
+                    checks.append((original, state, observedHash))
+                } else {
+                    workingHash = nil
+                }
+                let hash: String
+                let derived: PreparedMedia
+                let generation: String
+                if let current {
+                    hash = current.sha256
+                    if let currentObject {
+                        let prepared = try await prepareFile(currentObject.url, mime: mime, state: currentObject.state)
+                        guard prepared.hash == hash else { throw ImportError.sourceChanged }
+                        derived = prepared.media
+                        generation = prepared.generation
+                    } else if workingHash == hash, let state {
+                        let prepared = try await prepareFile(original, mime: mime, state: state)
+                        guard prepared.hash == hash else { throw ImportError.sourceChanged }
+                        derived = prepared.media
+                        generation = prepared.generation
+                    } else {
+                        derived = PreparedMedia(width: current.width, height: current.height, durationMS: current.durationMS)
+                        generation = ""
+                    }
+                    if workingHash != hash { result.problems.append("\(id) · 工作文件有待确认，已保留磁盘内容。") }
+                } else if let indexedHash = item.sha256, indexedHash != workingHash {
+                    hash = indexedHash
+                    derived = PreparedMedia()
+                    generation = ""
+                    result.problems.append("\(id) · 工作文件与旧索引不一致，正等待确认首个版本。")
+                } else {
+                    guard let state, let workingHash else { throw CocoaError(.fileNoSuchFile) }
+                    let prepared = try await prepareFile(original, mime: mime, state: state)
+                    guard prepared.hash == workingHash else { throw ImportError.sourceChanged }
+                    hash = workingHash
+                    derived = prepared.media
+                    generation = prepared.generation
+                }
                 let basename = newIdentifier() + "." + AssetMedia.thumbnailExtension(for: mime)
                 let stagedThumbnail = scratch.appendingPathComponent(basename)
                 var saved = false
                 defer { if !saved { try? removeStagedFile(stagedThumbnail) } }
-                let produced = try AssetMedia.writeThumbnail(prepared.media, to: stagedThumbnail)
+                let produced = try AssetMedia.writeThumbnail(derived, to: stagedThumbnail)
                 let thumbnailPath = produced.isEmpty ? "" : thumbnails.appendingPathComponent(basename).path
+                let rebuiltHistory = history
                 let missing = try await queue.write { db in
-                    try restorePortableAsset(item, original: original, mime: mime, derived: prepared.media,
-                                             thumbnailPath: thumbnailPath, state: state, hash: prepared.hash,
-                                             generation: prepared.generation, db: db)
+                    let missing = try restorePortableAsset(item, original: original, mime: mime, derived: derived,
+                        thumbnailPath: thumbnailPath, state: workingHash == hash ? state : nil,
+                        hash: hash, generation: generation, size: current?.size ?? state?.size ?? 0,
+                        currentVersion: current?.number, db: db)
+                    if let rebuiltHistory {
+                        for version in rebuiltHistory.versions { try version.insert(for: id, db: db) }
+                        // The source manifest is already authoritative and may document unavailable objects.
+                        try db.execute(sql: "DELETE FROM assetcrate_version_dirty WHERE asset_id = ?", arguments: [id])
+                    }
+                    return missing
                 }
                 if !produced.isEmpty { preparedThumbnails.append(stagedThumbnail) }
-                sources.append((original, state, prepared.hash))
+                sources.append(contentsOf: checks)
+                if state == nil { absentOriginals.append(original) }
                 sidecars.append((metadataPath, metadataState))
+                if let manifestState { sidecars.append((storage.manifest, manifestState)) }
                 saved = true
                 result.assets += 1
                 result.problems.append(contentsOf: missing.map { "\(id) · 无法恢复项目归属 \($0)" })
@@ -325,6 +405,9 @@ extension LibraryStore {
                 guard try state.matches(original), try sha256(original) == hash, try state.matches(original) else {
                     throw ImportError.sourceChanged
                 }
+            }
+            for original in absentOriginals {
+                guard try statIfPresent(original) == nil else { throw ImportError.sourceChanged }
             }
             let currentDirectories = try FileManager.default.contentsOfDirectory(at: assets, includingPropertiesForKeys: nil,
                                                                                  options: .skipsHiddenFiles)
@@ -375,16 +458,18 @@ private func readStablePortable<T: Decodable>(_ type: T.Type, from url: URL) thr
 }
 
 private func restorePortableAsset(_ item: PortableAsset, original: URL, mime: String, derived: PreparedMedia,
-                                  thumbnailPath: String, state: FileState, hash: String, generation: String, db: Database) throws -> [String] {
+                                  thumbnailPath: String, state: FileState?, hash: String, generation: String,
+                                  size: Int64, currentVersion: Int?, db: Database) throws -> [String] {
     let labels = String(decoding: try JSONEncoder().encode(item.tags), as: UTF8.self)
     try db.execute(sql: """
         INSERT INTO assets (id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status, imported_at,
             file_identity, sha256, storage_mode, original_source_path, file_status, favorite, rating, notes, tags_json,
-            generation_json, duration_ms, file_modified)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?, ?, ?, ?, ?)
-        """, arguments: [item.assetId, item.name, original.path, mime, state.size, derived.width, derived.height, thumbnailPath,
-                          item.reviewStatus, item.importedAt, state.identity, hash, item.originalSourcePath,
-                          item.favorite, item.rating, item.notes, labels, generation, derived.durationMS, state.modification])
+            generation_json, duration_ms, file_modified, file_changed, current_version)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'managed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, arguments: [item.assetId, item.name, original.path, mime, size, derived.width, derived.height, thumbnailPath,
+                          item.reviewStatus, item.importedAt, state?.identity, hash, item.originalSourcePath,
+                          state == nil ? "pending_version" : "ok", item.favorite, item.rating, item.notes, labels,
+                          generation, derived.durationMS, state?.modification, state?.change, currentVersion])
     var missing: [String] = []
     for membership in item.memberships {
         do {

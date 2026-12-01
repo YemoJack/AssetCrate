@@ -17,6 +17,9 @@ struct AssetCrateApp: App {
                     NSApp.appearance = appearance.appKitAppearance
                 }
                 .task { await workspace.openDefault() }
+                .task(id: workspace.snapshot.map { [$0.indexURL, $0.vaultURL] }) {
+                    if let library = workspace.snapshot { await workspace.monitorManagedOriginals(in: library) }
+                }
                 .sheet(isPresented: $showingAgentReview) {
                     if let index = workspace.snapshot?.indexURL { AgentReviewSheet(index: index) }
                 }
@@ -100,6 +103,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var snapshot: LibrarySnapshot?
     @Published private(set) var loader = ImageLoader()
     @Published private(set) var loading = false
+    @Published private(set) var originalStatuses: [String: ManagedOriginalStatus] = [:]
     @Published var feedback: Feedback?
     @Published var settingsFeedback: Feedback?
     @Published var assetToRename: LibraryAsset?
@@ -588,7 +592,7 @@ final class Workspace: ObservableObject {
         panel.canChooseDirectories = false
         panel.allowedContentTypes = AssetMedia.importTypes
         guard panel.runModal() == .OK, let source = panel.url else { return }
-        confirmOriginalUpdate(asset, from: .file(source), in: snapshot.indexURL)
+        confirmOriginalUpdate(asset, from: .file(source), fromClipboard: false, in: snapshot.indexURL)
     }
 
     private func updateOriginalFromClipboard(_ asset: LibraryAsset) {
@@ -611,7 +615,7 @@ final class Workspace: ObservableObject {
             }
             source = .image(image)
         }
-        confirmOriginalUpdate(asset, from: source, in: snapshot.indexURL)
+        confirmOriginalUpdate(asset, from: source, fromClipboard: true, in: snapshot.indexURL)
     }
 
     private enum OriginalUpdateSource: Sendable {
@@ -626,7 +630,7 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func confirmOriginalUpdate(_ asset: LibraryAsset, from source: OriginalUpdateSource, in index: URL) {
+    private func confirmOriginalUpdate(_ asset: LibraryAsset, from source: OriginalUpdateSource, fromClipboard: Bool, in index: URL) {
         guard !loading, snapshot?.indexURL == index else { return }
         if case .file(let url) = source, AssetMedia.mimeType(forExtension: url.pathExtension) != asset.mimeType.lowercased() {
             feedback = .init(title: "无法更新原件", message: "请选择或复制与库内原件格式相同的文件。")
@@ -635,7 +639,10 @@ final class Workspace: ObservableObject {
 
         let confirmation = NSAlert()
         confirmation.messageText = "更新「\(asset.name)」的原件？"
-        confirmation.informativeText = "将使用「\(source.name)」更新原件。引用该素材的所有项目都会使用新版。更新成功后，旧原件将移入系统废纸篓。"
+        let acceptingNewBaseline = asset.currentVersion == nil
+        confirmation.informativeText = "将使用「\(source.name)」更新原件。引用该素材的所有项目都会使用新版。"
+            + (acceptingNewBaseline ? "若工作文件与原索引不一致，将以所选内容建立首个版本。"
+                                   : "更新成功后，可在版本历史中恢复已确认的旧版。")
         confirmation.addButton(withTitle: "更新")
         confirmation.addButton(withTitle: "取消")
         guard confirmation.runModal() == .alertFirstButtonReturn, snapshot?.indexURL == index else { return }
@@ -643,10 +650,10 @@ final class Workspace: ObservableObject {
         perform("无法更新原件", refreshImages: true, cancellable: true) { index in
             switch source {
             case .file(let url):
-                return try await LibraryStore.replaceOriginal(asset.id, with: url, in: index)
+                return try await LibraryStore.replaceOriginal(asset.id, with: url, in: index, fromClipboard: fromClipboard, acceptingNewBaseline: acceptingNewBaseline)
             case .image(let image):
                 return try await image.withTemporaryFile { url in
-                    try await LibraryStore.replaceOriginal(asset.id, with: url, in: index)
+                    try await LibraryStore.replaceOriginal(asset.id, with: url, in: index, fromClipboard: true, acceptingNewBaseline: acceptingNewBaseline)
                 }
             }
         } completed: { [weak self] result in
@@ -655,10 +662,44 @@ final class Workspace: ObservableObject {
     }
 
     func rereadOriginal(_ asset: LibraryAsset) {
+        if asset.currentVersion == nil {
+            let confirmation = NSAlert()
+            confirmation.messageText = "确认当前工作文件？"
+            confirmation.informativeText = "AssetCrate 将校验磁盘上的内容，并将可用内容登记为「\(asset.name)」的首个版本。"
+            confirmation.addButton(withTitle: "确认并读取")
+            confirmation.addButton(withTitle: "取消")
+            guard confirmation.runModal() == .alertFirstButtonReturn else { return }
+        }
         perform("无法重新读取原件", refreshImages: true, cancellable: true) { index in
             try await LibraryStore.rereadOriginal(asset.id, in: index)
         } completed: { [weak self] result in
             self?.presentOriginalUpdate(result)
+        }
+    }
+
+    func restoreVersion(_ version: AssetVersion, for asset: LibraryAsset) {
+        let confirmation = NSAlert()
+        confirmation.messageText = "恢复「\(asset.name)」的 v\(version.number)？"
+        confirmation.informativeText = "将创建一条恢复记录，引用该素材的所有项目会使用恢复后的内容。"
+        confirmation.addButton(withTitle: "恢复")
+        confirmation.addButton(withTitle: "取消")
+        guard confirmation.runModal() == .alertFirstButtonReturn else { return }
+        perform("无法恢复版本", refreshImages: true, cancellable: true) { index in
+            try await LibraryStore.restoreVersion(version.number, for: asset.id, in: index)
+        } completed: { [weak self] result in
+            self?.presentOriginalUpdate(result)
+        }
+    }
+
+    func removeVersion(_ version: AssetVersion, for asset: LibraryAsset) {
+        let confirmation = NSAlert()
+        confirmation.messageText = "移除「\(asset.name)」的 v\(version.number)？"
+        confirmation.informativeText = "移除的版本记录无法恢复。其他版本引用的快照会保留。"
+        confirmation.addButton(withTitle: "移除").hasDestructiveAction = true
+        confirmation.addButton(withTitle: "取消")
+        guard confirmation.runModal() == .alertFirstButtonReturn else { return }
+        perform("无法移除版本") { index in
+            try LibraryStore.removeVersion(version.number, for: asset.id, in: index)
         }
     }
 
@@ -704,6 +745,14 @@ final class Workspace: ObservableObject {
             return
         }
         do {
+            if asset.storageMode == "managed", strategy != .inApp {
+                let task = Task.detached(priority: .userInitiated) {
+                    try await LibraryStore.ensureVersionBaseline(for: asset.id, in: snapshot.indexURL)
+                }
+                _ = try await task.value
+                guard !Task.isCancelled, self.snapshot?.indexURL == snapshot.indexURL,
+                      self.snapshot?.vaultURL == snapshot.vaultURL else { return }
+            }
             let system = NSWorkspace.shared
             switch strategy {
             case .quickLook:
@@ -751,7 +800,7 @@ final class Workspace: ObservableObject {
         let names = snapshot.projects.filter { projects.contains($0.id) }.map(\.name)
         let confirmation = NSAlert()
         confirmation.messageText = "删除 \(ids.count) 项素材？"
-        confirmation.informativeText = "托管原图将移到废纸篓，旧外链将移除索引。"
+        confirmation.informativeText = "托管原件将移到废纸篓，版本历史随素材移除。旧外链将移除索引。"
         if !names.isEmpty { confirmation.informativeText += "\n受影响的项目：\(names.joined(separator: "、"))" }
         confirmation.addButton(withTitle: "删除").hasDestructiveAction = true
         confirmation.addButton(withTitle: "取消")
@@ -820,6 +869,7 @@ final class Workspace: ObservableObject {
     private func applySnapshot(_ result: LibrarySnapshot, refreshImages: Bool = false) {
         let switching = snapshot?.indexURL != result.indexURL
         if switching {
+            originalStatuses = [:]
             scope = .all
             query = ""
             selection.removeAll()
@@ -847,5 +897,111 @@ final class Workspace: ObservableObject {
                   !self.loading, self.feedback == nil else { return }
             await self.open(index)
         }
+    }
+}
+
+
+enum ManagedOriginalStatus: Equatable {
+    case waiting, checking, failed(String)
+}
+
+extension Workspace {
+    private struct PendingOriginal {
+        let asset: LibraryAsset
+        let observation: ManagedOriginalObservation
+        let firstSeen: ContinuousClock.Instant
+        var status: ManagedOriginalStatus?
+        var finished = false
+    }
+
+    func monitorManagedOriginals(in library: LibrarySnapshot) async {
+        let clock = ContinuousClock()
+        var pending: [String: PendingOriginal] = [:]
+        var shouldRefresh = false
+        while !Task.isCancelled,
+              let current = snapshot, current.indexURL == library.indexURL, current.vaultURL == library.vaultURL {
+            if !loading {
+                let observations = await Task.detached(priority: .utility) {
+                    current.assets.filter { $0.storageMode == "managed" }.map {
+                        ($0, LibraryStore.observeManagedOriginal($0, in: current))
+                    }
+                }.value
+                guard !Task.isCancelled else { return }
+                if !loading, snapshot?.indexURL == current.indexURL, snapshot?.vaultURL == current.vaultURL {
+                    let ids = Set(observations.map { $0.0.id })
+                    pending = pending.filter { ids.contains($0.key) }
+                    for (asset, observed) in observations {
+                        guard observed.requiresConfirmation || asset.currentVersion == nil else {
+                            pending.removeValue(forKey: asset.id)
+                            continue
+                        }
+                        let previous = pending[asset.id]
+                        if previous?.observation != observed || previous?.asset != asset {
+                            pending[asset.id] = PendingOriginal(asset: asset, observation: observed, firstSeen: clock.now,
+                                status: observed.requiresConfirmation ? .waiting : nil)
+                        }
+                    }
+                    publishOriginalStatuses(pending)
+                    let ready = observations.compactMap { asset, _ -> PendingOriginal? in
+                        guard let candidate = pending[asset.id], !candidate.finished,
+                              clock.now - candidate.firstSeen >= .seconds(2) else { return nil }
+                        return candidate
+                    }
+                    for item in ready.prefix(4) {
+                        guard !Task.isCancelled, !loading, snapshot?.indexURL == current.indexURL,
+                              snapshot?.vaultURL == current.vaultURL else { break }
+                        let id = item.asset.id
+                        if item.observation.requiresConfirmation {
+                            pending[id]?.status = .checking
+                            publishOriginalStatuses(pending)
+                        }
+                        let task = Task.detached(priority: .utility) { () throws -> String? in
+                            if let problem = item.observation.problem { return problem }
+                            if item.asset.currentVersion == nil {
+                                _ = try await LibraryStore.ensureVersionBaseline(for: id, in: current.indexURL)
+                            } else {
+                                let result = try await LibraryStore.confirmExternalOriginal(id, observed: item.observation,
+                                                                                            in: current.indexURL)
+                                if case .duplicate(let existing) = result {
+                                    let name = current.assets.first { $0.id == existing }?.name ?? existing
+                                    return "内容已由「\(name)」托管。"
+                                }
+                            }
+                            return nil
+                        }
+                        do {
+                            let problem = try await withTaskCancellationHandler {
+                                try await task.value
+                            } onCancel: { task.cancel() }
+                            pending[id]?.status = problem.map(ManagedOriginalStatus.failed)
+                            pending[id]?.finished = true
+                            shouldRefresh = shouldRefresh || problem == nil
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            pending[id]?.status = .failed(error.localizedDescription)
+                            pending[id]?.finished = !LibraryStore.shouldRetryOriginalCheck(after: error)
+                        }
+                        publishOriginalStatuses(pending)
+                    }
+                    if shouldRefresh, !loading, !Task.isCancelled,
+                       snapshot?.indexURL == current.indexURL, snapshot?.vaultURL == current.vaultURL {
+                        let fresh = await Task.detached(priority: .utility) { try? LibraryStore.open(current.indexURL) }.value
+                        if let fresh, !loading, !Task.isCancelled, snapshot?.indexURL == current.indexURL,
+                           snapshot?.vaultURL == current.vaultURL {
+                            applySnapshot(fresh)
+                            shouldRefresh = false
+                        }
+                    }
+                }
+            }
+            do { try await Task.sleep(for: .seconds(1)) }
+            catch { return }
+        }
+    }
+
+    private func publishOriginalStatuses(_ pending: [String: PendingOriginal]) {
+        let statuses = pending.compactMapValues(\.status)
+        if originalStatuses != statuses { originalStatuses = statuses }
     }
 }

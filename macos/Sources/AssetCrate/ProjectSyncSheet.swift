@@ -145,7 +145,7 @@ struct ProjectSyncSheet: View {
             switch confirmation {
             case .overwrite:
                 Alert(title: Text("覆盖 \(overwritten.count) 个工程文件？"),
-                      message: Text("将用库内原件替换预览中勾选的目标文件。"),
+                      message: Text("将用库内已确认的版本替换预览中勾选的目标文件。"),
                       primaryButton: .destructive(Text("同步并覆盖"), action: apply),
                       secondaryButton: .cancel())
             case .clearRemoved:
@@ -171,6 +171,10 @@ struct ProjectSyncSheet: View {
 
     private func entryRow(_ entry: ProjectSyncPreview.Entry, root: String) -> some View {
         let path = entry.path.isEmpty ? root : URL(fileURLWithPath: root).appendingPathComponent(entry.path).path
+        let engineeringVersion = entry.targetVersion.map { "工程 v\($0)" }
+            ?? entry.deliveredVersion.map { "上次交付 v\($0)" }
+        let versions = [entry.sourceVersion.map { "库内 v\($0)" }, engineeringVersion]
+            .compactMap { $0 }
         return HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -179,6 +183,9 @@ struct ProjectSyncSheet: View {
                         .foregroundStyle(entry.status == .conflict ? Color.orange : Color.secondary)
                 }
                 Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled).help(path)
+                if !versions.isEmpty {
+                    Text(versions.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                }
                 if let detail = entry.detail {
                     Text(detail).font(.caption).foregroundStyle(.secondary)
                 }

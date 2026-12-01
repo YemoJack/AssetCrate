@@ -183,7 +183,9 @@ extension LibraryStore {
             try requireDirectory(thumbnails, create: true)
             let writer = ManagedImporter(queue: queue, assets: assets, thumbnails: thumbnails)
             try writer.recover()
-            return try perform(index, writer)
+            let result = try perform(index, writer)
+            try VersionStorage.recover(in: queue, index: index)
+            return result
         }
     }
 
@@ -239,7 +241,7 @@ extension LibraryStore {
             ("storage_mode", "TEXT NOT NULL DEFAULT 'legacy_external'"),
             ("original_source_path", "TEXT"), ("file_status", "TEXT NOT NULL DEFAULT 'ok'"),
             ("generation_json", "TEXT"),
-            ("duration_ms", "INTEGER"), ("file_modified", "TEXT"),
+            ("duration_ms", "INTEGER"), ("file_modified", "TEXT"), ("file_changed", "TEXT"), ("current_version", "INTEGER"),
         ]
         for (name, type) in additions where !columns.contains(name) {
             try db.execute(sql: "ALTER TABLE assets ADD COLUMN \(name) \(type)")
@@ -343,29 +345,32 @@ private struct ManagedImporter {
             let dimensions = prepared.media
             let thumbnailPath = try AssetMedia.writeThumbnail(dimensions, to: thumbnail)
             let generation = prepared.generation
+            let version = AssetVersion(number: 1, original: destination, prepared: prepared, source: .imported)
+            try VersionStorage(original: destination).save(version, from: destination, state: FileState(copied))
             try queue.write { db in
                 if legacyID != nil {
                     try db.execute(sql: """
                         UPDATE assets SET name = ?, file_path = ?, mime_type = ?, size = ?, width = ?, height = ?,
                             thumbnail_path = ?, file_identity = ?, sha256 = ?, storage_mode = 'managed',
-                            original_source_path = COALESCE(original_source_path, ?), file_status = 'ok', generation_json = ?, duration_ms = ?, file_modified = ?
+                            original_source_path = COALESCE(original_source_path, ?), file_status = 'ok', generation_json = ?, duration_ms = ?, file_modified = ?, file_changed = ?
                         WHERE id = ? AND storage_mode = 'legacy_external'
                         """, arguments: [file.filename, destination.path, mime, state.size, dimensions.width,
                                           dimensions.height, thumbnailPath, FileState(copied).identity, hash, source.path,
-                                          generation, dimensions.durationMS, FileState(copied).modification, file.id])
+                                          generation, dimensions.durationMS, FileState(copied).modification, FileState(copied).change, file.id])
                     guard db.changesCount == 1 else { throw MutationError.invalidAssets }
                 } else {
                     try db.execute(sql: """
                         INSERT INTO assets (
                             id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status, imported_at,
-                            file_identity, sha256, storage_mode, original_source_path, file_status, generation_json, duration_ms, file_modified
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?)
+                            file_identity, sha256, storage_mode, original_source_path, file_status, generation_json, duration_ms, file_modified, file_changed
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?, ?)
                         """, arguments: [
                             file.id, file.filename, destination.path, mime, state.size, dimensions.width, dimensions.height,
                             thumbnailPath, nowMilliseconds(), FileState(copied).identity, hash, source.path,
-                            generation, dimensions.durationMS, FileState(copied).modification,
+                            generation, dimensions.durationMS, FileState(copied).modification, FileState(copied).change,
                         ])
                 }
+                try version.confirm(for: file.id, db: db)
                 _ = try target?.attach(file.id, db: db)
                 try db.execute(sql: "DELETE FROM assetcrate_pending_imports WHERE id = ?", arguments: [file.id])
             }
@@ -401,7 +406,9 @@ private struct ManagedImporter {
                 guard isType(info, S_IFDIR), canonicalFileURL(directory)?.path == directory.path else {
                     throw ImportError.recoveryRequired
                 }
-                try removeStagedFile(directory.appendingPathComponent(file.filename))
+                let original = directory.appendingPathComponent(file.filename)
+                try VersionStorage(original: original).removeFiles()
+                try removeStagedFile(original)
                 let status = rmdir(directory.path)
                 if status != 0, errno != ENOENT, errno != ENOTEMPTY { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             }
@@ -467,6 +474,7 @@ struct FileState: Sendable {
     }
 
     var modification: String { "\(modified.tv_sec):\(modified.tv_nsec)" }
+    var change: String { "\(changed.tv_sec):\(changed.tv_nsec)" }
 
     func matches(_ url: URL) throws -> Bool {
         guard let info = try statIfPresent(url), isType(info, S_IFREG) else { return false }

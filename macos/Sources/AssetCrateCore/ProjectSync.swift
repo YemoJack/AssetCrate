@@ -35,6 +35,7 @@ public struct ProjectSyncResult: Codable, Sendable {
         public let path: String
         public let mimeType: String
         public let sha256: String
+        public let version: Int?
     }
 
     public fileprivate(set) var resources: [Resource] = []
@@ -54,14 +55,13 @@ extension LibraryStore {
             var usedPaths = Set<String>()
             for asset in context.candidates {
                 do {
-                    guard let source = library.originalURL(for: asset) else { throw CocoaError(.fileNoSuchFile) }
+                    let source = try confirmedSyncSource(asset, in: library)
                     let directory = try makeDeliveryDirectory(context.folder(for: asset), in: context.root)
-                    let hash = try sha256(source)
-                    let placement = try syncFile(source, name: filename(asset.name), hash: hash,
+                    let placement = try syncFile(source, name: filename(asset.name),
                                                  into: directory, usedPaths: &usedPaths)
                     result.resources.append(.init(assetId: asset.id, name: asset.name,
                                                   path: relativePath(placement.target, to: context.root),
-                                                  mimeType: asset.mimeType, sha256: hash))
+                                                  mimeType: asset.mimeType, sha256: source.hash, version: asset.currentVersion))
                     if placement.copied { result.copied += 1 }
                     else { result.reused += 1 }
                 } catch {
@@ -184,7 +184,7 @@ private func overlaps(_ a: URL, _ b: URL) -> Bool {
     return lhs == rhs || lhs.hasPrefix(rhs + "/") || rhs.hasPrefix(lhs + "/")
 }
 
-private func syncFile(_ source: URL, name: String, hash: String, into directory: URL,
+private func syncFile(_ source: SyncFileContents, name: String, into directory: URL,
                       usedPaths: inout Set<String>) throws -> (target: URL, copied: Bool) {
     let staged = directory.appendingPathComponent(".assetcrate-sync-\(newIdentifier())")
     var prepared = false
@@ -194,15 +194,15 @@ private func syncFile(_ source: URL, name: String, hash: String, into directory:
         let key = target.path.precomposedStringWithCanonicalMapping.lowercased()
         guard !usedPaths.contains(key) else { continue }
         if let info = try statIfPresent(target) {
-            if isType(info, S_IFREG), canonicalFileURL(target)?.path == target.path, (try? sha256(target)) == hash {
+            if isType(info, S_IFREG), canonicalFileURL(target)?.path == target.path, (try? sha256(target)) == source.hash {
                 usedPaths.insert(key)
                 return (target, false)
             }
             continue
         }
         if !prepared {
-            try FileManager.default.copyItem(at: source, to: staged)
-            guard try sha256(staged) == hash else { throw ImportError.sourceChanged }
+            try copyWorkingFile(source.url, to: staged)
+            guard try sha256(staged) == source.hash, try source.state.matches(source.url) else { throw ImportError.sourceChanged }
             prepared = true
         }
         if link(staged.path, target.path) == 0 {

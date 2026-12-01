@@ -138,6 +138,7 @@ extension LibraryStore {
                         try removeStagedFile(original)
                         trashedPaths.insert(original)
                         if managed {
+                            try VersionStorage(original: original).removeFiles()
                             try removePortableMetadata(beside: original, assetId: asset.id)
                             _ = rmdir(original.deletingLastPathComponent().path)
                         }

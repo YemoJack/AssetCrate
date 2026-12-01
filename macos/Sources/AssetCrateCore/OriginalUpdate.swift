@@ -29,12 +29,14 @@ enum OriginalUpdateCheckpoint {
 }
 
 extension LibraryStore {
-    public static func replaceOriginal(_ id: String, with input: URL, in index: URL) async throws -> OriginalUpdateResult {
-        try await updateOriginal(id, input: input, in: index, trash: trashOriginal)
+    public static func replaceOriginal(_ id: String, with input: URL, in index: URL,
+                                       fromClipboard: Bool = false, acceptingNewBaseline: Bool = false) async throws -> OriginalUpdateResult {
+        try await updateOriginal(id, input: input, in: index, sourceKind: fromClipboard ? .clipboard : .file,
+                                 acceptingNewBaseline: acceptingNewBaseline, trash: trashOriginal)
     }
 
     public static func rereadOriginal(_ id: String, in index: URL) async throws -> OriginalUpdateResult {
-        try await updateOriginal(id, input: nil, in: index, trash: trashOriginal)
+        try await updateOriginal(id, input: nil, in: index, sourceKind: .reread, trash: trashOriginal)
     }
 
     public static func retryTrashingOriginal(_ backupID: String, in location: URL) throws {
@@ -50,10 +52,13 @@ extension LibraryStore {
     }
 
     public static func originalWasModified(_ asset: LibraryAsset, in library: LibrarySnapshot) throws -> Bool {
-        guard asset.storageMode == "managed", let original = library.originalURL(for: asset),
-              let state = try originalFileState(original) else { return false }
+        guard asset.storageMode == "managed" else { return false }
+        guard let original = library.originalURL(for: asset), let state = try originalFileState(original) else { return true }
+        if asset.hasUnconfirmedOriginal { return true }
         if asset.size != state.size || (asset.fileIdentity.map { $0 != state.identity } ?? false) { return true }
-        if let modified = asset.fileModified { return state.modification != modified }
+        if let modified = asset.fileModified {
+            return state.modification != modified || asset.fileChanged.map { $0 != state.change } == true
+        }
         guard let hash = asset.contentHash else { return false }
         let saved = try reader(library.indexURL).read { db -> String? in
             guard try db.columns(in: "assets").contains(where: { $0.name == "file_modified" }) else { return nil }
@@ -78,17 +83,40 @@ extension LibraryStore {
     }
 
     static func updateOriginal(_ id: String, input: URL?, in location: URL,
+                               sourceKind: AssetVersion.Source? = nil, restoredFrom: Int? = nil,
+                               expectedFingerprint: String? = nil, acceptingNewBaseline: Bool = false,
                                checkpoint: (OriginalUpdateCheckpoint) throws -> Void = { _ in },
                                trash: (URL) throws -> Void) async throws -> OriginalUpdateResult {
         try Task.checkCancellation()
+        let versionSource = sourceKind ?? (input == nil ? .reread : .file)
+        if input != nil, restoredFrom == nil {
+            let library = try open(location)
+            if let asset = library.assets.first(where: { $0.id == id && $0.storageMode == "managed" }),
+               asset.currentVersion == nil, let storage = VersionStorage(asset: asset, assets: library.assetsURL),
+               try statIfPresent(storage.original) != nil {
+                do {
+                    try await ensureVersionBaseline(for: id, in: location)
+                } catch AssetVersionError.baselineRequired where acceptingNewBaseline {
+                    // The user selected usable content for the first version.
+                }
+            }
+        }
         let (library, indexIdentity) = try withWritableIndex(location, mirror: false) { index, queue in
             guard let state = try originalFileState(index) else { throw LibraryError.invalidIndex }
             let library = try queue.read { try snapshot(db: $0, index: index) }
             return (library, state.identity)
         }
         guard safeChild(id), let asset = library.assets.first(where: { $0.id == id && $0.storageMode == "managed" }),
-              let original = library.originalURL(for: asset), let previous = try originalFileState(original),
-              let mime = mimeType(for: original) else { throw MutationError.invalidAssets }
+              let storage = VersionStorage(asset: asset, assets: library.assetsURL),
+              let mime = mimeType(for: storage.original) else { throw MutationError.invalidAssets }
+        let original = storage.original
+        try requireDirectory(original.deletingLastPathComponent(), create: false)
+        let previous = try originalFileState(original)
+        if previous == nil, input == nil { throw CocoaError(.fileNoSuchFile) }
+        if let expectedFingerprint {
+            guard let previous, previous.originalFingerprint == expectedFingerprint else { throw OriginalUpdateError.changed }
+            guard asset.currentVersion != nil else { throw AssetVersionError.baselineRequired }
+        }
         let source: URL
         if let input {
             guard try originalFileState(input) != nil, let resolved = canonicalFileURL(input) else {
@@ -101,8 +129,8 @@ extension LibraryStore {
         }
         guard let sourceState = try originalFileState(source) else { throw CocoaError(.fileNoSuchFile) }
         let prepared = try await prepareFile(source, mime: mime, state: sourceState)
-        let oldHash = source == original ? prepared.hash : try sha256(original)
-        guard try previous.matches(original) else { throw OriginalUpdateError.changed }
+        let oldHash = source == original ? prepared.hash : try previous.map { _ in try sha256(original) } ?? ""
+        guard try originalMatches(previous, url: original, hash: oldHash) else { throw OriginalUpdateError.changed }
         try checkpoint(.prepared)
         try Task.checkCancellation()
 
@@ -115,26 +143,35 @@ extension LibraryStore {
             guard try originalFileState(index)?.identity == indexIdentity,
                   let current, current.storageMode == "managed", current.path == asset.path,
                   current.contentHash == asset.contentHash, current.mimeType == asset.mimeType,
-                  try previous.revalidateSource(original, hash: oldHash) != nil,
+                  current.currentVersion == asset.currentVersion,
+                  try originalMatches(previous, url: original, hash: oldHash),
                   let verified = try prepared.state.revalidateSource(source, hash: prepared.hash, verifyHash: true)
             else { throw OriginalUpdateError.changed }
 
-            if oldHash == prepared.hash, current.contentHash == prepared.hash,
-               current.fileModified == previous.modification, current.fileIdentity == previous.identity,
-               current.size == previous.size { return .unchanged }
-
-            let candidates = try queue.read { db in
-                try Row.fetchAll(db, sql: """
-                    SELECT id, file_path FROM assets WHERE sha256 = ? AND storage_mode = 'managed' AND id != ?
-                    ORDER BY imported_at, id
-                    """, arguments: [prepared.hash, id])
+            if let restoredFrom {
+                let history = try queue.read { try VersionStorage.history(for: id, db: $0) }
+                guard history?.versions.contains(where: { $0.number == restoredFrom && $0.sha256 == prepared.hash }) == true
+                else { throw AssetVersionError.unavailable(restoredFrom) }
             }
-            for candidate in candidates {
-                let duplicateID: String = candidate["id"]
-                if let url = resolveOriginal(id: duplicateID, path: candidate["file_path"], managed: true,
-                                             identity: nil, assets: library.assetsURL),
-                   (try? sha256(url)) == prepared.hash {
-                    return .duplicate(duplicateID)
+            let sameConfirmedContent = current.currentVersion != nil && current.contentHash == prepared.hash
+            if sameConfirmedContent, let previous, oldHash == prepared.hash,
+               current.fileModified == previous.modification, current.fileIdentity == previous.identity,
+               current.size == previous.size, current.fileChanged == previous.change, !current.hasUnconfirmedOriginal, restoredFrom == nil { return .unchanged }
+
+            if restoredFrom == nil, current.contentHash != prepared.hash {
+                let duplicates = try queue.read { db in
+                    try Row.fetchAll(db, sql: """
+                        SELECT * FROM assets WHERE sha256 = ? AND storage_mode = 'managed' AND id != ?
+                        ORDER BY imported_at, id
+                        """, arguments: [prepared.hash, id]).map(LibraryAsset.init)
+                }
+                for candidate in duplicates {
+                    do {
+                        _ = try confirmedSyncSource(candidate, in: library)
+                        return .duplicate(candidate.id)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch { continue }
                 }
             }
 
@@ -143,27 +180,34 @@ extension LibraryStore {
             let thumbnails = index.deletingLastPathComponent().appendingPathComponent("thumbnails", isDirectory: true)
             try requireDirectory(thumbnails, create: true)
             let thumbnail = thumbnails.appendingPathComponent(token).appendingPathExtension(AssetMedia.thumbnailExtension(for: mime))
+            let appendVersion = !sameConfirmedContent || restoredFrom != nil
+            let (nextVersion, overflow) = (current.currentVersion ?? 0).addingReportingOverflow(1)
+            guard !appendVersion || !overflow else { throw AssetVersionError.invalidManifest }
+            let version = appendVersion
+                ? AssetVersion(number: nextVersion, original: original, prepared: prepared,
+                               source: versionSource, restoredFrom: restoredFrom)
+                : nil
             var update = OriginalUpdate(id: token, assetID: id, original: original, oldThumbnail: current.thumbnailPath,
-                                        newThumbnail: thumbnail.lastPathComponent, oldIdentity: previous.identity,
+                                        newThumbnail: thumbnail.lastPathComponent, oldIdentity: previous?.identity ?? "",
                                         oldHash: oldHash, newHash: prepared.hash,
-                                        swapsFiles: source != original && oldHash != prepared.hash)
+                                        swapsFiles: source != original && oldHash != prepared.hash,
+                                        createsFile: previous == nil)
             try update.validateLocation(in: queue, index: index)
             guard try statIfPresent(thumbnail) == nil, try update.canStage() else {
                 throw CocoaError(.fileWriteFileExists)
             }
             try update.save(in: queue, phase: .preparing)
+            if let version { try storage.save(version, from: source, state: verified) }
             if update.swapsFiles {
                 try update.stage(source, verified: verified, in: queue)
             }
             let thumbnailPath = try AssetMedia.writeThumbnail(prepared.media, to: thumbnail)
             try Task.checkCancellation()
-            guard canonicalFileURL(original)?.path == original.path,
-                  try previous.revalidateSource(original, hash: oldHash) != nil
-            else { throw OriginalUpdateError.changed }
-            if update.swapsFiles { try update.swap() }
+            guard try originalMatches(previous, url: original, hash: oldHash) else { throw OriginalUpdateError.changed }
+            if update.swapsFiles { try update.publish() }
             try checkpoint(.filePublished)
             guard let published = try originalFileState(original),
-                  published.identity == (update.stagedIdentity ?? verified.identity),
+                  published.identity == (update.stagedIdentity ?? previous?.identity ?? verified.identity),
                   try sha256(original) == prepared.hash, try published.matches(original)
             else { throw OriginalUpdateError.changed }
 
@@ -171,11 +215,12 @@ extension LibraryStore {
                 try queue.write { db in
                     try db.execute(sql: """
                         UPDATE assets SET size = ?, width = ?, height = ?, thumbnail_path = ?, file_identity = ?,
-                            sha256 = ?, file_status = 'ok', generation_json = ?, duration_ms = ?, file_modified = ?
+                            sha256 = ?, file_status = 'ok', generation_json = ?, duration_ms = ?, file_modified = ?, file_changed = ?
                         WHERE id = ?
                         """, arguments: [published.size, prepared.media.width, prepared.media.height, thumbnailPath,
                                           published.identity, prepared.hash, prepared.generation, prepared.media.durationMS,
-                                          published.modification, id])
+                                          published.modification, published.change, id])
+                    try version?.confirm(for: id, db: db)
                     try update.setPhase(.committed, db: db)
                 }
             } catch {
@@ -201,6 +246,7 @@ struct OriginalUpdate: Codable {
     let newHash: String
     let swapsFiles: Bool
     var stagedIdentity: String?
+    var createsFile: Bool?
 
     private var assets: URL { original.deletingLastPathComponent().deletingLastPathComponent() }
     private var directory: URL { assets.appendingPathComponent(".assetcrate-original-\(id)", isDirectory: true) }
@@ -271,7 +317,7 @@ struct OriginalUpdate: Codable {
     mutating func stage(_ source: URL, verified: FileState, in queue: DatabaseQueue) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        try FileManager.default.copyItem(at: source, to: staged)
+        try copyWorkingFile(source, to: staged)
         guard let copied = try originalFileState(staged), copied.size == verified.size,
               try sha256(staged) == newHash, try copied.matches(staged),
               try verified.revalidateSource(source, hash: newHash) != nil else { throw OriginalUpdateError.changed }
@@ -279,7 +325,14 @@ struct OriginalUpdate: Codable {
         try save(in: queue, phase: .preparing)
     }
 
-    func swap() throws {
+    func publish() throws {
+        guard createsFile == true else { return try swap() }
+        guard renamex_np(staged.path, original.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    private func swap() throws {
         guard renamex_np(original.path, staged.path, UInt32(RENAME_SWAP)) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
@@ -296,6 +349,13 @@ struct OriginalUpdate: Codable {
 
     func rollBack(in queue: DatabaseQueue, index: URL) throws {
         try validateLocation(in: queue, index: index)
+        if createsFile == true, let stagedIdentity, let state = try originalFileState(original),
+           state.identity == stagedIdentity {
+            guard try sha256(original) == newHash, try state.matches(original) else {
+                throw OriginalUpdateError.recoveryRequired(original)
+            }
+            try removeStagedFile(original)
+        }
         if swapsFiles, try statIfPresent(directory) != nil {
             try requireDirectory(directory, create: false)
             if let stagedState = try originalFileState(staged), let stagedIdentity {
@@ -320,6 +380,8 @@ struct OriginalUpdate: Codable {
             try requireDirectory(thumbnails, create: false)
             try removeStagedFile(thumbnails.appendingPathComponent(newThumbnail))
         }
+        let history = try queue.read { try VersionStorage.history(for: assetID, db: $0) }
+        try VersionStorage(original: original).prune(keeping: Set((history?.versions ?? []).map(\.objectPath)))
         try delete(in: queue)
     }
 
@@ -334,6 +396,7 @@ struct OriginalUpdate: Codable {
         } else {
             sharesCommittedContent = false
         }
+        try VersionStorage.recover(in: queue, index: index, assetID: assetID)
         guard try flushPortableAsset(assetID, in: assets, queue: queue) else {
             throw OriginalUpdateError.recoveryRequired(original)
         }
@@ -341,6 +404,11 @@ struct OriginalUpdate: Codable {
             try? removeUnusedThumbnail(at: thumbnail, in: index, queue: queue)
         }
         guard swapsFiles else {
+            try delete(in: queue)
+            return nil
+        }
+        if createsFile == true {
+            try removeDirectory()
             try delete(in: queue)
             return nil
         }
@@ -382,12 +450,20 @@ struct OriginalUpdate: Codable {
     }
 }
 
-private func originalFileState(_ url: URL) throws -> FileState? {
+func originalFileState(_ url: URL) throws -> FileState? {
     guard url.isFileURL, let info = try statIfPresent(url) else { return nil }
     guard isType(info, S_IFREG) else { throw OriginalUpdateError.changed }
     return FileState(info)
 }
 
-private func trashOriginal(_ url: URL) throws {
+private func originalMatches(_ state: FileState?, url: URL, hash: String) throws -> Bool {
+    if let state {
+        guard canonicalFileURL(url)?.path == url.path else { return false }
+        return try state.revalidateSource(url, hash: hash) != nil
+    }
+    return try statIfPresent(url) == nil
+}
+
+func trashOriginal(_ url: URL) throws {
     try FileManager.default.trashItem(at: url, resultingItemURL: nil)
 }

@@ -50,6 +50,7 @@ extension AssetPreviewStrategy {
 @MainActor
 final class AssetQuickLook: NSResponder, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
     private var url: URL?
+    private var previewTitle: String?
     private weak var window: NSWindow?
 
     func attach(to window: NSWindow?) {
@@ -61,8 +62,9 @@ final class AssetQuickLook: NSResponder, @preconcurrency QLPreviewPanelDataSourc
         window?.nextResponder = self
     }
 
-    func show(_ url: URL) -> Bool {
+    func show(_ url: URL, title: String? = nil) -> Bool {
         self.url = url
+        previewTitle = title
         guard let panel = QLPreviewPanel.shared() else {
             self.url = nil
             return false
@@ -99,6 +101,7 @@ final class AssetQuickLook: NSResponder, @preconcurrency QLPreviewPanelDataSourc
 
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
         guard index == 0, let url else { return nil }
+        if let previewTitle { return TitledPreviewItem(url: url, title: previewTitle) }
         return url as NSURL
     }
 
@@ -112,5 +115,16 @@ final class AssetQuickLook: NSResponder, @preconcurrency QLPreviewPanelDataSourc
 
     func windowWillClose(_ notification: Notification) {
         url = nil
+    }
+}
+
+
+private final class TitledPreviewItem: NSObject, QLPreviewItem {
+    let previewItemURL: URL?
+    let previewItemTitle: String?
+
+    init(url: URL, title: String) {
+        previewItemURL = url
+        previewItemTitle = title
     }
 }

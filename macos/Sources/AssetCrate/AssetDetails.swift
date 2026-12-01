@@ -19,8 +19,6 @@ struct AssetInspector: View {
     @State private var notes = ""
     @State private var copying = false
     @State private var mediaDetail: String?
-    @State private var originalModified = false
-    @State private var activation = 0
 
     private var fieldSurface: Color {
         colorScheme == .dark ? Color.white.opacity(0.06) : Color.white
@@ -61,7 +59,14 @@ struct AssetInspector: View {
                 previewCard
                 headerSummary
                 actionRow
-                if originalModified { originalChangedNotice }
+                if asset.storageMode == "managed" {
+                    if let status = workspace.originalStatuses[asset.id] {
+                        originalChangedNotice(status)
+                    } else if asset.hasUnconfirmedOriginal {
+                        originalChangedNotice(.waiting)
+                    }
+                    AssetVersionList(asset: asset, snapshot: snapshot, workspace: workspace)
+                }
                 ForEach(snapshot.originalBackups.filter { $0.assetID == asset.id }) { backup in
                     originalBackupNotice(backup)
                 }
@@ -99,14 +104,6 @@ struct AssetInspector: View {
                 image = thumbnail
             }
         }
-        .task(id: OriginalCheck(index: snapshot.indexURL, asset: asset, activation: activation, loading: workspace.loading)) {
-            guard asset.storageMode == "managed", !workspace.loading else { return }
-            let changed = await Task.detached { (try? LibraryStore.originalWasModified(asset, in: snapshot)) == true }.value
-            if !Task.isCancelled { originalModified = changed }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            activation += 1
-        }
         .onAppear { notes = asset.notes }
         .onChange(of: asset.notes) { notes = asset.notes }
     }
@@ -117,16 +114,17 @@ struct AssetInspector: View {
         let loader: ObjectIdentifier
     }
 
-    private struct OriginalCheck: Equatable {
-        let index: URL
-        let asset: LibraryAsset
-        let activation: Int
-        let loading: Bool
-    }
-
-    private var originalChangedNotice: some View {
+    private func originalChangedNotice(_ status: ManagedOriginalStatus) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("原件可能已被外部修改", systemImage: "exclamationmark.triangle")
+            switch status {
+            case .waiting:
+                Label("工作文件有改动，等待保存完成", systemImage: "clock")
+            case .checking:
+                Label("正在校验外部保存", systemImage: "clock.arrow.circlepath")
+            case .failed(let problem):
+                Label("工作文件有待确认", systemImage: "exclamationmark.triangle")
+                Text(problem).foregroundStyle(.secondary)
+            }
             Button("重新读取原件") { workspace.rereadOriginal(asset) }
                 .controlSize(.small)
                 .disabled(workspace.loading)

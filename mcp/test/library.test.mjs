@@ -289,6 +289,7 @@ test('MCP and HTTP writes respect the native process lock and require an approve
   const cave = join(profile, 'cave.png');
   writeFileSync(cave, 'inbox asset');
   db.prepare("UPDATE assets SET file_path = ? WHERE id = 'cave'").run(cave);
+  db.prepare("UPDATE assets SET sha256 = ? WHERE id = 'forest'").run(createHash('sha256').update('original image').digest('hex'));
   const sync = await call('sync_project_assets', { projectId: 'game', destination, manifest: 'json' });
   assert.ok(!sync.isError, JSON.stringify(sync.content));
   assert.equal(sync.structuredContent.copied, 2);
@@ -297,7 +298,6 @@ test('MCP and HTTP writes respect the native process lock and require an approve
 
   const incrementalDestination = join(profile, 'incremental assets');
   mkdirSync(incrementalDestination);
-  db.prepare("UPDATE assets SET sha256 = ? WHERE id = 'forest'").run(createHash('sha256').update('original image').digest('hex'));
   const incrementalRequest = { projectId: 'game', destination: incrementalDestination, manifest: 'json' };
   const preview = await call('sync_project_assets', { ...incrementalRequest, mode: 'preview' });
   assert.ok(!preview.isError, JSON.stringify(preview.content));

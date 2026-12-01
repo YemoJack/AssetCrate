@@ -44,6 +44,7 @@ struct MediaPreview: View {
     let snapshot: LibrarySnapshot
     let asset: LibraryAsset
     let loader: ImageLoader
+    var version: VersionPreviewSource?
     @Environment(\.dismiss) private var dismiss
     @State private var original: URL?
     @State private var loaded = false
@@ -51,13 +52,13 @@ struct MediaPreview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(asset.name).font(.headline).lineLimit(1)
+                Text(version.map { "\(asset.name) · v\($0.number)" } ?? asset.name).font(.headline).lineLimit(1)
                 Spacer()
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if let original {
                 switch asset.mediaKind {
-                case .audio: AudioPreview(asset: asset, snapshot: snapshot, url: original, loader: loader)
+                case .audio: AudioPreview(asset: asset, snapshot: snapshot, url: original, loader: loader, usesCurrentThumbnail: version == nil)
                 case .model: ModelPreview(asset: asset, url: original)
                 case .video: VideoPreview(url: original)
                 case .font: FontPreview(url: original)
@@ -72,7 +73,11 @@ struct MediaPreview: View {
         .padding()
         .frame(minWidth: 550, minHeight: asset.mediaKind == .audio ? 280 : 500)
         .task {
-            original = await Task.detached { snapshot.originalURL(for: asset) }.value
+            if let version {
+                original = version.url
+            } else {
+                original = await Task.detached { snapshot.originalURL(for: asset) }.value
+            }
             loaded = true
         }
     }
@@ -210,6 +215,7 @@ private struct AudioPreview: View {
     let snapshot: LibrarySnapshot
     let url: URL
     let loader: ImageLoader
+    let usesCurrentThumbnail: Bool
     @State private var player: AVAudioPlayer?
     @State private var decodedAudio: DecodedAudioPreview?
     @State private var wave: CGImage?
@@ -252,7 +258,7 @@ private struct AudioPreview: View {
             }
         }
         .task {
-            let thumbnail = await loader.thumbnail(for: asset, in: snapshot)
+            let thumbnail = usesCurrentThumbnail ? await loader.thumbnail(for: asset, in: snapshot) : nil
             do {
                 try Task.checkCancellation()
                 wave = thumbnail?.image

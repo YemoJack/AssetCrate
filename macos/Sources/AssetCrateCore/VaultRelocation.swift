@@ -52,7 +52,8 @@ extension LibraryStore {
             let sources = try library.assets.filter { $0.storageMode == "managed" }.map { asset in
                 guard safeChild(asset.id), let source = library.originalURL(for: asset),
                       let info = try statIfPresent(source) else { throw VaultMoveError.missing(asset.name) }
-                return SourceFile(id: asset.id, url: source, state: FileState(info))
+                let versions = try queue.read { try VersionStorage.history(for: asset.id, db: $0) }
+                return SourceFile(id: asset.id, url: source, state: FileState(info), versions: versions)
             }
             try queue.write { db in
                 try db.execute(sql: "INSERT INTO assetcrate_vault_move VALUES (1, ?, ?, ?, 0)",
@@ -71,7 +72,20 @@ extension LibraryStore {
                     let subdirectory = target.appendingPathComponent(source.id, isDirectory: true)
                     try FileManager.default.createDirectory(at: subdirectory, withIntermediateDirectories: false)
                     let output = subdirectory.appendingPathComponent(source.url.lastPathComponent)
-                    try FileManager.default.copyItem(at: source.url, to: output)
+                    try cloneOrCopy(source.url, to: output)
+                    let from = VersionStorage(original: source.url)
+                    let to = VersionStorage(original: output)
+                    let portable = try from.readHistory(for: source.id)
+                    guard portable?.0 == source.versions else { throw AssetVersionError.invalidManifest }
+                    if let (history, state) = portable {
+                        var copiedObjects: Set<String> = []
+                        for version in history.versions where copiedObjects.insert(version.objectPath).inserted {
+                            let verified = try from.verifiedObject(version)
+                            try to.save(version, from: verified.url, state: verified.state)
+                        }
+                        guard try state.matches(from.manifest) else { throw ImportError.sourceChanged }
+                        try to.write(history)
+                    }
                     let hash = try sha256(source.url)
                     guard let copied = try statIfPresent(output), isType(copied, S_IFREG),
                           copied.st_size == source.state.size, try sha256(output) == hash,
@@ -82,6 +96,9 @@ extension LibraryStore {
                             """, arguments: [FileState(copied).fingerprint, hash, source.id])
                     }
                 }
+                for source in sources {
+                    guard try source.state.matches(source.url) else { throw ImportError.sourceChanged }
+                }
                 try queue.write { db in
                     for entry in try VaultMove.entries(db) {
                         let output = entry.file(in: target)
@@ -90,10 +107,14 @@ extension LibraryStore {
                             throw ImportError.sourceChanged
                         }
                         try db.execute(sql: """
-                            UPDATE assets SET file_path = ?, file_identity = ?, sha256 = ?, size = ?, file_modified = ?
+                            UPDATE assets SET file_path = ?,
+                                file_identity = CASE WHEN sha256 IS ? THEN ? ELSE NULL END,
+                                file_modified = CASE WHEN sha256 IS ? THEN ? ELSE NULL END,
+                                file_changed = CASE WHEN sha256 IS ? THEN ? ELSE NULL END,
+                                file_status = CASE WHEN sha256 IS ? THEN 'ok' ELSE 'pending_version' END
                             WHERE id = ? AND file_path = ? AND storage_mode = 'managed'
-                            """, arguments: [output.path, FileState(info).identity, entry.hash, info.st_size, FileState(info).modification,
-                                              entry.id, entry.file(in: move.oldAssets).path])
+                            """, arguments: [output.path, entry.hash, FileState(info).identity, entry.hash, FileState(info).modification, entry.hash, FileState(info).change,
+                                              entry.hash, entry.id, entry.file(in: move.oldAssets).path])
                         guard db.changesCount == 1 else { throw ImportError.sourceChanged }
                     }
                     try db.execute(sql: "UPDATE vault_location SET root_path = ?, assets_path = ? WHERE id = 1",
@@ -126,6 +147,7 @@ private struct SourceFile {
     let id: String
     let url: URL
     let state: FileState
+    let versions: AssetVersionHistory?
 }
 
 private struct MoveEntry {
@@ -214,22 +236,30 @@ private struct VaultMove {
                 let source = entry.file(in: oldAssets)
                 let output = entry.file(in: target)
                 do {
-                    // An old mount can be offline. Recheck its parent and the new file before unlinking anything.
-                    if try statIfPresent(source) == nil {
-                        try requireDirectory(oldAssets.deletingLastPathComponent(), create: false)
-                        continue
-                    }
+                    // A cleanup attempt can resume after the original or some objects have been removed.
+                    try requireDirectory(oldAssets.deletingLastPathComponent(), create: false)
+                    guard try statIfPresent(source.deletingLastPathComponent()) != nil else { continue }
+                    try requireDirectory(source.deletingLastPathComponent(), create: false)
                     if allReferences.contains(source.path) || managedPaths[entry.id] != output.path {
                         preserved.append("「\(entry.filename)」仍被引用或已不在新库中，旧副本已保留。")
                         continue
                     }
-                    guard canonicalFileURL(source)?.path == source.path, canonicalFileURL(output)?.path == output.path,
-                          let sourceInfo = try statIfPresent(source), let copyInfo = try statIfPresent(output),
-                          isType(sourceInfo, S_IFREG), isType(copyInfo, S_IFREG),
-                          FileState(sourceInfo).fingerprint == entry.sourceState,
-                          FileState(copyInfo).fingerprint == entry.targetState,
-                          let hash = entry.hash, try sha256(output) == hash else { throw ImportError.sourceChanged }
-                    try removeStagedFile(source)
+                    let versioned = VersionStorage(original: output)
+                    let history = try queue.read { try VersionStorage.history(for: entry.id, db: $0) }
+                    guard try versioned.readHistory(for: entry.id)?.0 == history else { throw AssetVersionError.invalidManifest }
+                    var checkedObjects: Set<String> = []
+                    for version in history?.versions ?? [] where checkedObjects.insert(version.objectPath).inserted {
+                        _ = try versioned.verifiedObject(version)
+                    }
+                    if let sourceInfo = try statIfPresent(source) {
+                        guard canonicalFileURL(source)?.path == source.path, canonicalFileURL(output)?.path == output.path,
+                              let copyInfo = try statIfPresent(output), isType(sourceInfo, S_IFREG), isType(copyInfo, S_IFREG),
+                              FileState(sourceInfo).fingerprint == entry.sourceState,
+                              FileState(copyInfo).fingerprint == entry.targetState,
+                              let hash = entry.hash, try sha256(output) == hash else { throw ImportError.sourceChanged }
+                        try removeStagedFile(source)
+                    }
+                    try VersionStorage(original: source).removeFiles()
                     try removePortableMetadata(beside: source, assetId: entry.id)
                     _ = rmdir(source.deletingLastPathComponent().path)
                 } catch {
@@ -252,7 +282,10 @@ private struct VaultMove {
                         try removeStagedFile(output)
                     }
                     let parent = output.deletingLastPathComponent()
-                    if canonicalFileURL(parent)?.path == parent.path { _ = rmdir(parent.path) }
+                    if canonicalFileURL(parent)?.path == parent.path {
+                        try VersionStorage(original: output).removeFiles()
+                        _ = rmdir(parent.path)
+                    }
                 } catch {
                     problems.append("「\(entry.filename)」的搬迁临时副本未清理。\(error.localizedDescription)")
                 }

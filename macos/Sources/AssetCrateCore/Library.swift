@@ -21,9 +21,12 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
     public let storageMode: String
     public let generation: ImageGenerationMetadata?
     public let durationMS: Int64?
+    public let currentVersion: Int?
+    public let hasUnconfirmedOriginal: Bool
     let fileIdentity: String?
     let contentHash: String?
     let fileModified: String?
+    let fileChanged: String?
 
     public var mediaKind: AssetMediaKind { AssetMediaKind(mimeType: mimeType) }
 
@@ -49,6 +52,9 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
         fileIdentity = row["file_identity"]
         contentHash = row["sha256"]
         fileModified = row["file_modified"]
+        fileChanged = row["file_changed"]
+        currentVersion = row["current_version"]
+        hasUnconfirmedOriginal = (row["file_status"] as String?) == "pending_version"
         let tagsJSON: String = row["tags_json"]
         tags = (try? JSONDecoder().decode([String].self, from: Data(tagsJSON.utf8))) ?? []
     }
@@ -165,7 +171,7 @@ public enum LibraryStore {
         let index = try existingIndex(url)
         let queue = try reader(index)
         if let opened = try queue.read({ db in
-            try OriginalUpdate.needsRecovery(in: db) ? nil : snapshot(db: db, index: index)
+            try OriginalUpdate.needsRecovery(in: db) || VersionStorage.needsRecovery(in: db) ? nil : snapshot(db: db, index: index)
         }) { return opened }
         try withWritableIndex(index, mirror: false) { _, _ in }
         return try queue.read { try snapshot(db: $0, index: index) }
@@ -252,6 +258,7 @@ public enum LibraryStore {
             ("file_identity", "NULL"), ("storage_mode", "'legacy_external'"),
             ("generation_json", "NULL"), ("duration_ms", "NULL"),
             ("sha256", "NULL"), ("file_modified", "NULL"),
+            ("current_version", "NULL"), ("file_status", "NULL"), ("file_changed", "NULL"),
         ].map { name, fallback in columns.contains(name) ? name : "\(fallback) AS \(name)" }.joined(separator: ", ")
         let assets = try Row.fetchAll(db, sql: """
             SELECT id, name, file_path, thumbnail_path, mime_type, width, height, size,

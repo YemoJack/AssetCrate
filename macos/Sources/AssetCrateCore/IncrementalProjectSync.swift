@@ -20,6 +20,9 @@ public struct ProjectSyncPreview: Encodable, Sendable {
         public let sourceSha256: String?
         public let targetSha256: String?
         public let deliveredSha256: String?
+        public let sourceVersion: Int?
+        public let targetVersion: Int?
+        public let deliveredVersion: Int?
         public let detail: String?
         public let canOverwrite: Bool
         fileprivate let targetIdentity: String?
@@ -28,7 +31,7 @@ public struct ProjectSyncPreview: Encodable, Sendable {
         public var id: String { assetId }
 
         private enum CodingKeys: String, CodingKey {
-            case assetId, name, path, status, sourceSha256, targetSha256, deliveredSha256, detail, canOverwrite
+            case assetId, name, path, status, sourceSha256, targetSha256, deliveredSha256, sourceVersion, targetVersion, deliveredVersion, detail, canOverwrite
         }
     }
 
@@ -69,7 +72,7 @@ extension LibraryStore {
     public static func previewProjectSync(_ request: ProjectSyncRequest, in location: URL) throws -> ProjectSyncPreview {
         let index = try existingIndex(location)
         let (context, history) = try reader(index).read { db in
-            guard try !OriginalUpdate.needsRecovery(in: db) else { throw ProjectSyncError.libraryRecovery }
+            guard try !OriginalUpdate.needsRecovery(in: db), try !VersionStorage.needsRecovery(in: db) else { throw ProjectSyncError.libraryRecovery }
             let context = try ProjectSyncContext(request, library: snapshot(db: db, index: index))
             return (context, try SyncHistory.load(for: context.request, db: db))
         }
@@ -235,7 +238,7 @@ private enum SyncHistory {
         try db.execute(sql: """
             CREATE TABLE IF NOT EXISTS assetcrate_sync_deliveries (
                 project_id TEXT NOT NULL, category_id TEXT NOT NULL, destination TEXT NOT NULL,
-                asset_id TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
+                asset_id TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, version INTEGER,
                 PRIMARY KEY (project_id, category_id, destination, asset_id)
             );
             CREATE TABLE IF NOT EXISTS assetcrate_sync_preferences (
@@ -243,16 +246,20 @@ private enum SyncHistory {
                 PRIMARY KEY (project_id, category_id)
             );
             """)
+        if try !db.columns(in: "assetcrate_sync_deliveries").contains(where: { $0.name == "version" }) {
+            try db.execute(sql: "ALTER TABLE assetcrate_sync_deliveries ADD COLUMN version INTEGER")
+        }
     }
 
     static func load(for request: ProjectSyncRequest, db: Database) throws -> [String: Delivery] {
         guard try db.tableExists("assetcrate_sync_deliveries") else { return [:] }
+        let version = try db.columns(in: "assetcrate_sync_deliveries").contains { $0.name == "version" }
         let rows = try Row.fetchAll(db, sql: """
-            SELECT asset_id, name, path, sha256 FROM assetcrate_sync_deliveries
+            SELECT asset_id, name, path, sha256, \(version ? "version" : "NULL AS version") FROM assetcrate_sync_deliveries
             WHERE project_id = ? AND category_id = ? AND destination = ?
             """, arguments: key(request))
         return Dictionary(uniqueKeysWithValues: rows.map { row in
-            (row["asset_id"], Delivery(name: row["name"], path: row["path"], hash: row["sha256"]))
+            (row["asset_id"], Delivery(name: row["name"], path: row["path"], hash: row["sha256"], version: row["version"]))
         })
     }
 
@@ -265,11 +272,11 @@ private enum SyncHistory {
 
     static func record(_ resource: ProjectSyncResult.Resource, for request: ProjectSyncRequest, db: Database) throws {
         try db.execute(sql: """
-            INSERT INTO assetcrate_sync_deliveries (project_id, category_id, destination, asset_id, name, path, sha256)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO assetcrate_sync_deliveries (project_id, category_id, destination, asset_id, name, path, sha256, version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (project_id, category_id, destination, asset_id)
-                DO UPDATE SET name = excluded.name, path = excluded.path, sha256 = excluded.sha256
-            """, arguments: key(request) + [resource.assetId, resource.name, resource.path, resource.sha256])
+                DO UPDATE SET name = excluded.name, path = excluded.path, sha256 = excluded.sha256, version = excluded.version
+            """, arguments: key(request) + [resource.assetId, resource.name, resource.path, resource.sha256, resource.version])
     }
 
     @discardableResult
@@ -289,10 +296,11 @@ private enum SyncHistory {
         let name: String
         let path: String
         let hash: String
+        let version: Int?
     }
 }
 
-private struct SyncFileContents {
+struct SyncFileContents {
     let url: URL
     let state: FileState
     let hash: String
@@ -346,6 +354,7 @@ private extension ProjectSyncContext {
             if !inScope {
                 removed.append(.init(entry: .init(assetId: id, name: record.name, path: record.path, status: .removed,
                                                   sourceSha256: nil, targetSha256: nil, deliveredSha256: record.hash,
+                                                  sourceVersion: nil, targetVersion: nil, deliveredVersion: record.version,
                                                   detail: missing ? "工程文件已不存在，同步时将清理交付记录。" : nil,
                                                   canOverwrite: false, targetIdentity: nil, canReleasePath: missing)))
             }
@@ -363,14 +372,13 @@ private extension ProjectSyncContext {
                     path = try nextPath(folder: folder, name: filename(asset.name), usedPaths: &usedPaths)
                 }
                 let targetURL = try targetURL(for: path, createParent: false)
-                guard let url = library.originalURL(for: asset), let contents = try SyncFileContents.read(url) else {
-                    throw CocoaError(.fileNoSuchFile)
-                }
-                if asset.storageMode == "managed", let hash = asset.contentHash, hash != contents.hash {
-                    throw ProjectSyncError.originalChanged
-                }
+                let contents = try confirmedSyncSource(asset, in: library)
                 source = contents
                 let target = try SyncFileContents.read(targetURL)
+                let targetVersion = target.flatMap { file -> Int? in
+                    if file.hash == prior?.hash, let delivered = prior?.version { return delivered }
+                    return file.hash == contents.hash ? asset.currentVersion : nil
+                }
                 let status: ProjectSyncPreview.Status
                 if let target {
                     if target.hash == contents.hash { status = .unchanged }
@@ -382,7 +390,9 @@ private extension ProjectSyncContext {
                 let detail = status == .conflict ? (prior == nil ? "目标已有同名文件，且内容不同。" : "工程文件与上次交付内容不同。") : nil
                 output.append(.init(entry: .init(assetId: asset.id, name: asset.name, path: path, status: status,
                                                  sourceSha256: contents.hash, targetSha256: target?.hash,
-                                                 deliveredSha256: prior?.hash, detail: detail, canOverwrite: status == .conflict,
+                                                 deliveredSha256: prior?.hash,
+                                                 sourceVersion: asset.currentVersion, targetVersion: targetVersion,
+                                                 deliveredVersion: prior?.version, detail: detail, canOverwrite: status == .conflict,
                                                  targetIdentity: target?.state.identity),
                                     source: contents, target: target, mimeType: asset.mimeType))
             } catch is CancellationError {
@@ -390,6 +400,7 @@ private extension ProjectSyncContext {
             } catch {
                 output.append(.init(entry: .init(assetId: asset.id, name: asset.name, path: path, status: .conflict,
                                                  sourceSha256: source?.hash, targetSha256: nil, deliveredSha256: prior?.hash,
+                                                 sourceVersion: asset.currentVersion, targetVersion: nil, deliveredVersion: prior?.version,
                                                  detail: error.localizedDescription, canOverwrite: false, targetIdentity: nil)))
             }
         }
@@ -425,7 +436,7 @@ private extension ProjectSyncContext {
             state = try stageAndPublish(source, to: target, expected: candidate.target, path: entry.path)
         }
         let resource = ProjectSyncResult.Resource(assetId: entry.id, name: entry.name, path: entry.path,
-                                                  mimeType: mimeType, sha256: source.hash)
+                                                  mimeType: mimeType, sha256: source.hash, version: entry.sourceVersion)
         return DeliveredSyncFile(resource: resource, url: target, state: state, source: source)
     }
 
@@ -437,7 +448,7 @@ private extension ProjectSyncContext {
         defer { if !keepScratch { try? manager.removeItem(at: temporary) } }
         guard let scratch = canonicalFileURL(temporary) else { throw MutationError.unsafeDirectory }
         let staged = scratch.appendingPathComponent(target.lastPathComponent)
-        try manager.copyItem(at: source.url, to: staged)
+        try copyWorkingFile(source.url, to: staged)
         guard let stagedContents = try SyncFileContents.read(staged), stagedContents.hash == source.hash,
               try source.state.matches(source.url), try targetURL(for: path, createParent: false).path == target.path,
               try matchesTarget(expected, at: target)
@@ -488,3 +499,18 @@ private func nextPath(folder: String, name: String, usedPaths: inout Set<String>
 }
 
 private func pathKey(_ path: String) -> String { path.precomposedStringWithCanonicalMapping.lowercased() }
+
+func confirmedSyncSource(_ asset: LibraryAsset, in library: LibrarySnapshot) throws -> SyncFileContents {
+    if let version = asset.currentVersion {
+        guard let storage = VersionStorage(asset: asset, assets: library.assetsURL), let hash = asset.contentHash else {
+            throw AssetVersionError.unavailable(version)
+        }
+        let confirmed = try storage.verifiedObject(hash: hash, size: asset.size, version: version)
+        return SyncFileContents(url: confirmed.url, state: confirmed.state, hash: hash)
+    }
+    guard let url = library.originalURL(for: asset), let contents = try SyncFileContents.read(url) else {
+        throw CocoaError(.fileNoSuchFile)
+    }
+    if asset.storageMode == "managed", contents.hash != asset.contentHash { throw ProjectSyncError.originalChanged }
+    return contents
+}

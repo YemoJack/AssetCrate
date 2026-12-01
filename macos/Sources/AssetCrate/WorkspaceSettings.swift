@@ -109,7 +109,7 @@ struct WorkspaceSettings: View {
             }
             Button("取消", role: .cancel) {}
         } message: { deletion in
-            Text("将删除「\(deletion.project.name)」及其分类，并将只属于该项目的素材原文件移到废纸篓。仍属于其他项目的素材会保留。")
+            Text("将删除「\(deletion.project.name)」及其分类，并将只属于该项目的素材原文件移到废纸篓。这些素材的版本历史也会移除。仍属于其他项目的素材会保留。")
         }
     }
 
