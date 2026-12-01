@@ -157,13 +157,28 @@ struct AssetCollection: NSViewRepresentable {
         func fileMenu(at path: IndexPath) -> NSMenu? {
             guard let asset = asset(at: path) else { return nil }
             let menu = NSMenu()
-            for action in AssetFileAction.allCases {
-                let item = menu.addItem(withTitle: action.title, action: #selector(performFileAction(_:)), keyEquivalent: "")
-                item.target = self
-                item.tag = action.rawValue
-                item.representedObject = asset
+            if asset.storageMode == "managed" {
+                let update = NSMenu(title: AssetFileAction.updateTitle)
+                for action in AssetFileAction.updateSources { update.addItem(fileMenuItem(action, for: asset)) }
+                let item = NSMenuItem(title: AssetFileAction.updateTitle, action: nil, keyEquivalent: "")
+                item.submenu = update
+                menu.addItem(item)
+                menu.addItem(fileMenuItem(.rereadOriginal, for: asset))
             }
+            menu.addItem(fileMenuItem(.rename, for: asset))
+            menu.addItem(.separator())
+            for action in [AssetFileAction.copyFile, .copyPath] { menu.addItem(fileMenuItem(action, for: asset)) }
+            menu.addItem(.separator())
+            for action in [AssetFileAction.openDefault, .reveal, .export] { menu.addItem(fileMenuItem(action, for: asset)) }
             return menu
+        }
+
+        private func fileMenuItem(_ action: AssetFileAction, for asset: LibraryAsset) -> NSMenuItem {
+            let item = NSMenuItem(title: action.title, action: #selector(performFileAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = action.rawValue
+            item.representedObject = asset
+            return item
         }
 
         @objc private func performFileAction(_ sender: NSMenuItem) {

@@ -239,7 +239,7 @@ extension LibraryStore {
             ("storage_mode", "TEXT NOT NULL DEFAULT 'legacy_external'"),
             ("original_source_path", "TEXT"), ("file_status", "TEXT NOT NULL DEFAULT 'ok'"),
             ("generation_json", "TEXT"),
-            ("duration_ms", "INTEGER"),
+            ("duration_ms", "INTEGER"), ("file_modified", "TEXT"),
         ]
         for (name, type) in additions where !columns.contains(name) {
             try db.execute(sql: "ALTER TABLE assets ADD COLUMN \(name) \(type)")
@@ -348,22 +348,22 @@ private struct ManagedImporter {
                     try db.execute(sql: """
                         UPDATE assets SET name = ?, file_path = ?, mime_type = ?, size = ?, width = ?, height = ?,
                             thumbnail_path = ?, file_identity = ?, sha256 = ?, storage_mode = 'managed',
-                            original_source_path = COALESCE(original_source_path, ?), file_status = 'ok', generation_json = ?, duration_ms = ?
+                            original_source_path = COALESCE(original_source_path, ?), file_status = 'ok', generation_json = ?, duration_ms = ?, file_modified = ?
                         WHERE id = ? AND storage_mode = 'legacy_external'
                         """, arguments: [file.filename, destination.path, mime, state.size, dimensions.width,
                                           dimensions.height, thumbnailPath, FileState(copied).identity, hash, source.path,
-                                          generation, dimensions.durationMS, file.id])
+                                          generation, dimensions.durationMS, FileState(copied).modification, file.id])
                     guard db.changesCount == 1 else { throw MutationError.invalidAssets }
                 } else {
                     try db.execute(sql: """
                         INSERT INTO assets (
                             id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status, imported_at,
-                            file_identity, sha256, storage_mode, original_source_path, file_status, generation_json, duration_ms
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?, ?, 'managed', ?, 'ok', ?, ?)
+                            file_identity, sha256, storage_mode, original_source_path, file_status, generation_json, duration_ms, file_modified
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?)
                         """, arguments: [
                             file.id, file.filename, destination.path, mime, state.size, dimensions.width, dimensions.height,
                             thumbnailPath, nowMilliseconds(), FileState(copied).identity, hash, source.path,
-                            generation, dimensions.durationMS,
+                            generation, dimensions.durationMS, FileState(copied).modification,
                         ])
                 }
                 _ = try target?.attach(file.id, db: db)
@@ -465,6 +465,8 @@ struct FileState: Sendable {
         modified = info.st_mtimespec
         changed = info.st_ctimespec
     }
+
+    var modification: String { "\(modified.tv_sec):\(modified.tv_nsec)" }
 
     func matches(_ url: URL) throws -> Bool {
         guard let info = try statIfPresent(url), isType(info, S_IFREG) else { return false }

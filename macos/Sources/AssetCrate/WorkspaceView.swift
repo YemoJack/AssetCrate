@@ -14,6 +14,7 @@ struct WorkspaceView: View {
     @State private var scopeNavigation: Task<Void, Never>?
     @State private var canvasSize = CGSize.zero
     @State private var projectDraft: ProjectDraft?
+    @State private var assetToLocate: String?
     @State private var assignment: AssignmentDraft?
     @State private var showsSidebar = true
     @State private var showsInspector = true
@@ -85,7 +86,12 @@ struct WorkspaceView: View {
                 .accessibilityHidden(true)
         }
         .onChange(of: workspace.scope) {
-            workspace.selection.removeAll()
+            if let assetToLocate, workspace.scope == .all {
+                workspace.selection = [assetToLocate]
+                self.assetToLocate = nil
+            } else {
+                workspace.selection.removeAll()
+            }
             if let projectID = workspace.scope.projectID { expandedProjects.insert(projectID) }
         }
         .sheet(item: $preview) { request in
@@ -179,12 +185,32 @@ struct WorkspaceView: View {
     }
 
     private func alert(_ feedback: Workspace.Feedback) -> Alert {
+        if let id = feedback.locateAsset {
+            return Alert(title: Text(feedback.title), message: Text(feedback.message),
+                         primaryButton: .default(Text("定位素材")) { locateAsset(id) }, secondaryButton: .cancel(Text("好")))
+        }
         if let folder = feedback.reveal {
             return Alert(title: Text(feedback.title), message: Text(feedback.message),
                          primaryButton: .default(Text("打开导出文件夹")) { NSWorkspace.shared.open(folder) },
                          secondaryButton: .cancel(Text("好")))
         }
         return Alert(title: Text(feedback.title), message: Text(feedback.message), dismissButton: .default(Text("好")))
+    }
+
+    private func locateAsset(_ id: String) {
+        scopeNavigation?.cancel()
+        workspace.query = ""
+        format = nil
+        mediaKind = nil
+        tag = nil
+        rating = 0
+        favoritesOnly = false
+        if workspace.scope == .all {
+            workspace.selection = [id]
+        } else {
+            assetToLocate = id
+            workspace.scope = .all
+        }
     }
 
     // MARK: - 左侧极简侧栏（参考 Sooty 风格）

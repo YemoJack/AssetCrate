@@ -19,6 +19,8 @@ struct AssetInspector: View {
     @State private var notes = ""
     @State private var copying = false
     @State private var mediaDetail: String?
+    @State private var originalModified = false
+    @State private var activation = 0
 
     private var fieldSurface: Color {
         colorScheme == .dark ? Color.white.opacity(0.06) : Color.white
@@ -59,6 +61,10 @@ struct AssetInspector: View {
                 previewCard
                 headerSummary
                 actionRow
+                if originalModified { originalChangedNotice }
+                ForEach(snapshot.originalBackups.filter { $0.assetID == asset.id }) { backup in
+                    originalBackupNotice(backup)
+                }
                 tagsSection
                 membershipsSection
                 notesSection
@@ -93,6 +99,14 @@ struct AssetInspector: View {
                 image = thumbnail
             }
         }
+        .task(id: OriginalCheck(index: snapshot.indexURL, asset: asset, activation: activation, loading: workspace.loading)) {
+            guard asset.storageMode == "managed", !workspace.loading else { return }
+            let changed = await Task.detached { (try? LibraryStore.originalWasModified(asset, in: snapshot)) == true }.value
+            if !Task.isCancelled { originalModified = changed }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            activation += 1
+        }
         .onAppear { notes = asset.notes }
         .onChange(of: asset.notes) { notes = asset.notes }
     }
@@ -101,6 +115,43 @@ struct AssetInspector: View {
         let path: String
         let thumbnailPath: String
         let loader: ObjectIdentifier
+    }
+
+    private struct OriginalCheck: Equatable {
+        let index: URL
+        let asset: LibraryAsset
+        let activation: Int
+        let loading: Bool
+    }
+
+    private var originalChangedNotice: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("原件可能已被外部修改", systemImage: "exclamationmark.triangle")
+            Button("重新读取原件") { workspace.rereadOriginal(asset) }
+                .controlSize(.small)
+                .disabled(workspace.loading)
+        }
+        .font(.system(size: 12))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func originalBackupNotice(_ backup: OriginalBackup) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("旧原件待移入废纸篓", systemImage: "exclamationmark.triangle")
+            Text(backup.url.path)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([backup.url]) }
+            Button("重试移入废纸篓") { workspace.retryTrashing(backup) }
+                .disabled(workspace.loading)
+        }
+        .controlSize(.small)
+        .font(.system(size: 12))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var previewCard: some View {
@@ -202,43 +253,31 @@ struct AssetInspector: View {
                 .disabled(workspace.loading)
 
                 if let original {
-                    Button {
-                        workspace.export([asset.id], scope: .all)
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 26, height: 26)
-                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .help("导出素材")
-                    .accessibilityLabel("导出")
-
-                    Button {
-                        workspace.performFileAction(.reveal, for: asset)
-                    } label: {
-                        Image(systemName: "folder")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 26, height: 26)
-                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .help("在 Finder 中显示")
-                    .accessibilityLabel("在 Finder 中显示")
+                    inspectorFileButton(.copyFile, icon: "doc.on.doc")
+                    inspectorFileButton(.reveal, icon: "folder")
 
                     Menu {
-                        Button("用默认应用打开") { workspace.openWithDefaultApp(asset) }
-                        Button(AssetFileAction.copyFile.title) { workspace.performFileAction(.copyFile, for: asset) }
+                        if asset.storageMode == "managed" {
+                            Menu(AssetFileAction.updateTitle) {
+                                ForEach(AssetFileAction.updateSources, id: \.rawValue) { action in
+                                    Button(action.title) { workspace.performFileAction(action, for: asset) }
+                                }
+                            }
+                            .disabled(workspace.loading)
+                            Button(AssetFileAction.rereadOriginal.title) {
+                                workspace.performFileAction(.rereadOriginal, for: asset)
+                            }
+                            .disabled(workspace.loading)
+                            Divider()
+                        }
+
+                        Button(AssetFileAction.openDefault.title) { workspace.performFileAction(.openDefault, for: asset) }
+                        Button(AssetFileAction.copyPath.title) { workspace.performFileAction(.copyPath, for: asset) }
                         if AssetMedia.canCopyPNG(mimeType: asset.mimeType) {
                             Button("复制透明 PNG") { copyPNG(original) }.disabled(copying)
                         }
-                        Button(AssetFileAction.copyPath.title) { workspace.performFileAction(.copyPath, for: asset) }
-                        Button("在 Finder 中显示") {
-                            workspace.performFileAction(.reveal, for: asset)
-                        }
-                        Button("导出…") { workspace.export([asset.id], scope: .all) }
+                        Divider()
+                        Button(AssetFileAction.export.title) { workspace.performFileAction(.export, for: asset) }
                         Divider()
                         Button("移到废纸篓…", role: .destructive) { workspace.delete([asset.id]) }
                     } label: {
@@ -256,6 +295,21 @@ struct AssetInspector: View {
                 }
             }
         }
+    }
+
+    private func inspectorFileButton(_ action: AssetFileAction, icon: String) -> some View {
+        Button {
+            workspace.performFileAction(action, for: asset)
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .frame(width: 26, height: 26)
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(action.title)
+        .accessibilityLabel(action.title)
     }
 
     private var tagsSection: some View {

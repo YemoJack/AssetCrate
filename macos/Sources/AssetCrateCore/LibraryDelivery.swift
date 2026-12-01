@@ -155,6 +155,12 @@ extension LibraryStore {
 
 func removeUnusedThumbnail(for asset: LibraryAsset, in library: LibrarySnapshot, queue: DatabaseQueue) throws {
     guard let thumbnail = library.thumbnailURL(for: asset), thumbnail.path == asset.thumbnailPath else { return }
+    try removeUnusedThumbnail(at: thumbnail, in: library.indexURL, queue: queue)
+}
+
+func removeUnusedThumbnail(at thumbnail: URL, in index: URL, queue: DatabaseQueue) throws {
+    let root = index.deletingLastPathComponent().appendingPathComponent("thumbnails", isDirectory: true)
+    guard thumbnail.path.hasPrefix(root.path + "/"), canonicalFileURL(thumbnail)?.path == thumbnail.path else { return }
     let referenced = try queue.read { db in
         try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM assets WHERE thumbnail_path = ?)",
                           arguments: [thumbnail.path]) == true

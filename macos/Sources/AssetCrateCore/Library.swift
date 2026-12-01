@@ -21,6 +21,8 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
     public let generation: ImageGenerationMetadata?
     public let durationMS: Int64?
     let fileIdentity: String?
+    let contentHash: String?
+    let fileModified: String?
 
     public var mediaKind: AssetMediaKind { AssetMediaKind(mimeType: mimeType) }
 
@@ -44,6 +46,8 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
             generation = try? JSONDecoder().decode(ImageGenerationMetadata.self, from: Data(generationJSON.utf8))
         } else { generation = nil }
         fileIdentity = row["file_identity"]
+        contentHash = row["sha256"]
+        fileModified = row["file_modified"]
         let tagsJSON: String = row["tags_json"]
         tags = (try? JSONDecoder().decode([String].self, from: Data(tagsJSON.utf8))) ?? []
     }
@@ -83,6 +87,7 @@ public struct LibrarySnapshot: Sendable {
     public let memberships: [LibraryMembership]
     public let projectCountByAsset: [String: Int]
     public let hasPendingVaultMove: Bool
+    public let originalBackups: [OriginalBackup]
 
     public func matching(_ scope: LibraryScope, query: String) -> [LibraryAsset] {
         let allowedIDs: Set<String>?
@@ -157,7 +162,12 @@ public enum LibraryStore {
 
     public static func open(_ url: URL) throws -> LibrarySnapshot {
         let index = try existingIndex(url)
-        return try reader(index).read { try snapshot(db: $0, index: index) }
+        let queue = try reader(index)
+        if let opened = try queue.read({ db in
+            try OriginalUpdate.needsRecovery(in: db) ? nil : snapshot(db: db, index: index)
+        }) { return opened }
+        try withWritableIndex(index, mirror: false) { _, _ in }
+        return try queue.read { try snapshot(db: $0, index: index) }
     }
 
     public static func originalURL(for id: String, in url: URL) throws -> URL? {
@@ -227,6 +237,7 @@ public enum LibraryStore {
         let optional = [
             ("file_identity", "NULL"), ("storage_mode", "'legacy_external'"),
             ("generation_json", "NULL"), ("duration_ms", "NULL"),
+            ("sha256", "NULL"), ("file_modified", "NULL"),
         ].map { name, fallback in columns.contains(name) ? name : "\(fallback) AS \(name)" }.joined(separator: ", ")
         let assets = try Row.fetchAll(db, sql: """
             SELECT id, name, file_path, thumbnail_path, mime_type, width, height, size,
@@ -251,7 +262,8 @@ public enum LibraryStore {
         let counts = memberships.reduce(into: [String: Int]()) { $0[$1.assetID, default: 0] += 1 }
         return LibrarySnapshot(indexURL: index, vaultURL: vault, assetsURL: managed, assets: assets,
                                projects: projects, categories: categories, memberships: memberships,
-                               projectCountByAsset: counts, hasPendingVaultMove: pendingMove)
+                               projectCountByAsset: counts, hasPendingVaultMove: pendingMove,
+                               originalBackups: try OriginalUpdate.backups(in: db))
     }
 
     static func vaultLocation(db: Database, profile: URL) throws -> (URL, URL) {

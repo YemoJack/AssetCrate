@@ -39,7 +39,7 @@ struct AssetCrateApp: App {
                 Button("从剪贴板导入", action: workspace.importFromClipboard)
                     .keyboardShortcut("v", modifiers: [.command, .shift])
                     .disabled(!workspace.canImport)
-                Button("取消导入或重建", action: workspace.cancelMediaWork)
+                Button("取消素材处理", action: workspace.cancelMediaWork)
                     .disabled(!workspace.canCancelMediaOperation)
                 Button("移入托管库…") { workspace.chooseImport(.move) }
                     .disabled(!workspace.canImport)
@@ -72,8 +72,12 @@ struct AssetCrateApp: App {
     }
 }
 
-enum AssetFileAction: Int, CaseIterable {
+enum AssetFileAction: Int {
     case copyFile, copyPath, reveal, export, openDefault, rename
+    case updateFromFile, updateFromClipboard, rereadOriginal
+
+    static let updateTitle = "更新原件"
+    static let updateSources: [Self] = [.updateFromFile, .updateFromClipboard]
 
     var title: String {
         switch self {
@@ -83,6 +87,9 @@ enum AssetFileAction: Int, CaseIterable {
         case .export: "导出…"
         case .openDefault: "用默认应用打开"
         case .rename: "重命名…"
+        case .updateFromFile: "从文件更新…"
+        case .updateFromClipboard: "从剪贴板更新…"
+        case .rereadOriginal: "重新读取原件"
         }
     }
 }
@@ -127,6 +134,7 @@ final class Workspace: ObservableObject {
         let title: String
         let message: String
         var reveal: URL? = nil
+        var locateAsset: String? = nil
     }
 
     func openDefault() async {
@@ -250,12 +258,11 @@ final class Workspace: ObservableObject {
     func importFromClipboard() {
         guard canImport else { return }
         let clipboard = NSPasteboard.general
-        let urls = (clipboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
-            .filter { url in
-                var directory = ObjCBool(false)
-                guard url.isFileURL, FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) else { return false }
-                return directory.boolValue || AssetMedia.mimeType(forExtension: url.pathExtension) != nil
-            }
+        let urls = clipboardFileURLs(clipboard).filter { url in
+            var directory = ObjCBool(false)
+            guard url.isFileURL, FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) else { return false }
+            return directory.boolValue || AssetMedia.mimeType(forExtension: url.pathExtension) != nil
+        }
         if !urls.isEmpty {
             importFiles(urls, mode: .copy)
             return
@@ -266,25 +273,61 @@ final class Workspace: ObservableObject {
         }
         let target = scope
         runImport(into: target) { index in
+            try await image.withTemporaryFile { source in
+                try await LibraryStore.importFiles([source], into: index, mode: .copy, scope: target)
+            }
+        }
+    }
+
+    private func clipboardFileURLs(_ clipboard: NSPasteboard) -> [URL] {
+        clipboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+
+    private struct ClipboardImage: Sendable {
+        let data: Data
+        let fileExtension: String
+
+        func withTemporaryFile<T>(_ operation: (URL) async throws -> T) async throws -> T {
+            try Task.checkCancellation()
             let manager = FileManager.default
             let directory = manager.temporaryDirectory.appendingPathComponent("assetcrate-clipboard-\(UUID())", isDirectory: true)
             try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             defer { try? manager.removeItem(at: directory) }
-            let source = directory.appendingPathComponent("剪贴板图片").appendingPathExtension(image.format)
-            try image.data.write(to: source)
-            return try await LibraryStore.importFiles([source], into: index, mode: .copy, scope: target)
+            let source = directory.appendingPathComponent("剪贴板图片").appendingPathExtension(fileExtension)
+            try data.write(to: source)
+            return try await operation(source)
         }
     }
 
-    private func clipboardImage(_ clipboard: NSPasteboard) -> (data: Data, format: String)? {
-        for (type, format) in [(UTType.png, "png"), (.jpeg, "jpg"), (.gif, "gif"), (.webP, "webp")] {
+    private func clipboardImage(_ clipboard: NSPasteboard, matching mimeType: String? = nil) -> ClipboardImage? {
+        let formats: [(UTType, String)]
+        if let mimeType {
+            formats = AssetMedia.importTypes.compactMap { type in
+                guard type.conforms(to: .image), let ext = type.preferredFilenameExtension,
+                      AssetMedia.mimeType(forExtension: ext) == mimeType else { return nil }
+                return (type, ext)
+            }
+        } else {
+            formats = [(.png, "png"), (.jpeg, "jpg"), (.gif, "gif"), (.webP, "webp")]
+        }
+        for (type, ext) in formats {
             if let data = clipboard.data(forType: .init(type.identifier)), !data.isEmpty {
-                return (data, format)
+                return ClipboardImage(data: data, fileExtension: ext)
             }
         }
+
+        let encoding: NSBitmapImageRep.FileType
+        let ext: String
+        switch mimeType ?? "image/png" {
+        case "image/png": (encoding, ext) = (.png, "png")
+        case "image/jpeg": (encoding, ext) = (.jpeg, "jpg")
+        case "image/tiff": (encoding, ext) = (.tiff, "tiff")
+        default: return nil
+        }
         guard let image = NSImage(pasteboard: clipboard), let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
-        return (png, "png")
+              let bitmap = NSBitmapImageRep(data: tiff),
+              let data = bitmap.representation(using: encoding, properties: [:]) else { return nil }
+        return ClipboardImage(data: data, fileExtension: ext)
     }
 
     private func acceptsImport(into target: LibraryScope) -> Bool {
@@ -325,8 +368,8 @@ final class Workspace: ObservableObject {
         return confirmation.runModal() == .alertFirstButtonReturn
     }
 
-    func perform<T: Sendable>(_ title: String, reload: Bool = true,
-                              feedbackAt destination: ReferenceWritableKeyPath<Workspace, Feedback?>? = nil,
+    func perform<T: Sendable>(_ title: String, reload: Bool = true, refreshImages: Bool = false,
+                              cancellable: Bool = false, feedbackAt destination: ReferenceWritableKeyPath<Workspace, Feedback?>? = nil,
                               operation: @escaping @Sendable (URL) async throws -> T,
                               completed: @escaping (T) -> Void = { _ in }) {
         guard !loading, let index = snapshot?.indexURL else { return }
@@ -336,12 +379,18 @@ final class Workspace: ObservableObject {
         Task {
             await pendingEdits?.value
             do {
-                let result = try await Task.detached(priority: .userInitiated) { try await operation(index) }.value
-                if reload { await open(index, feedbackAt: destination) }
+                let task = Task.detached(priority: .userInitiated) { try await operation(index) }
+                if cancellable { cancelMediaOperation = { task.cancel() } }
+                defer { if cancellable { cancelMediaOperation = nil } }
+                let result = try await task.value
+                if reload { await open(index, refreshImages: refreshImages, feedbackAt: destination) }
                 else { loading = false }
                 if self[keyPath: feedbackPath] == nil { completed(result) }
-            } catch {
+            } catch is CancellationError where cancellable {
                 if reload { await open(index, feedbackAt: destination) }
+                loading = false
+            } catch {
+                if reload { await open(index, refreshImages: refreshImages, feedbackAt: destination) }
                 self[keyPath: feedbackPath] = Feedback(title: title, message: error.localizedDescription)
                 loading = false
             }
@@ -520,6 +569,12 @@ final class Workspace: ObservableObject {
         switch action {
         case .rename:
             if !loading { assetToRename = asset }
+        case .updateFromFile:
+            chooseOriginalUpdate(asset)
+        case .updateFromClipboard:
+            updateOriginalFromClipboard(asset)
+        case .rereadOriginal:
+            rereadOriginal(asset)
         case .openDefault:
             openWithDefaultApp(asset)
         case .export:
@@ -539,6 +594,109 @@ final class Workspace: ObservableObject {
                 : clipboard.setString(original.path, forType: .string)
             if !written {
                 feedback = Feedback(title: "无法复制", message: "无法将 \(asset.name) 写入剪贴板。")
+            }
+        }
+    }
+
+    private func chooseOriginalUpdate(_ asset: LibraryAsset) {
+        guard !loading, asset.storageMode == "managed", let snapshot else { return }
+        let panel = NSOpenPanel()
+        panel.message = "选择与库内原件格式相同的新版文件。"
+        panel.prompt = "选择"
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = AssetMedia.importTypes
+        guard panel.runModal() == .OK, let source = panel.url else { return }
+        confirmOriginalUpdate(asset, from: .file(source), in: snapshot.indexURL)
+    }
+
+    private func updateOriginalFromClipboard(_ asset: LibraryAsset) {
+        guard !loading, asset.storageMode == "managed", let snapshot else { return }
+        let clipboard = NSPasteboard.general
+        let urls = clipboardFileURLs(clipboard)
+        let source: OriginalUpdateSource
+        if !urls.isEmpty {
+            var directory = ObjCBool(false)
+            guard urls.count == 1, let url = urls.first, url.isFileURL,
+                  FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), !directory.boolValue else {
+                feedback = .init(title: "无法从剪贴板更新", message: "请复制一个可读取的文件，然后重试。")
+                return
+            }
+            source = .file(url)
+        } else {
+            guard let image = clipboardImage(clipboard, matching: asset.mimeType.lowercased()) else {
+                feedback = .init(title: "无法从剪贴板更新", message: "请复制一张可用于当前格式的图片，或复制一个与库内原件格式相同的文件。")
+                return
+            }
+            source = .image(image)
+        }
+        confirmOriginalUpdate(asset, from: source, in: snapshot.indexURL)
+    }
+
+    private enum OriginalUpdateSource: Sendable {
+        case file(URL)
+        case image(ClipboardImage)
+
+        var name: String {
+            switch self {
+            case .file(let url): url.lastPathComponent
+            case .image: "剪贴板图片"
+            }
+        }
+    }
+
+    private func confirmOriginalUpdate(_ asset: LibraryAsset, from source: OriginalUpdateSource, in index: URL) {
+        guard !loading, snapshot?.indexURL == index else { return }
+        if case .file(let url) = source, AssetMedia.mimeType(forExtension: url.pathExtension) != asset.mimeType.lowercased() {
+            feedback = .init(title: "无法更新原件", message: "请选择或复制与库内原件格式相同的文件。")
+            return
+        }
+
+        let confirmation = NSAlert()
+        confirmation.messageText = "更新「\(asset.name)」的原件？"
+        confirmation.informativeText = "将使用「\(source.name)」更新原件。引用该素材的所有项目都会使用新版。更新成功后，旧原件将移入系统废纸篓。"
+        confirmation.addButton(withTitle: "更新")
+        confirmation.addButton(withTitle: "取消")
+        guard confirmation.runModal() == .alertFirstButtonReturn, snapshot?.indexURL == index else { return }
+
+        perform("无法更新原件", refreshImages: true, cancellable: true) { index in
+            switch source {
+            case .file(let url):
+                return try await LibraryStore.replaceOriginal(asset.id, with: url, in: index)
+            case .image(let image):
+                return try await image.withTemporaryFile { url in
+                    try await LibraryStore.replaceOriginal(asset.id, with: url, in: index)
+                }
+            }
+        } completed: { [weak self] result in
+            self?.presentOriginalUpdate(result)
+        }
+    }
+
+    func rereadOriginal(_ asset: LibraryAsset) {
+        perform("无法重新读取原件", refreshImages: true, cancellable: true) { index in
+            try await LibraryStore.rereadOriginal(asset.id, in: index)
+        } completed: { [weak self] result in
+            self?.presentOriginalUpdate(result)
+        }
+    }
+
+    func retryTrashing(_ backup: OriginalBackup) {
+        perform("无法将旧原件移入废纸篓") { index in
+            try LibraryStore.retryTrashingOriginal(backup.id, in: index)
+        }
+    }
+
+    private func presentOriginalUpdate(_ result: OriginalUpdateResult) {
+        switch result {
+        case .unchanged:
+            feedback = .init(title: "原件无变化", message: "文件内容和索引已经一致。")
+        case .duplicate(let id):
+            let name = snapshot?.assets.first { $0.id == id }?.name ?? id
+            feedback = .init(title: "相同内容已入库", message: "该文件与「\(name)」的原件内容一致。", locateAsset: id)
+        case .updated(let backup):
+            if let backup {
+                feedback = .init(title: "已更新原件，旧原件待处理",
+                                 message: "旧原件保存在以下位置。可在素材详情中重试移入废纸篓。\n\(backup.url.path)")
             }
         }
     }

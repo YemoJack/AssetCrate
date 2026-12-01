@@ -161,35 +161,47 @@ func flushPortableMetadata(in index: URL, queue: DatabaseQueue) throws -> Portab
 
     for id in dirty {
         do {
-            let item = try queue.read { db -> (PortableAsset, URL)? in
-                guard let row = try Row.fetchOne(db, sql: "SELECT * FROM assets WHERE id = ? AND storage_mode = 'managed'", arguments: [id])
-                else { return nil }
-                let asset = LibraryAsset(row: row)
-                guard safeChild(id), let original = absoluteFileURL(asset.path), canonicalFileURL(original)?.path == original.path,
-                      original.deletingLastPathComponent().path == assets.appendingPathComponent(id).path,
-                      let info = try statIfPresent(original), isType(info, S_IFREG) else { throw CocoaError(.fileNoSuchFile) }
-                let memberships = try Row.fetchAll(db, sql: "SELECT * FROM project_assets WHERE asset_id = ? ORDER BY project_id",
-                                                   arguments: [id]).map {
-                    PortableMembership(projectId: $0["project_id"], categoryId: $0["category_id"], addedAt: $0["added_at"])
-                }
-                return (PortableAsset(assetId: id, filename: original.lastPathComponent, name: asset.name,
-                                      sha256: row["sha256"], originalSourcePath: row["original_source_path"], importedAt: asset.importedAt,
-                                      tags: asset.tags, reviewStatus: asset.reviewStatus, rating: asset.rating, favorite: asset.favorite,
-                                      notes: asset.notes, memberships: memberships), original)
-            }
-            if let (metadata, original) = item {
-                let output = original.deletingLastPathComponent().appendingPathComponent(metadataName)
-                if try statIfPresent(output) != nil {
-                    let current = try readPortable(PortableAsset.self, from: output)
-                    guard current.schemaVersion == 1, current.assetId == id else { throw PortableMetadataError.invalid }
-                }
-                try encoder.encode(metadata).write(to: output, options: .atomic)
-                result.assets += 1
-            }
-            try queue.write { try $0.execute(sql: "DELETE FROM assetcrate_mirror_dirty WHERE asset_id = ?", arguments: [id]) }
+            if try flushPortableAsset(id, in: assets, queue: queue) { result.assets += 1 }
         } catch { result.problems.append("\(id) · \(error.localizedDescription)") }
     }
     return result
+}
+
+func validatePortableAsset(_ id: String, beside original: URL) throws {
+    let output = original.deletingLastPathComponent().appendingPathComponent(metadataName)
+    if try statIfPresent(output) != nil {
+        let current = try readPortable(PortableAsset.self, from: output)
+        guard current.schemaVersion == 1, current.assetId == id else { throw PortableMetadataError.invalid }
+    }
+}
+
+@discardableResult
+func flushPortableAsset(_ id: String, in assets: URL, queue: DatabaseQueue) throws -> Bool {
+    let item = try queue.read { db -> (PortableAsset, URL)? in
+        guard let row = try Row.fetchOne(db, sql: "SELECT * FROM assets WHERE id = ? AND storage_mode = 'managed'", arguments: [id])
+        else { return nil }
+        let asset = LibraryAsset(row: row)
+        guard safeChild(id), let original = absoluteFileURL(asset.path), canonicalFileURL(original)?.path == original.path,
+              original.deletingLastPathComponent().path == assets.appendingPathComponent(id).path,
+              let info = try statIfPresent(original), isType(info, S_IFREG) else { throw CocoaError(.fileNoSuchFile) }
+        let memberships = try Row.fetchAll(db, sql: "SELECT * FROM project_assets WHERE asset_id = ? ORDER BY project_id",
+                                           arguments: [id]).map {
+            PortableMembership(projectId: $0["project_id"], categoryId: $0["category_id"], addedAt: $0["added_at"])
+        }
+        return (PortableAsset(assetId: id, filename: original.lastPathComponent, name: asset.name,
+                              sha256: row["sha256"], originalSourcePath: row["original_source_path"], importedAt: asset.importedAt,
+                              tags: asset.tags, reviewStatus: asset.reviewStatus, rating: asset.rating, favorite: asset.favorite,
+                              notes: asset.notes, memberships: memberships), original)
+    }
+    if let (metadata, original) = item {
+        try validatePortableAsset(id, beside: original)
+        let output = original.deletingLastPathComponent().appendingPathComponent(metadataName)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        try encoder.encode(metadata).write(to: output, options: .atomic)
+    }
+    try queue.write { try $0.execute(sql: "DELETE FROM assetcrate_mirror_dirty WHERE asset_id = ?", arguments: [id]) }
+    return item != nil
 }
 
 func removePortableMetadata(beside original: URL, assetId: String) throws {
@@ -361,11 +373,11 @@ private func restorePortableAsset(_ item: PortableAsset, original: URL, mime: St
     try db.execute(sql: """
         INSERT INTO assets (id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status, imported_at,
             file_identity, sha256, storage_mode, original_source_path, file_status, favorite, rating, notes, tags_json,
-            generation_json, duration_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?, ?, ?, ?)
+            generation_json, duration_ms, file_modified)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?, ?, ?, ?, ?)
         """, arguments: [item.assetId, item.name, original.path, mime, state.size, derived.width, derived.height, thumbnailPath,
                           item.reviewStatus, item.importedAt, state.identity, hash, item.originalSourcePath,
-                          item.favorite, item.rating, item.notes, labels, generation, derived.durationMS])
+                          item.favorite, item.rating, item.notes, labels, generation, derived.durationMS, state.modification])
     var missing: [String] = []
     for membership in item.memberships {
         do {

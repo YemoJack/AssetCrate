@@ -94,7 +94,9 @@ extension LibraryStore {
                 try prepareImportSchema(db, vault: vault, assets: assets)
                 try prepareProjects(db)
                 try preparePortableMetadata(db)
+                try OriginalUpdate.createSchema(in: db)
             }
+            try OriginalUpdate.recover(in: queue, index: index)
             defer {
                 if mirror { _ = try? flushPortableMetadata(in: index, queue: queue) }
             }

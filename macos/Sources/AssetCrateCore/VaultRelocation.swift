@@ -90,9 +90,9 @@ extension LibraryStore {
                             throw ImportError.sourceChanged
                         }
                         try db.execute(sql: """
-                            UPDATE assets SET file_path = ?, file_identity = ?, sha256 = ?, size = ?
+                            UPDATE assets SET file_path = ?, file_identity = ?, sha256 = ?, size = ?, file_modified = ?
                             WHERE id = ? AND file_path = ? AND storage_mode = 'managed'
-                            """, arguments: [output.path, FileState(info).identity, entry.hash, info.st_size,
+                            """, arguments: [output.path, FileState(info).identity, entry.hash, info.st_size, FileState(info).modification,
                                               entry.id, entry.file(in: move.oldAssets).path])
                         guard db.changesCount == 1 else { throw ImportError.sourceChanged }
                     }
