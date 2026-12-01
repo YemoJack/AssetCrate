@@ -14,6 +14,7 @@ struct WorkspaceView: View {
     @State private var scopeNavigation: Task<Void, Never>?
     @State private var canvasSize = CGSize.zero
     @State private var projectDraft: ProjectDraft?
+    @State private var syncDirectoryRevision = 0
     @State private var assetToLocate: String?
     @State private var assignment: AssignmentDraft?
     @State private var showsSidebar = true
@@ -123,7 +124,7 @@ struct WorkspaceView: View {
                 try await workspace.renameAsset(asset, to: name)
             }
         }
-        .sheet(item: $workspace.projectSyncDraft) { draft in
+        .sheet(item: $workspace.projectSyncDraft, onDismiss: { syncDirectoryRevision += 1 }) { draft in
             ProjectSyncSheet(draft: draft)
         }
         .sheet(item: $assignment) { draft in
@@ -149,7 +150,10 @@ struct WorkspaceView: View {
     private func selectScope(_ scope: LibraryScope) {
         scopeNavigation?.cancel()
         let currentScope = workspace.scope
-        guard currentScope != scope else { return }
+        guard currentScope != scope else {
+            if case .project = scope { workspace.selection.removeAll() }
+            return
+        }
         guard let snapshot = workspace.snapshot else {
             workspace.scope = scope
             return
@@ -658,14 +662,19 @@ struct WorkspaceView: View {
         return true
     }
 
+    @ViewBuilder
+    private var importActions: some View {
+        Button("复制导入素材…") { workspace.chooseImport(.copy) }
+            .disabled(!workspace.canImport)
+        Button("从剪贴板导入", action: workspace.importFromClipboard)
+            .disabled(!workspace.canImport)
+        Button("移入托管库…") { workspace.chooseImport(.move) }
+            .disabled(!workspace.canImport)
+    }
+
     private var addMenu: some View {
         Menu {
-            Button("复制导入素材…") { workspace.chooseImport(.copy) }
-                .disabled(!workspace.canImport)
-            Button("从剪贴板导入", action: workspace.importFromClipboard)
-                .disabled(!workspace.canImport)
-            Button("移入托管库…") { workspace.chooseImport(.move) }
-                .disabled(!workspace.canImport)
+            importActions
             if let target = placement(workspace.scope),
                workspace.snapshot?.projects.first(where: { $0.id == target.projectID })?.archived == false {
                 Button("从素材库添加…") { assignment = AssignmentDraft(assets: nil, target: target) }
@@ -709,9 +718,7 @@ struct WorkspaceView: View {
                    workspace.snapshot?.projects.first(where: { $0.id == place.projectID })?.archived == false {
                     Button("从素材库添加") { assignment = AssignmentDraft(assets: nil, target: place) }
                 }
-                Button("导入素材…") { workspace.chooseImport(.copy) }
-                    .disabled(!workspace.canImport)
-                Button("从剪贴板导入", action: workspace.importFromClipboard)
+                Menu("导入素材") { importActions }
                     .disabled(!workspace.canImport)
             }
         }
@@ -754,12 +761,17 @@ struct WorkspaceView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("快捷操作").font(.caption).foregroundStyle(.secondary)
+                if case .project(let projectID) = workspace.scope, let index = workspace.snapshot?.indexURL {
+                    ProjectSyncDirectory(index: index, projectID: projectID, revision: syncDirectoryRevision)
+                }
+
+                if let projectID = workspace.scope.projectID,
+                   workspace.scope != .uncategorized(projectID),
+                   workspace.snapshot?.projects.first(where: { $0.id == projectID })?.archived == false {
                     Button {
-                        workspace.chooseImport(.copy)
+                        workspace.syncProjectAssets(workspace.scope)
                     } label: {
-                        Label("导入素材到当前位置…", systemImage: "square.and.arrow.down")
+                        Label("同步素材到工程…", systemImage: "arrow.triangle.2.circlepath")
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 8)
@@ -767,24 +779,7 @@ struct WorkspaceView: View {
                             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(subtleBorder, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
-                    .disabled(!workspace.canImport)
-
-                    if let projectID = workspace.scope.projectID,
-                       workspace.scope != .uncategorized(projectID),
-                       workspace.snapshot?.projects.first(where: { $0.id == projectID })?.archived == false {
-                        Button {
-                            workspace.syncProjectAssets(workspace.scope)
-                        } label: {
-                            Label("同步素材到工程…", systemImage: "arrow.triangle.2.circlepath")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 8)
-                                .background(pillFill, in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(subtleBorder, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(workspace.loading)
-                    }
+                    .disabled(workspace.loading)
                 }
 
                 Text("单击查看详情，按空格快看，双击打开。")
@@ -970,6 +965,50 @@ struct WorkspaceView: View {
         alert.addButton(withTitle: "删除").hasDestructiveAction = true
         alert.addButton(withTitle: "取消")
         return alert.runModal() == .alertFirstButtonReturn
+    }
+}
+
+private struct ProjectSyncDirectory: View {
+    let index: URL
+    let projectID: String
+    let revision: Int
+    @State private var path: String?
+    @State private var status = "正在读取…"
+
+    private struct Request: Hashable {
+        let index: URL
+        let projectID: String
+        let revision: Int
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("工程同步目录").font(.caption).foregroundStyle(.secondary)
+            if let path {
+                Text(path)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(path)
+            } else {
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .task(id: Request(index: index, projectID: projectID, revision: revision)) {
+            path = nil
+            status = "正在读取…"
+            do {
+                let preference = try await Task.detached {
+                    try LibraryStore.projectSyncPreference(projectId: projectID, categoryId: nil, in: index)
+                }.value
+                guard !Task.isCancelled else { return }
+                path = preference?.destination
+                status = "尚未设置"
+            } catch {
+                guard !Task.isCancelled else { return }
+                status = "暂时无法读取"
+            }
+        }
     }
 }
 

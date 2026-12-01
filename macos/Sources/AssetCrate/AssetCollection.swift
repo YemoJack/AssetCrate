@@ -170,6 +170,8 @@ struct AssetCollection: NSViewRepresentable {
             for action in [AssetFileAction.copyFile, .copyPath] { menu.addItem(fileMenuItem(action, for: asset)) }
             menu.addItem(.separator())
             for action in [AssetFileAction.openDefault, .reveal, .export] { menu.addItem(fileMenuItem(action, for: asset)) }
+            menu.addItem(.separator())
+            menu.addItem(fileMenuItem(.delete, for: asset))
             return menu
         }
 

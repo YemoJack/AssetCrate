@@ -74,7 +74,7 @@ struct AssetCrateApp: App {
 
 enum AssetFileAction: Int {
     case copyFile, copyPath, reveal, export, openDefault, rename
-    case updateFromFile, updateFromClipboard, rereadOriginal
+    case updateFromFile, updateFromClipboard, rereadOriginal, delete
 
     static let updateTitle = "更新原件"
     static let updateSources: [Self] = [.updateFromFile, .updateFromClipboard]
@@ -90,6 +90,7 @@ enum AssetFileAction: Int {
         case .updateFromFile: "从文件更新…"
         case .updateFromClipboard: "从剪贴板更新…"
         case .rereadOriginal: "重新读取原件"
+        case .delete: "删除素材…"
         }
     }
 }
@@ -558,6 +559,8 @@ final class Workspace: ObservableObject {
             openWithDefaultApp(asset)
         case .export:
             export([asset.id], scope: .all)
+        case .delete:
+            delete([asset.id])
         case .copyFile, .copyPath, .reveal:
             guard let original = snapshot?.originalURL(for: asset) else {
                 feedback = Feedback(title: "原文件不可用", message: "找不到 \(asset.name) 的原文件。")

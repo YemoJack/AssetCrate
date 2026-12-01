@@ -279,7 +279,9 @@ struct AssetInspector: View {
                         Divider()
                         Button(AssetFileAction.export.title) { workspace.performFileAction(.export, for: asset) }
                         Divider()
-                        Button("移到废纸篓…", role: .destructive) { workspace.delete([asset.id]) }
+                        Button(AssetFileAction.delete.title, role: .destructive) {
+                            workspace.performFileAction(.delete, for: asset)
+                        }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 13))
