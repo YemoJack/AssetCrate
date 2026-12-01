@@ -4,7 +4,7 @@ import SwiftUI
 
 struct WorkspaceView: View {
     static let panelAnimationDuration = 0.24
-    private static let toolbarTopPadding: CGFloat = 10
+    private static let windowDragPadding: CGFloat = 16
     @ObservedObject var workspace: Workspace
     @Environment(\.openSettings) private var openSettings
     @State private var mode: GridMode = .grid
@@ -64,6 +64,7 @@ struct WorkspaceView: View {
             quickLook: workspace.quickLook,
             sidebar: {
                 sidebar
+                    .padding(.top, Self.windowDragPadding)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(sidebarFill)
             },
@@ -74,6 +75,7 @@ struct WorkspaceView: View {
             },
             inspector: {
                 inspectorColumn(assets)
+                    .padding(.top, Self.windowDragPadding)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(sidebarFill)
             }
@@ -82,7 +84,7 @@ struct WorkspaceView: View {
         .overlay(alignment: .top) {
             WindowDragRegion()
                 .frame(maxWidth: .infinity)
-                .frame(height: Self.toolbarTopPadding)
+                .frame(height: Self.windowDragPadding)
                 .accessibilityHidden(true)
         }
         .onChange(of: workspace.scope) {
@@ -606,7 +608,7 @@ struct WorkspaceView: View {
             }
             .padding(.leading, showsSidebar ? 16 : 82)
             .padding(.trailing, 16)
-            .padding(.top, Self.toolbarTopPadding)
+            .padding(.top, Self.windowDragPadding)
             .padding(.bottom, 8)
             .animation(reduceMotion ? nil : .easeInOut(duration: Self.panelAnimationDuration), value: showsSidebar)
             .animation(reduceMotion ? nil : .easeInOut(duration: Self.panelAnimationDuration), value: showsInspector)
@@ -1151,60 +1153,67 @@ private struct NavigationAssetTarget<Actions: View>: View {
     @State private var targeted = false
     @Environment(\.colorScheme) private var colorScheme
 
+    private let rowHeight: CGFloat = 30
+
     var body: some View {
-        HStack(spacing: 4) {
+        let disclosureInset = CGFloat(indent) * 14 + 4
+        Button(action: onSelect) {
+            HStack(spacing: 7) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .frame(width: 15)
+                Text(title)
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(.primary)
+                    .opacity(selected ? 1 : 0.85)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if !hovered, let count {
+                    Text("\(count)")
+                        .font(.system(size: 11.5, design: .rounded).monospacedDigit())
+                        .foregroundStyle(selected ? .primary : .tertiary)
+                        .opacity(selected ? 0.75 : 1)
+                }
+            }
+            .padding(.leading, disclosureInset + 18)
+            .padding(.trailing, hovered ? 32 : 8)
+            .frame(maxWidth: .infinity)
+            .frame(height: rowHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .overlay(alignment: .leading) {
             if let disclosure, let onToggleDisclosure {
                 Button(action: onToggleDisclosure) {
                     Image(systemName: disclosure ? "chevron.down" : "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.tertiary)
-                        .frame(width: 14, height: 18)
+                        .frame(width: 14, height: rowHeight)
+                        .padding(.trailing, 4)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-            } else {
-                Spacer().frame(width: 14)
+                .accessibilityLabel(disclosure ? "收起\(title)" : "展开\(title)")
+                .padding(.leading, disclosureInset)
             }
-
-            Button(action: onSelect) {
-                HStack(spacing: 7) {
-                    Image(systemName: symbol)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                        .frame(width: 15)
-                    Text(title)
-                        .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(.primary)
-                        .opacity(selected ? 1 : 0.85)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if !hovered, let count {
-                        Text("\(count)")
-                            .font(.system(size: 11.5, design: .rounded).monospacedDigit())
-                            .foregroundStyle(selected ? .primary : .tertiary)
-                            .opacity(selected ? 0.75 : 1)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
+        }
+        .overlay(alignment: .trailing) {
             if hovered {
                 Menu(content: actions) {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 18)
+                        .frame(width: 20, height: rowHeight)
+                        .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .accessibilityLabel("\(title) 操作")
+                .padding(.trailing, 8)
             }
         }
-        .padding(.leading, CGFloat(indent) * 14 + 4)
-        .padding(.trailing, 8)
-        .padding(.vertical, 6)
         .background {
             if targeted {
                 RoundedRectangle(cornerRadius: 8)
@@ -1219,7 +1228,7 @@ private struct NavigationAssetTarget<Actions: View>: View {
                     .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
             }
         }
-        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .contentShape(Rectangle())
         .onHover { hovered = $0 }
         .contextMenu(menuItems: actions)
         .overlay {

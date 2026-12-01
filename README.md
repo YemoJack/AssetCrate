@@ -2,7 +2,7 @@
 
 AssetCrate 是一款面向开发者的 macOS 素材管理应用。图片、视频、音频、PDF、字体和 3D 模型保存在本机托管库中，可按项目整理、检索和交付到工程目录。
 
-当前版本为 **0.9.2**，已在 macOS 27.2 arm64 上验证日常素材管理和工程交付流程。
+当前版本为 **0.9.3**，已在 macOS 27.2 arm64 上验证日常素材管理和工程交付流程。
 
 ## 桌面工作台
 
@@ -97,4 +97,4 @@ swift build --package-path macos --scratch-path build --product assetcrate-libra
 ASSETCRATE_LIBRARY_CLI="$PWD/build/debug/assetcrate-library" npm --prefix mcp test
 ```
 
-在具有辅助功能权限的图形会话中运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2`，可采样签名包的启动和物理内存。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐测试窗口。显示器支持 HiDPI 时，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 临时切换倍率。历史验收记录见 [阶段性计划（阶段 1–4）](docs/plans/phase-1-to-4-plan.md) 和 [第五阶段计划](docs/plans/phase-5-asset-types-plan.md)。下一阶段见 [第六阶段：素材更新与工程增量同步](docs/plans/phase-6-asset-updates-and-sync-plan.md)。
+在具有辅助功能权限的图形会话中运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2`，可采样签名包的启动和物理内存。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐测试窗口。显示器支持 HiDPI 时，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 临时切换倍率。历史验收记录见 [阶段性计划（阶段 1–4）](docs/plans/phase-1-to-4-plan.md) 和 [第五阶段计划](docs/plans/phase-5-asset-types-plan.md)。后续规划见 [第六阶段：素材更新与工程增量同步](docs/plans/phase-6-asset-updates-and-sync-plan.md) 和 [第七阶段：托管素材版本管理](docs/plans/phase-7-asset-versioning-plan.md)。
