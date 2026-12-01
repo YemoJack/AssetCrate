@@ -42,6 +42,7 @@ struct WorkspaceSettings: View {
         case appearance = "外观"
         case formats = "格式设置"
         case archive = "归档项目"
+        case about = "关于"
 
         var id: Self { self }
 
@@ -51,6 +52,7 @@ struct WorkspaceSettings: View {
             case .appearance: return "circle.lefthalf.filled"
             case .formats: return "slider.horizontal.3"
             case .archive: return "archivebox"
+            case .about: return "info.circle"
             }
         }
     }
@@ -164,6 +166,39 @@ struct WorkspaceSettings: View {
             } else {
                 Text("未打开素材库").foregroundStyle(.secondary)
             }
+        case .about:
+            aboutPage
+        }
+    }
+
+    private var aboutPage: some View {
+        let bundle = Bundle.main
+        let name = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "AssetCrate"
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let versionText = version.map { value in
+            if let build { return "版本 \(value)（构建号 \(build)）" }
+            return "版本 \(value)"
+        } ?? "开发构建"
+
+        return GroupBox {
+            HStack(spacing: 14) {
+                if let icon = NSApp.applicationIconImage {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 56, height: 56)
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(name).font(.headline)
+                    Text(versionText)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(8)
         }
     }
 
