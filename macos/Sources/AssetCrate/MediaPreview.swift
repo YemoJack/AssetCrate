@@ -2,6 +2,7 @@ import AppKit
 import AssetCrateCore
 import AVFoundation
 import AVKit
+import QuickLookUI
 import SceneKit
 import SwiftUI
 
@@ -58,6 +59,8 @@ struct MediaPreview: View {
             }
             if let original {
                 switch asset.mediaKind {
+                case .image where version != nil, .document where version != nil:
+                    VersionQuickLook(url: original)
                 case .audio: AudioPreview(asset: asset, snapshot: snapshot, url: original, loader: loader, usesCurrentThumbnail: version == nil)
                 case .model: ModelPreview(asset: asset, url: original)
                 case .video: VideoPreview(url: original)
@@ -80,6 +83,24 @@ struct MediaPreview: View {
             }
             loaded = true
         }
+    }
+}
+
+private struct VersionQuickLook: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> QLPreviewView {
+        QLPreviewView(frame: .zero, style: .normal)
+    }
+
+    func updateNSView(_ view: QLPreviewView, context: Context) {
+        if view.previewItem?.previewItemURL != url {
+            view.previewItem = url as NSURL
+        }
+    }
+
+    static func dismantleNSView(_ view: QLPreviewView, coordinator: Void) {
+        view.close()
     }
 }
 

@@ -9,15 +9,18 @@ struct AssetInspector: View {
     let loader: ImageLoader
     @ObservedObject var workspace: Workspace
     let onPreview: () -> Void
+    let onVersionHistory: () -> Void
     let onAssign: () -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(AssetShortcut.orderKey) private var shortcutOrder = ""
+    @State private var shortcutsExpanded = false
     @State private var image: ImageLoader.RenderedImage?
     @State private var original: URL?
     @State private var tagDraft = ""
     @State private var addingTags = false
     @FocusState private var tagEntryFocused: Bool
     @State private var notes = ""
-    @State private var copying = false
     @State private var mediaDetail: String?
 
     private var fieldSurface: Color {
@@ -57,15 +60,17 @@ struct AssetInspector: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 previewCard
-                headerSummary
-                actionRow
+                VStack(alignment: .leading, spacing: 10) {
+                    headerSummary
+                    ratingRow
+                    if original != nil || asset.storageMode == "managed" { fileActions }
+                }
                 if asset.storageMode == "managed" {
                     if let status = workspace.originalStatuses[asset.id] {
                         originalChangedNotice(status)
                     } else if asset.hasUnconfirmedOriginal {
                         originalChangedNotice(.waiting)
                     }
-                    AssetVersionList(asset: asset, snapshot: snapshot, workspace: workspace)
                 }
                 ForEach(snapshot.originalBackups.filter { $0.assetID == asset.id }) { backup in
                     originalBackupNotice(backup)
@@ -79,6 +84,7 @@ struct AssetInspector: View {
                 if original == nil || asset.storageMode == "legacy_external" {
                     legacyStatusSection
                 }
+                if original != nil { deleteAction }
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
@@ -216,8 +222,8 @@ struct AssetInspector: View {
         }
     }
 
-    private var actionRow: some View {
-        HStack(spacing: 4) {
+    private var ratingRow: some View {
+        HStack {
             HStack(spacing: 3) {
                 ForEach(1...5, id: \.self) { score in
                     Button {
@@ -231,85 +237,123 @@ struct AssetInspector: View {
                     .accessibilityLabel("\(score) 星")
                 }
             }
-            .disabled(workspace.loading)
-
             Spacer()
-
-            HStack(spacing: 6) {
-                Button {
-                    edit(.favorite(!asset.favorite))
-                } label: {
-                    Image(systemName: asset.favorite ? "heart.fill" : "heart")
-                        .font(.system(size: 13))
-                        .foregroundStyle(asset.favorite ? Color.pink : Color.secondary)
-                        .frame(width: 26, height: 26)
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help(asset.favorite ? "取消收藏" : "加入收藏")
-                .accessibilityLabel(asset.favorite ? "取消收藏" : "收藏")
-                .disabled(workspace.loading)
-
-                if let original {
-                    inspectorFileButton(.copyFile, icon: "doc.on.doc")
-                    inspectorFileButton(.reveal, icon: "folder")
-
-                    Menu {
-                        if asset.storageMode == "managed" {
-                            Menu(AssetFileAction.updateTitle) {
-                                ForEach(AssetFileAction.updateSources, id: \.rawValue) { action in
-                                    Button(action.title) { workspace.performFileAction(action, for: asset) }
-                                }
-                            }
-                            .disabled(workspace.loading)
-                            Button(AssetFileAction.rereadOriginal.title) {
-                                workspace.performFileAction(.rereadOriginal, for: asset)
-                            }
-                            .disabled(workspace.loading)
-                            Divider()
-                        }
-
-                        Button(AssetFileAction.openDefault.title) { workspace.performFileAction(.openDefault, for: asset) }
-                        Button(AssetFileAction.copyPath.title) { workspace.performFileAction(.copyPath, for: asset) }
-                        if AssetMedia.canCopyPNG(mimeType: asset.mimeType) {
-                            Button("复制透明 PNG") { copyPNG(original) }.disabled(copying)
-                        }
-                        Divider()
-                        Button(AssetFileAction.export.title) { workspace.performFileAction(.export, for: asset) }
-                        Divider()
-                        Button(AssetFileAction.delete.title, role: .destructive) {
-                            workspace.performFileAction(.delete, for: asset)
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 26, height: 26)
-                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("更多文件操作")
-                    .accessibilityLabel("更多文件操作")
-                }
+            Button {
+                edit(.favorite(!asset.favorite))
+            } label: {
+                Image(systemName: asset.favorite ? "heart.fill" : "heart")
+                    .font(.system(size: 13))
+                    .foregroundStyle(asset.favorite ? Color.pink : Color.secondary)
+                    .frame(width: 24, height: 22)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help(asset.favorite ? "取消收藏" : "加入收藏")
+            .accessibilityLabel(asset.favorite ? "取消收藏" : "收藏")
         }
+        .disabled(workspace.loading)
     }
 
-    private func inspectorFileButton(_ action: AssetFileAction, icon: String) -> some View {
+    private var fileActions: some View {
+        let shortcuts = AssetShortcut.ordered(from: shortcutOrder)
+            .filter { $0.isAvailable(for: asset, hasOriginal: original != nil) }
+        let visible = Array(shortcuts.prefix(AssetShortcut.visibleCount))
+        let additional = shortcuts.dropFirst(AssetShortcut.visibleCount)
+        let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 0), count: AssetShortcut.visibleCount + 1)
+
+        return VStack(spacing: 0) {
+            LazyVGrid(columns: columns, spacing: 0) {
+                ForEach(visible) { shortcut in
+                    shortcutButton(shortcut)
+                        .overlay(alignment: .trailing) {
+                            if shortcut != visible.last || !additional.isEmpty {
+                                Rectangle()
+                                    .fill(borderStroke)
+                                    .frame(width: 1, height: 22)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                }
+                if !additional.isEmpty {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { shortcutsExpanded.toggle() }
+                    } label: {
+                        shortcutLabel(shortcutsExpanded ? "收起" : "更多",
+                                      icon: shortcutsExpanded ? "chevron.up" : "chevron.down")
+                    }
+                    .buttonStyle(.plain)
+                    .help(shortcutsExpanded ? "收起更多操作" : "展开更多操作")
+                    .accessibilityLabel(shortcutsExpanded ? "收起更多操作" : "展开更多操作")
+                    .accessibilityIdentifier("AssetCrate.Inspector.MoreShortcuts")
+                }
+            }
+            .padding(.vertical, 3)
+
+            if shortcutsExpanded, !additional.isEmpty {
+                Divider()
+                LazyVGrid(columns: columns, spacing: 0) {
+                    ForEach(additional) { shortcut in
+                        shortcutButton(shortcut)
+                    }
+                }
+                .padding(.vertical, 3)
+            }
+        }
+        .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(borderStroke, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .disabled(workspace.loading)
+    }
+
+    private func shortcutButton(_ shortcut: AssetShortcut) -> some View {
         Button {
-            workspace.performFileAction(action, for: asset)
+            switch shortcut {
+            case .versions:
+                onVersionHistory()
+            default:
+                if let action = shortcut.fileAction { workspace.performFileAction(action, for: asset) }
+            }
         } label: {
-            Image(systemName: icon)
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-                .frame(width: 26, height: 26)
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            shortcutLabel(shortcut.label, icon: shortcut.icon)
         }
         .buttonStyle(.plain)
-        .help(action.title)
-        .accessibilityLabel(action.title)
+        .help(shortcut.title)
+        .accessibilityLabel(shortcut.title)
+        .accessibilityIdentifier("AssetCrate.Inspector.Shortcut.\(shortcut.rawValue)")
+    }
+
+    private func shortcutLabel(_ title: String, icon: String) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .medium))
+                .frame(height: 16)
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 42)
+        .contentShape(Rectangle())
+    }
+
+    private var deleteAction: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider()
+            Button(role: .destructive) {
+                workspace.performFileAction(.delete, for: asset)
+            } label: {
+                Label(AssetFileAction.delete.title, systemImage: "trash")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.red)
+                    .frame(minHeight: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(workspace.loading)
+        }
     }
 
     private var tagsSection: some View {
@@ -555,20 +599,6 @@ struct AssetInspector: View {
         workspace.edit([.addTags(additions)], ids: [asset.id]) {
             addingTags = false
             tagDraft = ""
-        }
-    }
-
-    private func copyPNG(_ original: URL) {
-        copying = true
-        Task {
-            let png = await Task.detached(priority: .userInitiated) { AssetImageIO.pngData(original) }.value
-            copying = false
-            if let png {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setData(png, forType: .png)
-            } else {
-                workspace.feedback = .init(title: "无法复制图片", message: "无法将原图解码为 PNG。")
-            }
         }
     }
 

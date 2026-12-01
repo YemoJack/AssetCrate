@@ -1,3 +1,4 @@
+import AppKit
 import AssetCrateCore
 import SwiftUI
 
@@ -7,13 +8,70 @@ struct VersionPreviewSource: Identifiable {
     var id: Int { number }
 }
 
-struct AssetVersionList: View {
+struct AssetVersionHistorySheet: View {
+    let assetID: String
+    let index: URL
+    @ObservedObject var workspace: Workspace
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let snapshot = workspace.snapshot
+        let asset = snapshot?.indexURL == index ? snapshot?.assets.first { $0.id == assetID } : nil
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("版本历史").font(.title2.weight(.semibold))
+                    if let asset {
+                        Text(asset.name).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                Spacer()
+                if let snapshot, let asset {
+                    Menu(AssetFileAction.updateTitle) {
+                        ForEach(AssetFileAction.updateSources, id: \.rawValue) { action in
+                            Button(action.title) { performUpdate(action, for: asset) }
+                        }
+                        if snapshot.originalURL(for: asset) != nil {
+                            Divider()
+                            Button(AssetFileAction.rereadOriginal.title) { performUpdate(.rereadOriginal, for: asset) }
+                        }
+                    }
+                    .fixedSize()
+                    .disabled(workspace.loading)
+                    .accessibilityIdentifier("AssetCrate.VersionHistory.Update")
+                }
+                Button("完成") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(workspace.loading)
+            }
+            Divider()
+            if let snapshot, let asset {
+                AssetVersionList(asset: asset, snapshot: snapshot, workspace: workspace)
+            } else {
+                ContentUnavailableView("素材不可用", systemImage: "clock.arrow.circlepath")
+            }
+        }
+        .padding(20)
+        .frame(width: 480, height: 400)
+        .interactiveDismissDisabled(workspace.loading)
+        .alert(item: $workspace.versionHistoryFeedback) { feedback in
+            Alert(title: Text(feedback.title), message: Text(feedback.message), dismissButton: .default(Text("好")))
+        }
+    }
+
+    private func performUpdate(_ action: AssetFileAction, for asset: LibraryAsset) {
+        guard workspace.snapshot?.indexURL == index else { return }
+        workspace.performFileAction(action, for: asset, feedbackAt: \.versionHistoryFeedback)
+    }
+}
+
+private struct AssetVersionList: View {
     let asset: LibraryAsset
     let snapshot: LibrarySnapshot
     @ObservedObject var workspace: Workspace
-    @State private var expanded = false
     @State private var history: AssetVersionHistory?
     @State private var isChecking = false
+    @State private var hasLoaded = false
     @State private var problem: String?
     @State private var preview: VersionPreviewSource?
 
@@ -21,41 +79,59 @@ struct AssetVersionList: View {
         let index: URL
         let vault: URL
         let version: Int?
-        let expanded: Bool
         let loading: Bool
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
-            VStack(alignment: .leading, spacing: 10) {
-                if let problem {
-                    Text(problem).foregroundStyle(.secondary).textSelection(.enabled)
-                }
-                if let history {
-                    ForEach(history.versions.reversed()) { version in
-                        versionRow(version, isCurrent: version.number == history.current)
-                    }
-                } else if asset.currentVersion == nil {
-                    Text("正在建立首个版本，或等待确认工作文件。").foregroundStyle(.secondary)
-                }
+        VStack(spacing: 10) {
+            if let problem {
+                Label(problem, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.top, 8)
-        } label: {
-            HStack {
-                Text("版本历史").fontWeight(.medium)
-                if let version = asset.currentVersion {
-                    Text("v\(version)").foregroundStyle(.secondary)
+            if let history {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(history.versions.reversed()) { version in
+                            VersionRowCard(
+                                version: version,
+                                asset: asset,
+                                snapshot: snapshot,
+                                loader: workspace.loader,
+                                isCurrent: version.number == history.current,
+                                isBusy: workspace.loading || isChecking,
+                                isChecking: isChecking,
+                                sourceLabel: sourceLabel(version),
+                                dateLabel: formattedDate(version.createdAt),
+                                sizeLabel: ByteCountFormatter.string(fromByteCount: version.size, countStyle: .file),
+                                onPreview: { showPreview(version) },
+                                onRestore: { workspace.restoreVersion(version, for: asset, in: snapshot.indexURL) },
+                                onRemove: { workspace.removeVersion(version, for: asset, in: snapshot.indexURL) }
+                            )
+                        }
+                    }
                 }
+            } else if !hasLoaded {
+                ProgressView("正在读取版本历史…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if problem == nil {
+                ContentUnavailableView("暂无版本历史", systemImage: "clock.arrow.circlepath",
+                    description: Text("正在建立首个版本，或等待确认工作文件。"))
             }
         }
-        .font(.callout)
-        .task(id: HistoryRequest(index: snapshot.indexURL, vault: snapshot.vaultURL, version: asset.currentVersion,
-                                 expanded: expanded, loading: workspace.loading)) {
-            guard expanded, !workspace.loading else { return }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task(id: HistoryRequest(index: snapshot.indexURL, vault: snapshot.vaultURL,
+                                 version: asset.currentVersion, loading: workspace.loading)) {
+            guard !workspace.loading else { return }
+            let id = asset.id
+            let index = snapshot.indexURL
             let result = await Task.detached {
-                Result { try LibraryStore.versionHistory(for: asset.id, in: snapshot.indexURL) }
+                Result { try LibraryStore.versionHistory(for: id, in: index) }
             }.value
             guard !Task.isCancelled else { return }
+            hasLoaded = true
             switch result {
             case .success(let value):
                 history = value
@@ -70,48 +146,32 @@ struct AssetVersionList: View {
         }
     }
 
-    private func versionRow(_ version: AssetVersion, isCurrent: Bool) -> some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 4) {
-                    Text("v\(version.number)").fontWeight(.medium)
-                    if isCurrent { Text("当前").foregroundStyle(.secondary) }
-                }
-                Text(sourceLabel(version))
-                Text(Date(timeIntervalSince1970: Double(version.createdAt) / 1_000), format: .dateTime.year().month().day().hour().minute())
-                Text(ByteCountFormatter.string(fromByteCount: version.size, countStyle: .file))
-            }
-            .font(.caption)
-            Spacer(minLength: 4)
-            Button("预览") { showPreview(version) }
-                .accessibilityLabel("预览 v\(version.number)")
-                .disabled(isChecking)
-            if !isCurrent {
-                Menu {
-                    Button("恢复此版本…") { workspace.restoreVersion(version, for: asset) }
-                    Button("移除历史记录…", role: .destructive) { workspace.removeVersion(version, for: asset) }
-                } label: {
-                    Image(systemName: "ellipsis.circle").accessibilityLabel("v\(version.number) 的版本操作")
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .disabled(workspace.loading || isChecking)
-            }
-        }
-        .controlSize(.small)
-        .padding(.vertical, 4)
-    }
-
     private func sourceLabel(_ version: AssetVersion) -> String {
         switch version.source {
         case .imported: "导入"
         case .baseline: "已有原件"
         case .file: "文件更新"
         case .clipboard: "剪贴板更新"
-        case .reread: "手动重新读取"
-        case .external: "外部应用保存"
+        case .reread: "重新读取"
+        case .external: "外部保存"
         case .restored: version.restoredFrom.map { "恢复自 v\($0)" } ?? "恢复历史"
         }
+    }
+
+    private func formattedDate(_ milliseconds: Int64) -> String {
+        let date = Date(timeIntervalSince1970: Double(milliseconds) / 1_000)
+        let calendar = Calendar.current
+        let time = date.formatted(.dateTime.hour().minute())
+        if calendar.isDateInToday(date) {
+            return "今天 \(time)"
+        }
+        if calendar.isDateInYesterday(date) {
+            return "昨天 \(time)"
+        }
+        if calendar.component(.year, from: date) == calendar.component(.year, from: Date()) {
+            return date.formatted(.dateTime.month().day().hour().minute())
+        }
+        return date.formatted(.dateTime.year().month().day().hour().minute())
     }
 
     private func showPreview(_ version: AssetVersion) {
@@ -124,20 +184,191 @@ struct AssetVersionList: View {
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try LibraryStore.versionPreviewURL(for: id, version: version.number, in: index) }
             }.value
-            guard workspace.snapshot?.indexURL == index, workspace.selection.contains(id) else { return }
+            guard workspace.snapshot?.indexURL == index else { return }
             switch result {
             case .failure(let error):
                 problem = error.localizedDescription
             case .success(let url):
-                switch asset.mediaKind {
-                case .image, .document:
-                    if !workspace.quickLook.show(url, title: "\(asset.name) · v\(version.number)") {
-                        problem = "无法打开 Quick Look。"
+                preview = VersionPreviewSource(number: version.number, url: url)
+            }
+        }
+    }
+}
+
+private struct VersionRowCard: View {
+    let version: AssetVersion
+    let asset: LibraryAsset
+    let snapshot: LibrarySnapshot
+    let loader: ImageLoader
+    let isCurrent: Bool
+    let isBusy: Bool
+    let isChecking: Bool
+    let sourceLabel: String
+    let dateLabel: String
+    let sizeLabel: String
+    let onPreview: () -> Void
+    let onRestore: () -> Void
+    let onRemove: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovered = false
+    @State private var thumbnail: ImageLoader.RenderedImage?
+
+    private var cardSurface: Color {
+        if colorScheme == .dark {
+            return Color.white.opacity(hovered ? 0.09 : 0.06)
+        }
+        return hovered ? Color.black.opacity(0.025) : Color.white
+    }
+
+    private var cardBorder: Color {
+        if isCurrent {
+            return Color.accentColor.opacity(colorScheme == .dark ? 0.42 : 0.35)
+        }
+        return Color.primary.opacity(colorScheme == .dark ? (hovered ? 0.18 : 0.10) : (hovered ? 0.14 : 0.08))
+    }
+
+    private var thumbSurface: Color {
+        colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onPreview) {
+                HStack(spacing: 10) {
+                    thumbnailView
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text("v\(version.number)")
+                                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.primary)
+                            if isCurrent {
+                                Text("当前")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12),
+                                                in: Capsule())
+                            }
+                            Text("· \(sourceLabel)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Text("\(dateLabel) · \(sizeLabel)")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
                     }
-                default:
-                    preview = VersionPreviewSource(number: version.number, url: url)
+                    Spacer(minLength: 2)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isChecking)
+            .help("点击预览 v\(version.number)")
+            .accessibilityLabel("预览 v\(version.number)")
+
+            HStack(spacing: 2) {
+                Button(action: onPreview) {
+                    Image(systemName: "eye")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(hovered ? .primary : .secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isChecking)
+                .help("预览 v\(version.number)")
+                .accessibilityLabel("预览 v\(version.number)")
+
+                if !isCurrent {
+                    Menu {
+                        Button("恢复此版本…", action: onRestore)
+                        Divider()
+                        Button("移除历史记录…", role: .destructive, action: onRemove)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(hovered ? .primary : .secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .disabled(isBusy)
+                    .help("v\(version.number) 的版本操作")
+                    .accessibilityLabel("v\(version.number) 的版本操作")
                 }
             }
         }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(cardSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: 1)
+        )
+        .onHover { hovered = $0 }
+        .task(id: "\(asset.id)-\(version.number)-\(version.sha256)") {
+            guard asset.mediaKind == .image else { return }
+            let id = asset.id
+            let index = snapshot.indexURL
+            let number = version.number
+            let mime = asset.mimeType
+            let url = await Task.detached(priority: .utility) {
+                try? LibraryStore.versionPreviewURL(for: id, version: number, in: index)
+            }.value
+            guard !Task.isCancelled, let url else { return }
+            let rendered = await loader.preview(url, mime: mime, maxPixels: 96)
+            if !Task.isCancelled { thumbnail = rendered }
+        }
+    }
+
+    private var thumbnailView: some View {
+        ZStack {
+            if thumbnail?.hasTransparency == true {
+                CheckerboardTile()
+            } else {
+                thumbSurface
+            }
+            if let thumbnail {
+                Image(decorative: thumbnail.image, scale: 1)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(2)
+            } else {
+                Image(systemName: asset.mediaKind.symbol)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 34, height: 34)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08), lineWidth: 0.5)
+        )
+    }
+}
+
+private struct CheckerboardTile: View {
+    var body: some View {
+        Canvas { context, size in
+            let unit = 6.0
+            let rows = Int(ceil(size.height / unit))
+            let columns = Int(ceil(size.width / unit))
+            var tiles = Path()
+            for row in 0..<rows {
+                for column in stride(from: row % 2, to: columns, by: 2) {
+                    tiles.addRect(CGRect(x: Double(column) * unit, y: Double(row) * unit,
+                                         width: unit, height: unit))
+                }
+            }
+            context.fill(tiles, with: .color(.gray.opacity(0.24)))
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }

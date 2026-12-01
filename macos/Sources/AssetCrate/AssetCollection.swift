@@ -168,6 +168,9 @@ struct AssetCollection: NSViewRepresentable {
             menu.addItem(fileMenuItem(.rename, for: asset))
             menu.addItem(.separator())
             for action in [AssetFileAction.copyFile, .copyPath] { menu.addItem(fileMenuItem(action, for: asset)) }
+            if AssetMedia.canCopyPNG(mimeType: asset.mimeType) {
+                menu.addItem(fileMenuItem(.copyAsPNG, for: asset))
+            }
             menu.addItem(.separator())
             for action in [AssetFileAction.openDefault, .reveal, .export] { menu.addItem(fileMenuItem(action, for: asset)) }
             menu.addItem(.separator())

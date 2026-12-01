@@ -10,6 +10,7 @@ struct WorkspaceView: View {
     @State private var mode: GridMode = .grid
     @State private var zoom: CGFloat = 210
     @State private var preview: PreviewRequest?
+    @State private var versionHistory: VersionHistoryRequest?
     @State private var opening: Task<Void, Never>?
     @State private var scopeNavigation: Task<Void, Never>?
     @State private var canvasSize = CGSize.zero
@@ -39,6 +40,11 @@ struct WorkspaceView: View {
         let asset: LibraryAsset
         let action: AssetOpenAction
         var id: String { asset.id }
+    }
+
+    private struct VersionHistoryRequest: Identifiable {
+        let id: String
+        let index: URL
     }
 
     private struct ProjectDeletion: Identifiable {
@@ -122,6 +128,9 @@ struct WorkspaceView: View {
                     MediaPreview(snapshot: snapshot, asset: asset, loader: workspace.loader)
                 }
             }
+        }
+        .sheet(item: $versionHistory, onDismiss: { workspace.versionHistoryFeedback = nil }) { request in
+            AssetVersionHistorySheet(assetID: request.id, index: request.index, workspace: workspace)
         }
         .sheet(item: $projectDraft) { draft in
             if let snapshot = workspace.snapshot {
@@ -657,7 +666,7 @@ struct WorkspaceView: View {
                     AssetCollection(snapshot: snapshot, assets: assets, loader: workspace.loader,
                                     mode: mode, tileWidth: zoom, scope: workspace.scope,
                                     reduceMotion: reduceMotion, selection: $workspace.selection, onOpen: openAsset,
-                                    onFileAction: workspace.performFileAction,
+                                    onFileAction: { workspace.performFileAction($0, for: $1) },
                                     onDelete: { workspace.delete(selectedIDs(assets)) },
                                     onRating: { workspace.edit([.rating($0)], ids: selectedIDs(assets)) })
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -773,6 +782,7 @@ struct WorkspaceView: View {
             if let snapshot = workspace.snapshot, let asset = selected {
                 AssetInspector(snapshot: snapshot, asset: asset, loader: workspace.loader, workspace: workspace,
                                onPreview: { openAsset(asset, action: .open) },
+                               onVersionHistory: { versionHistory = VersionHistoryRequest(id: asset.id, index: snapshot.indexURL) },
                                onAssign: { assignment = AssignmentDraft(assets: [asset.id], target: nil) })
                     .id(asset.id)
             } else {

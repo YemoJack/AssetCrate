@@ -28,6 +28,7 @@ struct WorkspaceSettings: View {
     @ObservedObject var workspace: Workspace
     @Binding var appearance: AppearancePreference
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(AssetShortcut.orderKey) private var shortcutOrder = ""
     @State private var page = Page.library
     @State private var formatKind = AssetMediaKind.image
     @State private var draftExceptions: Set<String> = []
@@ -40,6 +41,7 @@ struct WorkspaceSettings: View {
     private enum Page: String, CaseIterable, Identifiable {
         case library = "素材库"
         case appearance = "外观"
+        case shortcuts = "详情栏"
         case formats = "格式设置"
         case archive = "归档项目"
         case about = "关于"
@@ -50,6 +52,7 @@ struct WorkspaceSettings: View {
             switch self {
             case .library: return "shippingbox"
             case .appearance: return "circle.lefthalf.filled"
+            case .shortcuts: return "sidebar.trailing"
             case .formats: return "slider.horizontal.3"
             case .archive: return "archivebox"
             case .about: return "info.circle"
@@ -161,6 +164,8 @@ struct WorkspaceSettings: View {
             } else {
                 Text("未打开素材库").foregroundStyle(.secondary)
             }
+        case .shortcuts:
+            shortcutSettings
         case .formats:
             formatPage(for: formatKind)
         case .archive:
@@ -172,6 +177,51 @@ struct WorkspaceSettings: View {
         case .about:
             aboutPage
         }
+    }
+
+    private var shortcutSettings: some View {
+        let shortcuts = AssetShortcut.ordered(from: shortcutOrder)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("前 \(AssetShortcut.visibleCount) 个可用按钮常显，其余通过最右侧的「更多」展开。")
+                .foregroundStyle(.secondary)
+            GroupBox {
+                VStack(spacing: 0) {
+                    ForEach(Array(shortcuts.enumerated()), id: \.element) { offset, shortcut in
+                        if offset > 0 { Divider() }
+                        HStack(spacing: 10) {
+                            Label(shortcut.title, systemImage: shortcut.icon)
+                            Spacer()
+                            moveShortcutButton(shortcut, up: true, disabled: offset == 0)
+                            moveShortcutButton(shortcut, up: false, disabled: offset == shortcuts.count - 1)
+                        }
+                        .padding(.vertical, 6)
+                    }
+                }
+                .padding(.horizontal, 8)
+            }
+            Button("恢复默认顺序") { shortcutOrder = "" }
+                .disabled(shortcuts == AssetShortcut.allCases)
+        }
+    }
+
+    private func moveShortcutButton(_ shortcut: AssetShortcut, up: Bool, disabled: Bool) -> some View {
+        let title = up ? "上移" : "下移"
+        return Button {
+            var shortcuts = AssetShortcut.ordered(from: shortcutOrder)
+            guard let offset = shortcuts.firstIndex(of: shortcut) else { return }
+            let target = offset + (up ? -1 : 1)
+            guard shortcuts.indices.contains(target) else { return }
+            shortcuts.swapAt(offset, target)
+            shortcutOrder = shortcuts.map(\.rawValue).joined(separator: ",")
+        } label: {
+            Image(systemName: up ? "arrow.up" : "arrow.down")
+                .frame(width: 16)
+        }
+        .controlSize(.small)
+        .disabled(disabled)
+        .help(title)
+        .accessibilityLabel("\(title)\(shortcut.title)")
+        .accessibilityIdentifier("AssetCrate.Settings.Shortcut.\(shortcut.rawValue).\(up ? "up" : "down")")
     }
 
     private var aboutPage: some View {

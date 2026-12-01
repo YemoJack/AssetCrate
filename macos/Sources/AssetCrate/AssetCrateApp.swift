@@ -78,6 +78,7 @@ struct AssetCrateApp: App {
 enum AssetFileAction: Int {
     case copyFile, copyPath, reveal, export, openDefault, rename
     case updateFromFile, updateFromClipboard, rereadOriginal, delete
+    case copyAsPNG
 
     static let updateTitle = "更新原件"
     static let updateSources: [Self] = [.updateFromFile, .updateFromClipboard]
@@ -86,6 +87,7 @@ enum AssetFileAction: Int {
         switch self {
         case .copyFile: "复制文件"
         case .copyPath: "复制路径"
+        case .copyAsPNG: "复制为 PNG"
         case .reveal: "在 Finder 中显示"
         case .export: "导出…"
         case .openDefault: "用默认应用打开"
@@ -106,6 +108,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var originalStatuses: [String: ManagedOriginalStatus] = [:]
     @Published var feedback: Feedback?
     @Published var settingsFeedback: Feedback?
+    @Published var versionHistoryFeedback: Feedback?
     @Published var assetToRename: LibraryAsset?
     @Published var projectSyncDraft: ProjectSyncDraft?
     @Published var scope: LibraryScope = .all
@@ -549,29 +552,34 @@ final class Workspace: ObservableObject {
         Task { await openFile(asset, in: snapshot, using: .defaultApp) }
     }
 
-    func performFileAction(_ action: AssetFileAction, for asset: LibraryAsset) {
+    func performFileAction(_ action: AssetFileAction, for asset: LibraryAsset,
+                           feedbackAt destination: ReferenceWritableKeyPath<Workspace, Feedback?>? = nil) {
         switch action {
         case .rename:
             if !loading { assetToRename = asset }
         case .updateFromFile:
-            chooseOriginalUpdate(asset)
+            chooseOriginalUpdate(asset, feedbackAt: destination)
         case .updateFromClipboard:
-            updateOriginalFromClipboard(asset)
+            updateOriginalFromClipboard(asset, feedbackAt: destination)
         case .rereadOriginal:
-            rereadOriginal(asset)
+            rereadOriginal(asset, feedbackAt: destination)
         case .openDefault:
             openWithDefaultApp(asset)
         case .export:
             export([asset.id], scope: .all)
         case .delete:
             delete([asset.id])
-        case .copyFile, .copyPath, .reveal:
+        case .copyFile, .copyPath, .copyAsPNG, .reveal:
             guard let original = snapshot?.originalURL(for: asset) else {
                 feedback = Feedback(title: "原文件不可用", message: "找不到 \(asset.name) 的原文件。")
                 return
             }
             if action == .reveal {
                 NSWorkspace.shared.activateFileViewerSelecting([original])
+                return
+            }
+            if action == .copyAsPNG {
+                copyAsPNG(original)
                 return
             }
             let clipboard = NSPasteboard.general
@@ -584,7 +592,24 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func chooseOriginalUpdate(_ asset: LibraryAsset) {
+    private func copyAsPNG(_ original: URL) {
+        perform("无法复制图片", reload: false) { _ in
+            AssetImageIO.pngData(original)
+        } completed: { [weak self] png in
+            guard let png else {
+                self?.feedback = .init(title: "无法复制图片", message: "无法将原图解码为 PNG。")
+                return
+            }
+            let clipboard = NSPasteboard.general
+            clipboard.clearContents()
+            if !clipboard.setData(png, forType: .png) {
+                self?.feedback = .init(title: "无法复制图片", message: "无法将 PNG 写入剪贴板。")
+            }
+        }
+    }
+
+    private func chooseOriginalUpdate(_ asset: LibraryAsset,
+                                      feedbackAt destination: ReferenceWritableKeyPath<Workspace, Feedback?>?) {
         guard !loading, asset.storageMode == "managed", let snapshot else { return }
         let panel = NSOpenPanel()
         panel.message = "选择与库内原件格式相同的新版文件。"
@@ -592,11 +617,13 @@ final class Workspace: ObservableObject {
         panel.canChooseDirectories = false
         panel.allowedContentTypes = AssetMedia.importTypes
         guard panel.runModal() == .OK, let source = panel.url else { return }
-        confirmOriginalUpdate(asset, from: .file(source), fromClipboard: false, in: snapshot.indexURL)
+        confirmOriginalUpdate(asset, from: .file(source), fromClipboard: false, in: snapshot.indexURL, feedbackAt: destination)
     }
 
-    private func updateOriginalFromClipboard(_ asset: LibraryAsset) {
+    private func updateOriginalFromClipboard(_ asset: LibraryAsset,
+                                             feedbackAt destination: ReferenceWritableKeyPath<Workspace, Feedback?>?) {
         guard !loading, asset.storageMode == "managed", let snapshot else { return }
+        let feedbackPath = destination ?? \.feedback
         let clipboard = NSPasteboard.general
         let urls = clipboardFileURLs(clipboard)
         let source: OriginalUpdateSource
@@ -604,18 +631,18 @@ final class Workspace: ObservableObject {
             var directory = ObjCBool(false)
             guard urls.count == 1, let url = urls.first, url.isFileURL,
                   FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), !directory.boolValue else {
-                feedback = .init(title: "无法从剪贴板更新", message: "请复制一个可读取的文件，然后重试。")
+                self[keyPath: feedbackPath] = .init(title: "无法从剪贴板更新", message: "请复制一个可读取的文件，然后重试。")
                 return
             }
             source = .file(url)
         } else {
             guard let image = clipboardImage(clipboard, matching: asset.mimeType.lowercased()) else {
-                feedback = .init(title: "无法从剪贴板更新", message: "请复制一张可用于当前格式的图片，或复制一个与库内原件格式相同的文件。")
+                self[keyPath: feedbackPath] = .init(title: "无法从剪贴板更新", message: "请复制一张可用于当前格式的图片，或复制一个与库内原件格式相同的文件。")
                 return
             }
             source = .image(image)
         }
-        confirmOriginalUpdate(asset, from: source, fromClipboard: true, in: snapshot.indexURL)
+        confirmOriginalUpdate(asset, from: source, fromClipboard: true, in: snapshot.indexURL, feedbackAt: destination)
     }
 
     private enum OriginalUpdateSource: Sendable {
@@ -630,10 +657,12 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func confirmOriginalUpdate(_ asset: LibraryAsset, from source: OriginalUpdateSource, fromClipboard: Bool, in index: URL) {
+    private func confirmOriginalUpdate(_ asset: LibraryAsset, from source: OriginalUpdateSource,
+                                       fromClipboard: Bool, in index: URL,
+                                       feedbackAt destination: ReferenceWritableKeyPath<Workspace, Feedback?>?) {
         guard !loading, snapshot?.indexURL == index else { return }
         if case .file(let url) = source, AssetMedia.mimeType(forExtension: url.pathExtension) != asset.mimeType.lowercased() {
-            feedback = .init(title: "无法更新原件", message: "请选择或复制与库内原件格式相同的文件。")
+            self[keyPath: destination ?? \.feedback] = .init(title: "无法更新原件", message: "请选择或复制与库内原件格式相同的文件。")
             return
         }
 
@@ -647,7 +676,7 @@ final class Workspace: ObservableObject {
         confirmation.addButton(withTitle: "取消")
         guard confirmation.runModal() == .alertFirstButtonReturn, snapshot?.indexURL == index else { return }
 
-        perform("无法更新原件", refreshImages: true, cancellable: true) { index in
+        perform("无法更新原件", refreshImages: true, cancellable: true, feedbackAt: destination) { index in
             switch source {
             case .file(let url):
                 return try await LibraryStore.replaceOriginal(asset.id, with: url, in: index, fromClipboard: fromClipboard, acceptingNewBaseline: acceptingNewBaseline)
@@ -657,11 +686,12 @@ final class Workspace: ObservableObject {
                 }
             }
         } completed: { [weak self] result in
-            self?.presentOriginalUpdate(result)
+            self?.presentOriginalUpdate(result, feedbackAt: destination)
         }
     }
 
-    func rereadOriginal(_ asset: LibraryAsset) {
+    func rereadOriginal(_ asset: LibraryAsset,
+                        feedbackAt destination: ReferenceWritableKeyPath<Workspace, Feedback?>? = nil) {
         if asset.currentVersion == nil {
             let confirmation = NSAlert()
             confirmation.messageText = "确认当前工作文件？"
@@ -670,35 +700,37 @@ final class Workspace: ObservableObject {
             confirmation.addButton(withTitle: "取消")
             guard confirmation.runModal() == .alertFirstButtonReturn else { return }
         }
-        perform("无法重新读取原件", refreshImages: true, cancellable: true) { index in
+        perform("无法重新读取原件", refreshImages: true, cancellable: true, feedbackAt: destination) { index in
             try await LibraryStore.rereadOriginal(asset.id, in: index)
         } completed: { [weak self] result in
-            self?.presentOriginalUpdate(result)
+            self?.presentOriginalUpdate(result, feedbackAt: destination)
         }
     }
 
-    func restoreVersion(_ version: AssetVersion, for asset: LibraryAsset) {
+    func restoreVersion(_ version: AssetVersion, for asset: LibraryAsset, in index: URL) {
+        guard !loading, snapshot?.indexURL == index else { return }
         let confirmation = NSAlert()
         confirmation.messageText = "恢复「\(asset.name)」的 v\(version.number)？"
         confirmation.informativeText = "将创建一条恢复记录，引用该素材的所有项目会使用恢复后的内容。"
         confirmation.addButton(withTitle: "恢复")
         confirmation.addButton(withTitle: "取消")
-        guard confirmation.runModal() == .alertFirstButtonReturn else { return }
-        perform("无法恢复版本", refreshImages: true, cancellable: true) { index in
+        guard confirmation.runModal() == .alertFirstButtonReturn, snapshot?.indexURL == index else { return }
+        perform("无法恢复版本", refreshImages: true, cancellable: true, feedbackAt: \.versionHistoryFeedback) { index in
             try await LibraryStore.restoreVersion(version.number, for: asset.id, in: index)
         } completed: { [weak self] result in
-            self?.presentOriginalUpdate(result)
+            self?.presentOriginalUpdate(result, feedbackAt: \.versionHistoryFeedback)
         }
     }
 
-    func removeVersion(_ version: AssetVersion, for asset: LibraryAsset) {
+    func removeVersion(_ version: AssetVersion, for asset: LibraryAsset, in index: URL) {
+        guard !loading, snapshot?.indexURL == index else { return }
         let confirmation = NSAlert()
         confirmation.messageText = "移除「\(asset.name)」的 v\(version.number)？"
         confirmation.informativeText = "移除的版本记录无法恢复。其他版本引用的快照会保留。"
         confirmation.addButton(withTitle: "移除").hasDestructiveAction = true
         confirmation.addButton(withTitle: "取消")
-        guard confirmation.runModal() == .alertFirstButtonReturn else { return }
-        perform("无法移除版本") { index in
+        guard confirmation.runModal() == .alertFirstButtonReturn, snapshot?.indexURL == index else { return }
+        perform("无法移除版本", feedbackAt: \.versionHistoryFeedback) { index in
             try LibraryStore.removeVersion(version.number, for: asset.id, in: index)
         }
     }
@@ -709,17 +741,19 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func presentOriginalUpdate(_ result: OriginalUpdateResult) {
+    private func presentOriginalUpdate(_ result: OriginalUpdateResult,
+                                       feedbackAt destination: ReferenceWritableKeyPath<Workspace, Feedback?>? = nil) {
+        let feedbackPath = destination ?? \.feedback
         switch result {
         case .unchanged:
-            feedback = .init(title: "原件无变化", message: "文件内容和索引已经一致。")
+            self[keyPath: feedbackPath] = .init(title: "原件无变化", message: "文件内容和索引已经一致。")
         case .duplicate(let id):
             let name = snapshot?.assets.first { $0.id == id }?.name ?? id
-            feedback = .init(title: "相同内容已入库", message: "该文件与「\(name)」的原件内容一致。", locateAsset: id)
+            self[keyPath: feedbackPath] = .init(title: "相同内容已入库", message: "该文件与「\(name)」的原件内容一致。", locateAsset: id)
         case .updated(let backup):
             if let backup {
-                feedback = .init(title: "已更新原件，旧原件待处理",
-                                 message: "旧原件保存在以下位置。可在素材详情中重试移入废纸篓。\n\(backup.url.path)")
+                self[keyPath: feedbackPath] = .init(title: "已更新原件，旧原件待处理",
+                    message: "旧原件保存在以下位置。可在素材详情中重试移入废纸篓。\n\(backup.url.path)")
             }
         }
     }
