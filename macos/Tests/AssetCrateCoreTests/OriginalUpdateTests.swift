@@ -388,6 +388,111 @@ final class OriginalUpdateTests: XCTestCase {
         XCTAssertTrue(conflict.canOverwrite)
     }
 
+    func testVersionStorageSummaryAndPolicyCleanupProtectSharedAndCurrentObjects() async throws {
+        let (root, index) = try makeLibrary()
+        let firstV1 = try image("hero.png", width: 24, type: .png, in: root)
+        let firstV2 = try image("hero-v2.png", width: 48, type: .png, in: root)
+        let secondV1 = try image("icon.png", width: 16, type: .png, in: root)
+        let secondV2 = try image("icon-v2.png", width: 36, type: .png, in: root)
+        let secondV3 = try image("icon-v3.png", width: 52, type: .png, in: root)
+
+        _ = try await LibraryStore.importFiles([firstV1, secondV1], into: index)
+        let initialAssets = try LibraryStore.open(index).assets
+        let hero = try XCTUnwrap(initialAssets.first { $0.name == "hero.png" })
+        let icon = try XCTUnwrap(initialAssets.first { $0.name == "icon.png" })
+
+        // Hero: v1 -> v2 -> v3 (restored from v1, sharing v1's object!).
+        _ = try await LibraryStore.updateOriginal(hero.id, input: firstV2, in: index) { try removeStagedFile($0) }
+        let heroV1URL = try LibraryStore.versionPreviewURL(for: hero.id, version: 1, in: index)
+        _ = try await LibraryStore.updateOriginal(hero.id, input: heroV1URL, in: index, sourceKind: .restored, restoredFrom: 1) {
+            try removeStagedFile($0)
+        }
+        // Icon: v1 -> v2 -> v3 (3 distinct objects).
+        _ = try await LibraryStore.updateOriginal(icon.id, input: secondV2, in: index) { try removeStagedFile($0) }
+        _ = try await LibraryStore.updateOriginal(icon.id, input: secondV3, in: index) { try removeStagedFile($0) }
+
+        let heroHistory = try XCTUnwrap(LibraryStore.versionHistory(for: hero.id, in: index))
+        XCTAssertEqual(heroHistory.versions.map(\.number), [1, 2, 3])
+        XCTAssertEqual(heroHistory.current, 3)
+        let heroV1Size = heroHistory.versions[0].size
+        let heroV2Size = heroHistory.versions[1].size
+
+        // Deduplicated stats for hero: 2 unique objects (v1/v3 shared + v2), reclaimable = only v2!
+        let heroStats = try LibraryStore.versionStorageSummary(for: hero.id, in: index)
+        XCTAssertEqual(heroStats.versionedAssets, 1)
+        XCTAssertEqual(heroStats.totalVersions, 3)
+        XCTAssertEqual(heroStats.historyVersions, 2)
+        XCTAssertEqual(heroStats.uniqueObjects, 2)
+        XCTAssertEqual(heroStats.totalBytes, heroV1Size + heroV2Size)
+        XCTAssertEqual(heroStats.currentBytes, heroV1Size)
+        XCTAssertEqual(heroStats.reclaimableBytes, heroV2Size)
+
+        // Keeping latest 2 on hero removes v1 record, but reclaims 0 objects/bytes because current v3 still shares v1's object!
+        let keep2Preview = try LibraryStore.previewVersionCleanup(VersionCleanupPolicy(keepLatest: 2), for: hero.id, in: index)
+        XCTAssertEqual(keep2Preview.affectedAssets, 1)
+        XCTAssertEqual(keep2Preview.removedVersions, 1)
+        XCTAssertEqual(keep2Preview.reclaimedObjects, 0)
+        XCTAssertEqual(keep2Preview.reclaimedBytes, 0)
+
+        let keep2Result = try LibraryStore.cleanupVersions(VersionCleanupPolicy(keepLatest: 2), for: hero.id, in: index)
+        XCTAssertEqual(keep2Result.removedVersions, 1)
+        XCTAssertEqual(keep2Result.reclaimedObjects, 0)
+        XCTAssertEqual(try LibraryStore.versionHistory(for: hero.id, in: index)?.versions.map(\.number), [2, 3])
+        let heroV3Preview = try LibraryStore.versionPreviewURL(for: hero.id, version: 3, in: index)
+        XCTAssertEqual(try sha256(heroV3Preview), try sha256(firstV1))
+
+        // Age-based + keepLatest cleanup across whole library:
+        // Backdate hero v2 (40 days old), icon v1 (50 days old), icon v2 (10 days old), and hero v3 (60 days old, CURRENT!).
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let nowMS = Int64(now.timeIntervalSince1970 * 1000)
+        let dayMS: Int64 = 86_400_000
+        let queue = try DatabaseQueue(path: index.path)
+        try await queue.write { db in
+            try db.execute(sql: "UPDATE asset_versions SET created_at = ? WHERE asset_id = ? AND version = 2",
+                           arguments: [nowMS - 40 * dayMS, hero.id])
+            try db.execute(sql: "UPDATE asset_versions SET created_at = ? WHERE asset_id = ? AND version = 3",
+                           arguments: [nowMS - 60 * dayMS, hero.id])
+            try db.execute(sql: "UPDATE asset_versions SET created_at = ? WHERE asset_id = ? AND version = 1",
+                           arguments: [nowMS - 50 * dayMS, icon.id])
+            try db.execute(sql: "UPDATE asset_versions SET created_at = ? WHERE asset_id = ? AND version = 2",
+                           arguments: [nowMS - 10 * dayMS, icon.id])
+            try db.execute(sql: "UPDATE asset_versions SET created_at = ? WHERE asset_id = ? AND version = 3",
+                           arguments: [nowMS - 1 * dayMS, icon.id])
+        }
+        try queue.close()
+
+        let iconHistoryBefore = try XCTUnwrap(LibraryStore.versionHistory(for: icon.id, in: index))
+        let iconV1Size = iconHistoryBefore.versions[0].size
+        let policy = VersionCleanupPolicy(keepLatest: 2, olderThanDays: 30)
+        let libraryPreview = try LibraryStore.previewVersionCleanup(policy, in: index, now: now)
+        XCTAssertEqual(libraryPreview.affectedAssets, 2)
+        XCTAssertEqual(libraryPreview.removedVersions, 2) // hero v2 + icon v1; hero v3 is current so protected!
+        XCTAssertEqual(libraryPreview.reclaimedObjects, 2)
+        XCTAssertEqual(libraryPreview.reclaimedBytes, heroV2Size + iconV1Size)
+
+        let heroV2ObjectURL = try LibraryStore.versionPreviewURL(for: hero.id, version: 2, in: index)
+        let iconV1ObjectURL = try LibraryStore.versionPreviewURL(for: icon.id, version: 1, in: index)
+
+        let cleaned = try LibraryStore.cleanupVersions(policy, in: index, now: now)
+        XCTAssertEqual(cleaned.affectedAssets, libraryPreview.affectedAssets)
+        XCTAssertEqual(cleaned.removedVersions, libraryPreview.removedVersions)
+        XCTAssertEqual(cleaned.reclaimedObjects, libraryPreview.reclaimedObjects)
+        XCTAssertEqual(cleaned.reclaimedBytes, libraryPreview.reclaimedBytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: heroV2ObjectURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: iconV1ObjectURL.path))
+        XCTAssertEqual(try LibraryStore.versionHistory(for: hero.id, in: index)?.versions.map(\.number), [3])
+        XCTAssertEqual(try LibraryStore.versionHistory(for: icon.id, in: index)?.versions.map(\.number), [2, 3])
+
+        // Rebuild index from vault after cleanup to ensure versions/index.json and remaining objects are 100% consistent.
+        let rebuilt = root.appendingPathComponent("rebuilt-after-cleanup.sqlite")
+        let vault = try LibraryStore.open(index).vaultURL
+        let recovery = try await LibraryStore.rebuildIndex(from: vault, to: rebuilt)
+        XCTAssertTrue(recovery.problems.isEmpty, recovery.problems.joined(separator: "\n"))
+        XCTAssertEqual(try LibraryStore.versionHistory(for: hero.id, in: rebuilt)?.versions.map(\.number), [3])
+        XCTAssertEqual(try LibraryStore.versionHistory(for: icon.id, in: rebuilt)?.versions.map(\.number), [2, 3])
+        XCTAssertEqual(try sha256(LibraryStore.versionPreviewURL(for: hero.id, version: 3, in: rebuilt)), try sha256(firstV1))
+    }
+
     private func makeLibrary() throws -> (URL, URL) {
         let temporary = try XCTUnwrap(canonicalFileURL(FileManager.default.temporaryDirectory))
         let root = temporary.appendingPathComponent(newIdentifier(), isDirectory: true)

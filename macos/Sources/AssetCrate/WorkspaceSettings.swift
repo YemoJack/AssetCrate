@@ -433,24 +433,27 @@ struct WorkspaceSettings: View {
 
     private func libraryPage(_ library: LibrarySnapshot) -> some View {
         let legacyCount = library.assets.filter { $0.storageMode == "legacy_external" }.count
-        return GroupBox {
-            VStack(alignment: .leading, spacing: 12) {
-                libraryPath("索引", path: library.indexURL.path)
-                Divider()
-                libraryPath("托管库", path: library.vaultURL.path)
-                Divider()
-                LabeledContent("旧外链", value: "\(legacyCount) 项")
-                HStack {
-                    Button("搬迁托管库…", action: workspace.relocateVault)
-                    Button("迁入旧外链", action: workspace.migrateLegacyAssets)
-                        .disabled(legacyCount == 0)
-                    if library.hasPendingVaultMove {
-                        Button("重试搬迁恢复", action: workspace.finishVaultMove)
+        return VStack(alignment: .leading, spacing: 12) {
+            GroupBox {
+                VStack(alignment: .leading, spacing: 12) {
+                    libraryPath("索引", path: library.indexURL.path)
+                    Divider()
+                    libraryPath("托管库", path: library.vaultURL.path)
+                    Divider()
+                    LabeledContent("旧外链", value: "\(legacyCount) 项")
+                    HStack {
+                        Button("搬迁托管库…", action: workspace.relocateVault)
+                        Button("迁入旧外链", action: workspace.migrateLegacyAssets)
+                            .disabled(legacyCount == 0)
+                        if library.hasPendingVaultMove {
+                            Button("重试搬迁恢复", action: workspace.finishVaultMove)
+                        }
                     }
+                    .disabled(workspace.loading)
                 }
-                .disabled(workspace.loading)
+                .padding(8)
             }
-            .padding(8)
+            LibraryVersionStorageCard(index: library.indexURL, loading: workspace.loading)
         }
     }
 
@@ -499,6 +502,70 @@ struct WorkspaceSettings: View {
                 }
             }
             .disabled(workspace.loading)
+        }
+    }
+}
+
+private struct LibraryVersionStorageCard: View {
+    let index: URL
+    let loading: Bool
+
+    @State private var summary: VersionStorageSummary?
+    @State private var errorMessage: String?
+    @State private var showCleanup = false
+    @State private var reloadToken = 0
+
+    private struct LoadKey: Equatable {
+        let index: URL
+        let loading: Bool
+        let reloadToken: Int
+    }
+
+    var body: some View {
+        GroupBox("版本历史空间") {
+            VStack(alignment: .leading, spacing: 10) {
+                if let errorMessage {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                } else if let summary {
+                    LabeledContent("已建版本素材", value: "\(summary.versionedAssets) 项（共 \(summary.totalVersions) 条版本记录）")
+                    LabeledContent("去重快照总占用",
+                                   value: ByteCountFormatter.string(fromByteCount: summary.totalBytes, countStyle: .file))
+                    LabeledContent("历史版本可回收",
+                                   value: ByteCountFormatter.string(fromByteCount: summary.reclaimableBytes, countStyle: .file))
+                    HStack {
+                        Button("清理历史版本…") { showCleanup = true }
+                            .disabled(loading || summary.historyVersions == 0)
+                        Spacer()
+                    }
+                } else {
+                    ProgressView("正在统计版本历史空间…")
+                }
+            }
+            .font(.callout.monospacedDigit())
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+        }
+        .task(id: LoadKey(index: index, loading: loading, reloadToken: reloadToken)) {
+            guard !loading else { return }
+            let targetIndex = index
+            let result = await Task.detached(priority: .utility) {
+                Result { try LibraryStore.versionStorageSummary(in: targetIndex) }
+            }.value
+            guard !Task.isCancelled else { return }
+            switch result {
+            case .success(let value):
+                summary = value
+                errorMessage = nil
+            case .failure(let error):
+                errorMessage = error.localizedDescription
+            }
+        }
+        .sheet(isPresented: $showCleanup) {
+            VersionCleanupSheet(index: index, assetID: nil, title: "整个素材库") {
+                reloadToken += 1
+            }
         }
     }
 }

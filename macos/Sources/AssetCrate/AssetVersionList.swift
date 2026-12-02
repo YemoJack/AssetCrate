@@ -70,16 +70,21 @@ private struct AssetVersionList: View {
     let snapshot: LibrarySnapshot
     @ObservedObject var workspace: Workspace
     @State private var history: AssetVersionHistory?
+    @State private var summary: VersionStorageSummary?
     @State private var isChecking = false
     @State private var hasLoaded = false
     @State private var problem: String?
     @State private var preview: VersionPreviewSource?
+    @State private var compareRequest: VersionCompareRequest?
+    @State private var showCleanup = false
+    @State private var reloadToken = 0
 
     private struct HistoryRequest: Equatable {
         let index: URL
         let vault: URL
         let version: Int?
         let loading: Bool
+        let reloadToken: Int
     }
 
     var body: some View {
@@ -92,6 +97,31 @@ private struct AssetVersionList: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if let history {
+                if history.versions.count >= 2 {
+                    HStack(spacing: 8) {
+                        if let summary {
+                            let total = ByteCountFormatter.string(fromByteCount: summary.totalBytes, countStyle: .file)
+                            let reclaimable = ByteCountFormatter.string(fromByteCount: summary.reclaimableBytes, countStyle: .file)
+                            Text("共 \(summary.totalVersions) 版 · 快照占用 \(total)（历史可回收 \(reclaimable)）")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        if asset.mediaKind == .image {
+                            Button("对比版本…") {
+                                if let previous = history.versions.reversed().first(where: { $0.number != history.current }) {
+                                    compareRequest = VersionCompareRequest(leftVersion: previous.number, rightVersion: history.current)
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(workspace.loading || isChecking)
+                        }
+                        Button("清理历史…") { showCleanup = true }
+                            .controlSize(.small)
+                            .disabled(workspace.loading || isChecking)
+                    }
+                }
                 ScrollView {
                     LazyVStack(spacing: 6) {
                         ForEach(history.versions.reversed()) { version in
@@ -101,12 +131,16 @@ private struct AssetVersionList: View {
                                 snapshot: snapshot,
                                 loader: workspace.loader,
                                 isCurrent: version.number == history.current,
+                                canCompare: asset.mediaKind == .image && history.versions.count >= 2 && version.number != history.current,
                                 isBusy: workspace.loading || isChecking,
                                 isChecking: isChecking,
                                 sourceLabel: sourceLabel(version),
                                 dateLabel: formattedDate(version.createdAt),
                                 sizeLabel: ByteCountFormatter.string(fromByteCount: version.size, countStyle: .file),
                                 onPreview: { showPreview(version) },
+                                onCompare: {
+                                    compareRequest = VersionCompareRequest(leftVersion: version.number, rightVersion: history.current)
+                                },
                                 onRestore: { workspace.restoreVersion(version, for: asset, in: snapshot.indexURL) },
                                 onRemove: { workspace.removeVersion(version, for: asset, in: snapshot.indexURL) }
                             )
@@ -123,26 +157,42 @@ private struct AssetVersionList: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task(id: HistoryRequest(index: snapshot.indexURL, vault: snapshot.vaultURL,
-                                 version: asset.currentVersion, loading: workspace.loading)) {
+                                 version: asset.currentVersion, loading: workspace.loading, reloadToken: reloadToken)) {
             guard !workspace.loading else { return }
             let id = asset.id
             let index = snapshot.indexURL
             let result = await Task.detached {
-                Result { try LibraryStore.versionHistory(for: id, in: index) }
+                Result {
+                    (try LibraryStore.versionHistory(for: id, in: index),
+                     try LibraryStore.versionStorageSummary(for: id, in: index))
+                }
             }.value
             guard !Task.isCancelled else { return }
             hasLoaded = true
             switch result {
-            case .success(let value):
+            case .success(let (value, stats)):
                 history = value
+                summary = stats
                 problem = nil
             case .failure(let error):
                 history = nil
+                summary = nil
                 problem = error.localizedDescription
             }
         }
         .sheet(item: $preview) { source in
             MediaPreview(snapshot: snapshot, asset: asset, loader: workspace.loader, version: source)
+        }
+        .sheet(item: $compareRequest) { request in
+            if let history {
+                AssetVersionCompareSheet(asset: asset, snapshot: snapshot, history: history,
+                                         loader: workspace.loader, initial: request)
+            }
+        }
+        .sheet(isPresented: $showCleanup) {
+            VersionCleanupSheet(index: snapshot.indexURL, assetID: asset.id, title: asset.name) {
+                reloadToken += 1
+            }
         }
     }
 
@@ -201,12 +251,14 @@ private struct VersionRowCard: View {
     let snapshot: LibrarySnapshot
     let loader: ImageLoader
     let isCurrent: Bool
+    let canCompare: Bool
     let isBusy: Bool
     let isChecking: Bool
     let sourceLabel: String
     let dateLabel: String
     let sizeLabel: String
     let onPreview: () -> Void
+    let onCompare: () -> Void
     let onRestore: () -> Void
     let onRemove: () -> Void
 
@@ -271,6 +323,20 @@ private struct VersionRowCard: View {
             .accessibilityLabel("预览 v\(version.number)")
 
             HStack(spacing: 2) {
+                if canCompare {
+                    Button(action: onCompare) {
+                        Image(systemName: "rectangle.split.2x1")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(hovered ? .primary : .secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isChecking)
+                    .help("与当前版本对比")
+                    .accessibilityLabel("将 v\(version.number) 与当前版本对比")
+                }
+
                 Button(action: onPreview) {
                     Image(systemName: "eye")
                         .font(.system(size: 11.5))
@@ -285,6 +351,9 @@ private struct VersionRowCard: View {
 
                 if !isCurrent {
                     Menu {
+                        if canCompare {
+                            Button("与当前版本对比…", action: onCompare)
+                        }
                         Button("恢复此版本…", action: onRestore)
                         Divider()
                         Button("移除历史记录…", role: .destructive, action: onRemove)
