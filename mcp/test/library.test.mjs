@@ -365,6 +365,40 @@ test('MCP and HTTP writes respect the native process lock and require an approve
   const invalidSync = await call('sync_project_assets', { projectId: 'game', mode: 'preview' });
   assert.ok(invalidSync.isError);
 
+  // Phase 8.2: transform preset (JPEG + retina2x + stripMetadata) via MCP and list_sync_targets round-trip.
+  const validPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAADklEQVR4nGNgGAWjAAQAAAEAAAG/0K3MAAAAAElFTkSuQmCC',
+    'base64',
+  );
+  writeFileSync(cave, validPng);
+  const transformDestination = join(profile, 'transformed assets');
+  mkdirSync(transformDestination);
+  const transformedSync = await call('sync_project_assets', {
+    projectId: 'game',
+    destination: transformDestination,
+    manifest: 'json',
+    mode: 'incremental',
+    filters: { excludeTags: ['Écorce'] },
+    layout: 'flat',
+    naming: 'kebabCase',
+    transform: { imageFormat: 'jpeg', quality: 0.8, maxDimension: 4, stripMetadata: true, scaleSet: 'retina2x' },
+  });
+  assert.ok(!transformedSync.isError, JSON.stringify(transformedSync.content));
+  assert.equal(transformedSync.structuredContent.added, 2, JSON.stringify(transformedSync.structuredContent.problems));
+  assert.deepEqual(transformedSync.structuredContent.resources.map(asset => asset.path).sort(), ['cave.jpg', 'cave@2x.jpg']);
+  const allTargets = await call('list_sync_targets', { projectId: 'game' });
+  const transformTarget = allTargets.structuredContent.targets.find(item => item.destination === transformDestination);
+  assert.equal(transformTarget.transform.imageFormat, 'jpeg');
+  assert.equal(transformTarget.transform.scaleSet, 'retina2x');
+  assert.equal(transformTarget.transform.stripMetadata, true);
+  const repeatTransformPreview = await call('sync_project_assets', {
+    projectId: 'game',
+    targetId: transformTarget.id,
+    mode: 'preview',
+  });
+  assert.ok(!repeatTransformPreview.isError, JSON.stringify(repeatTransformPreview.content));
+  assert.deepEqual(repeatTransformPreview.structuredContent.entries.map(entry => entry.status), ['unchanged', 'unchanged']);
+
   const api = startHttpApi(openLibrary(index), { port: 0, token: 'integration-test-token' });
   t.after(() => new Promise((resolve, reject) => api.close(error => error ? reject(error) : resolve())));
   await once(api, 'listening');

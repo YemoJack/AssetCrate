@@ -22,12 +22,13 @@ public struct ProjectSyncRequest: Codable, Equatable, Sendable {
     public let filters: ProjectSyncFilters?
     public let layout: ProjectSyncLayout?
     public let naming: ProjectSyncNaming?
+    public let transform: ProjectSyncTransform?
 
     public init(projectId: String, categoryId: String? = nil, destination: String,
                 manifest: ResourceManifestFormat? = nil, mode: ProjectSyncMode? = nil,
                 targetId: String? = nil, targetName: String? = nil,
                 filters: ProjectSyncFilters? = nil, layout: ProjectSyncLayout? = nil,
-                naming: ProjectSyncNaming? = nil) {
+                naming: ProjectSyncNaming? = nil, transform: ProjectSyncTransform? = nil) {
         self.projectId = projectId
         self.categoryId = categoryId
         self.destination = destination
@@ -38,10 +39,11 @@ public struct ProjectSyncRequest: Codable, Equatable, Sendable {
         self.filters = filters?.normalized()
         self.layout = layout
         self.naming = naming
+        self.transform = transform?.normalized()
     }
 
     private enum CodingKeys: String, CodingKey {
-        case projectId, categoryId, destination, manifest, mode, targetId, targetName, filters, layout, naming
+        case projectId, categoryId, destination, manifest, mode, targetId, targetName, filters, layout, naming, transform
     }
 
     public init(from decoder: Decoder) throws {
@@ -56,22 +58,43 @@ public struct ProjectSyncRequest: Codable, Equatable, Sendable {
         filters = try container.decodeIfPresent(ProjectSyncFilters.self, forKey: .filters)?.normalized()
         layout = try container.decodeIfPresent(ProjectSyncLayout.self, forKey: .layout)
         naming = try container.decodeIfPresent(ProjectSyncNaming.self, forKey: .naming)
+        transform = try container.decodeIfPresent(ProjectSyncTransform.self, forKey: .transform)?.normalized()
     }
 
     public var effectiveFilters: ProjectSyncFilters { (filters ?? .init()).normalized() }
     public var effectiveLayout: ProjectSyncLayout { layout ?? .projectTree }
     public var effectiveNaming: ProjectSyncNaming { naming ?? .preserve }
+    public var effectiveTransform: ProjectSyncTransform { (transform ?? .init()).normalized() }
     var pathSignature: String { syncPathSignature(layout: effectiveLayout, naming: effectiveNaming) }
 }
 
 public struct ProjectSyncResult: Codable, Sendable {
-    public struct Resource: Codable, Sendable {
+    public struct Resource: Codable, Equatable, Sendable {
         public let assetId: String
         public let name: String
         public let path: String
         public let mimeType: String
         public let sha256: String
         public let version: Int?
+        public let sourceSha256: String?
+        public let width: Int?
+        public let height: Int?
+        public let variant: String?
+
+        public init(assetId: String, name: String, path: String, mimeType: String, sha256: String,
+                    version: Int?, sourceSha256: String? = nil, width: Int? = nil, height: Int? = nil,
+                    variant: String? = nil) {
+            self.assetId = assetId
+            self.name = name
+            self.path = path
+            self.mimeType = mimeType
+            self.sha256 = sha256
+            self.version = version
+            self.sourceSha256 = sourceSha256
+            self.width = width
+            self.height = height
+            self.variant = variant
+        }
     }
 
     public fileprivate(set) var resources: [Resource] = []
@@ -96,14 +119,42 @@ extension LibraryStore {
                 do {
                     let source = try confirmedSyncSource(asset, in: library)
                     let directory = try makeDeliveryDirectory(context.folder(for: asset), in: context.root)
-                    let placement = try syncFile(source, name: context.filename(for: asset),
-                                                 naming: context.request.effectiveNaming,
-                                                 into: directory, usedPaths: &usedPaths)
-                    result.resources.append(.init(assetId: asset.id, name: asset.name,
-                                                  path: relativePath(placement.target, to: context.root),
-                                                  mimeType: asset.mimeType, sha256: source.hash, version: asset.currentVersion))
-                    if placement.copied { result.copied += 1 }
-                    else { result.reused += 1 }
+                    let variants = SyncImageTransformer.planVariants(for: asset, sourceURL: source.url,
+                                                                     transform: context.request.effectiveTransform)
+                    for variant in variants {
+                        let baseName = context.filename(for: asset, outputExtension: variant.outputExtension)
+                        if variant.mode == .transformed {
+                            let rendered = try SyncImageTransformer.render(asset: asset, sourceURL: source.url,
+                                                                           variant: variant,
+                                                                           transform: context.request.effectiveTransform)
+                            let placement = try syncData(rendered.data, hash: rendered.sha256, name: baseName,
+                                                         naming: context.request.effectiveNaming,
+                                                         variantSuffix: variant.filenameSuffix,
+                                                         into: directory, usedPaths: &usedPaths)
+                            result.resources.append(.init(
+                                assetId: asset.id, name: asset.name,
+                                path: relativePath(placement.target, to: context.root),
+                                mimeType: rendered.mimeType, sha256: rendered.sha256, version: asset.currentVersion,
+                                sourceSha256: source.hash, width: rendered.width, height: rendered.height,
+                                variant: variant.variantKey.isEmpty ? nil : variant.variantKey
+                            ))
+                            if placement.copied { result.copied += 1 } else { result.reused += 1 }
+                        } else {
+                            let placement = try syncFile(source, name: baseName,
+                                                         naming: context.request.effectiveNaming,
+                                                         into: directory, usedPaths: &usedPaths)
+                            result.resources.append(.init(
+                                assetId: asset.id, name: asset.name,
+                                path: relativePath(placement.target, to: context.root),
+                                mimeType: asset.mimeType, sha256: source.hash, version: asset.currentVersion,
+                                sourceSha256: nil,
+                                width: asset.width > 0 ? asset.width : nil,
+                                height: asset.height > 0 ? asset.height : nil,
+                                variant: nil
+                            ))
+                            if placement.copied { result.copied += 1 } else { result.reused += 1 }
+                        }
+                    }
                 } catch {
                     result.problems.append("\(asset.name) · \(error.localizedDescription)")
                 }
@@ -140,6 +191,7 @@ struct ProjectSyncContext {
         let filters = request.effectiveFilters
         let layout = request.effectiveLayout
         let naming = request.effectiveNaming
+        let transform = request.effectiveTransform
         self.request = ProjectSyncRequest(
             projectId: request.projectId,
             categoryId: request.categoryId,
@@ -150,7 +202,8 @@ struct ProjectSyncContext {
             targetName: request.targetName,
             filters: filters.isEmpty ? nil : filters,
             layout: layout == .projectTree ? nil : layout,
-            naming: naming == .preserve ? nil : naming
+            naming: naming == .preserve ? nil : naming,
+            transform: transform.isIdentity ? nil : transform
         )
         self.library = library
         self.root = root
@@ -183,8 +236,8 @@ struct ProjectSyncContext {
         }
     }
 
-    func filename(for asset: LibraryAsset) -> String {
-        formattedSyncFilename(asset.name, naming: request.effectiveNaming)
+    func filename(for asset: LibraryAsset, outputExtension: String? = nil) -> String {
+        formattedSyncFilename(asset.name, naming: request.effectiveNaming, outputExtension: outputExtension)
     }
 
     func checkPath(_ components: [String]) throws {
@@ -294,6 +347,38 @@ private func syncFile(_ source: SyncFileContents, name: String, naming: ProjectS
     throw CocoaError(.fileWriteFileExists)
 }
 
+private func syncData(_ data: Data, hash: String, name: String, naming: ProjectSyncNaming,
+                      variantSuffix: String, into directory: URL,
+                      usedPaths: inout Set<String>) throws -> (target: URL, copied: Bool) {
+    let staged = directory.appendingPathComponent(".assetcrate-sync-\(newIdentifier())")
+    var prepared = false
+    defer { try? removeStagedFile(staged) }
+    for number in 0..<10_000 {
+        let target = directory.appendingPathComponent(numberedSyncFilename(name, number: number, naming: naming,
+                                                                           variantSuffix: variantSuffix))
+        let key = target.path.precomposedStringWithCanonicalMapping.lowercased()
+        guard !usedPaths.contains(key) else { continue }
+        if let info = try statIfPresent(target) {
+            if isType(info, S_IFREG), canonicalFileURL(target)?.path == target.path, (try? sha256(target)) == hash {
+                usedPaths.insert(key)
+                return (target, false)
+            }
+            continue
+        }
+        if !prepared {
+            try data.write(to: staged, options: .withoutOverwriting)
+            guard try sha256(staged) == hash else { throw ImportError.sourceChanged }
+            prepared = true
+        }
+        if link(staged.path, target.path) == 0 {
+            usedPaths.insert(key)
+            return (target, true)
+        }
+        if errno != EEXIST { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+    throw CocoaError(.fileWriteFileExists)
+}
+
 private struct ResourceManifest: Codable {
     let projectId: String
     let categoryId: String?
@@ -317,12 +402,37 @@ private func writeResourceManifest(_ manifest: ResourceManifest, format: Resourc
         let records = String(decoding: try encoder.encode(manifest.assets), as: UTF8.self)
         content = Data((manifest.ownership + "export const assetCrateResources = \(records) as const;\n").utf8)
     case .swift:
-        let records = manifest.assets.map { "        \($0.assetId.debugDescription): \($0.path.debugDescription)," }
+        let records = manifest.assets.map { resource -> String in
+            let key = resource.variant.map { "\(resource.assetId)\($0)" } ?? resource.assetId
+            return "        \(key.debugDescription): \(resource.path.debugDescription),"
+        }
             .joined(separator: "\n")
         let paths = records.isEmpty ? "[:]" : "[\n\(records)\n    ]"
+        let entryLines = manifest.assets.map { resource -> String in
+            let sourceHash = resource.sourceSha256.map(\.debugDescription) ?? "nil"
+            let version = resource.version.map(String.init) ?? "nil"
+            let width = resource.width.map(String.init) ?? "nil"
+            let height = resource.height.map(String.init) ?? "nil"
+            let variant = resource.variant.map(\.debugDescription) ?? "nil"
+            return "        Entry(assetId: \(resource.assetId.debugDescription), path: \(resource.path.debugDescription), mimeType: \(resource.mimeType.debugDescription), sha256: \(resource.sha256.debugDescription), sourceSha256: \(sourceHash), version: \(version), width: \(width), height: \(height), variant: \(variant)),"
+        }
+            .joined(separator: "\n")
+        let entries = entryLines.isEmpty ? "[]" : "[\n\(entryLines)\n    ]"
         content = Data((manifest.ownership + """
             enum AssetCrateResources {
+                struct Entry {
+                    let assetId: String
+                    let path: String
+                    let mimeType: String
+                    let sha256: String
+                    let sourceSha256: String?
+                    let version: Int?
+                    let width: Int?
+                    let height: Int?
+                    let variant: String?
+                }
                 static let paths: [String: String] = \(paths)
+                static let entries: [Entry] = \(entries)
             }
 
             """).utf8)

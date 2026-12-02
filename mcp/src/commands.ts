@@ -36,6 +36,16 @@ export const syncFiltersInput = z.strictObject({
   minRating: z.number().int().min(0).max(5).optional(),
 });
 
+export const syncTransformInput = z.strictObject({
+  imageFormat: z.enum(['original', 'png', 'jpeg', 'heic', 'avif']).optional(),
+  quality: z.number().min(0.1).max(1).optional(),
+  maxDimension: z.number().int().min(1).max(32768).nullable().optional(),
+  shrinkOnly: z.boolean().optional(),
+  stripMetadata: z.boolean().optional(),
+  alphaBackground: z.enum(['white', 'black']).optional(),
+  scaleSet: z.enum(['single', 'retina2x', 'retina3x']).optional(),
+});
+
 export const batchInput = z.object({ batchId: z.uuid() });
 export const syncInput = z.strictObject({
   projectId: identifier,
@@ -47,6 +57,7 @@ export const syncInput = z.strictObject({
   filters: syncFiltersInput.optional(),
   layout: z.enum(['projectTree', 'categoryTree', 'flat']).optional(),
   naming: z.enum(['preserve', 'kebabCase', 'snakeCase', 'lowerASCII']).optional(),
+  transform: syncTransformInput.optional(),
 }).refine(input => Boolean(input.targetId || input.destination), {
   message: 'Either destination or targetId is required.',
 });

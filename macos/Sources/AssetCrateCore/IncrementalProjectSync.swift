@@ -25,13 +25,19 @@ public struct ProjectSyncPreview: Encodable, Sendable {
         public let deliveredVersion: Int?
         public let detail: String?
         public let canOverwrite: Bool
+        public let variant: String?
+        public let deliveryMode: ProjectSyncDeliveryMode?
+        public let outputWidth: Int?
+        public let outputHeight: Int?
         fileprivate let targetIdentity: String?
         fileprivate var canReleasePath = false
 
-        public var id: String { assetId }
+        public var id: String { variant.map { "\(assetId)#\($0)" } ?? assetId }
 
         private enum CodingKeys: String, CodingKey {
-            case assetId, name, path, status, sourceSha256, targetSha256, deliveredSha256, sourceVersion, targetVersion, deliveredVersion, detail, canOverwrite
+            case assetId, name, path, status, sourceSha256, targetSha256, deliveredSha256,
+                 sourceVersion, targetVersion, deliveredVersion, detail, canOverwrite,
+                 variant, deliveryMode, outputWidth, outputHeight
         }
     }
 
@@ -89,7 +95,8 @@ extension LibraryStore {
                 targetName: input.name,
                 filters: input.filters,
                 layout: input.layout,
-                naming: input.naming
+                naming: input.naming,
+                transform: input.transform
             )
             let context = try ProjectSyncContext(previewRequest, library: library)
             return try queue.write { db in
@@ -116,7 +123,7 @@ extension LibraryStore {
             let context = try ProjectSyncContext(resolved, library: snapshot(db: db, index: index))
             return (context, try SyncHistory.load(for: context.request, db: db))
         }
-        let plan = try context.plan(using: history)
+        let plan = try context.plan(using: history, keepPayload: false)
         return ProjectSyncPreview(request: context.request, entries: plan.map(\.entry), hasDeliveryRecords: !history.isEmpty,
                                   rootIdentity: context.rootIdentity, index: index)
     }
@@ -156,8 +163,10 @@ extension LibraryStore {
     public static func clearRemovedProjectSyncRecords(_ preview: ProjectSyncPreview, in location: URL) throws -> Int {
         try withIncrementalSync(preview.request, in: location) { context, queue in
             try context.validate(preview)
-            let active = Set(context.candidates.map(\.id))
-            let reviewed = preview.entries.filter { $0.status == .removed && !active.contains($0.id) }
+            let activeKeys = context.activeDeliveryKeys()
+            let reviewed = preview.entries.filter { entry in
+                entry.status == .removed && !activeKeys.contains(.init(assetId: entry.assetId, variantKey: entry.variant ?? ""))
+            }
             return try queue.write { db in
                 try SyncHistory.remove(reviewed, for: context.request, db: db)
             }
@@ -197,7 +206,7 @@ extension LibraryStore {
         try withIncrementalSync(request, in: location) { context, queue in
             if let preview { try context.validate(preview) }
             let history = try queue.read { try SyncHistory.load(for: context.request, db: $0) }
-            let plan = try context.plan(using: history)
+            let plan = try context.plan(using: history, keepPayload: true)
             let expected = preview.map { Dictionary(uniqueKeysWithValues: $0.entries.map { ($0.id, $0) }) }
             let released = plan.map(\.entry).filter(\.canReleasePath)
             try queue.write { db in
@@ -230,7 +239,7 @@ extension LibraryStore {
                     let delivery = try context.deliver(candidate)
                     try queue.write {
                         try SyncHistory.record(delivery.resource, sourceHash: delivery.source.hash,
-                                               transformSignature: context.request.pathSignature,
+                                               transformSignature: candidate.transformSignature,
                                                for: context.request, db: $0)
                     }
                     verified.append(delivery)
@@ -310,7 +319,8 @@ func resolveProjectSyncRequest(_ request: ProjectSyncRequest, db: Database) thro
         targetName: request.targetName ?? target.name,
         filters: request.filters ?? (target.filters.isEmpty ? nil : target.filters),
         layout: request.layout ?? (target.layout == .projectTree ? nil : target.layout),
-        naming: request.naming ?? (target.naming == .preserve ? nil : target.naming)
+        naming: request.naming ?? (target.naming == .preserve ? nil : target.naming),
+        transform: request.transform ?? (target.transform.isIdentity ? nil : target.transform)
     )
 }
 
@@ -413,14 +423,14 @@ private enum SyncHistory {
             let rows: [Row]
             if allCategories {
                 rows = try Row.fetchAll(db, sql: """
-                    SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, updated_at
+                    SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, transform_json, updated_at
                     FROM assetcrate_sync_targets
                     WHERE project_id = ?
                     ORDER BY CASE WHEN category_id = '' THEN 0 ELSE 1 END, updated_at DESC, name COLLATE NOCASE ASC, id ASC
                     """, arguments: [projectId])
             } else {
                 rows = try Row.fetchAll(db, sql: """
-                    SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, updated_at
+                    SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, transform_json, updated_at
                     FROM assetcrate_sync_targets
                     WHERE project_id = ? AND category_id = ?
                     ORDER BY updated_at DESC, name COLLATE NOCASE ASC, id ASC
@@ -470,7 +480,7 @@ private enum SyncHistory {
     static func loadTarget(id: String, db: Database) throws -> ProjectSyncTarget? {
         if try db.tableExists("assetcrate_sync_targets"),
            let row = try Row.fetchOne(db, sql: """
-                SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, updated_at
+                SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, transform_json, updated_at
                 FROM assetcrate_sync_targets WHERE id = ?
                 """, arguments: [id]) {
             return decodeTarget(row)
@@ -485,8 +495,10 @@ private enum SyncHistory {
         let rawCategory = input.categoryId ?? ""
         let filters = input.filters.normalized()
         let layoutConfig = SyncLayoutConfiguration(layout: input.layout, naming: input.naming)
+        let transform = input.transform.normalized()
         let rulesJSON = try encodeJSON(filters)
         let layoutJSON = try encodeJSON(layoutConfig)
+        let transformJSON = try encodeJSON(transform)
         let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
         let name = normalizedSyncTargetName(input.name, fallback: canonicalDestination)
 
@@ -512,14 +524,15 @@ private enum SyncHistory {
             guard duplicate == nil else { throw ProjectSyncError.duplicateTargetDestination }
             try db.execute(sql: """
                 UPDATE assetcrate_sync_targets
-                SET name = ?, destination = ?, manifest = ?, rules_json = ?, layout_json = ?, updated_at = ?
+                SET name = ?, destination = ?, manifest = ?, rules_json = ?, layout_json = ?, transform_json = ?, updated_at = ?
                 WHERE id = ?
-                """, arguments: [name, canonicalDestination, input.manifest?.rawValue, rulesJSON, layoutJSON, timestamp, existingID])
+                """, arguments: [name, canonicalDestination, input.manifest?.rawValue, rulesJSON, layoutJSON, transformJSON, timestamp, existingID])
             try syncPreferenceRow(projectId: input.projectId, categoryId: rawCategory,
                                   destination: canonicalDestination, manifest: input.manifest, db: db)
             return ProjectSyncTarget(id: existingID, projectId: input.projectId, categoryId: input.categoryId,
                                      name: name, destination: canonicalDestination, manifest: input.manifest,
-                                     filters: filters, layout: input.layout, naming: input.naming, updatedAt: timestamp)
+                                     filters: filters, layout: input.layout, naming: input.naming,
+                                     transform: transform, updatedAt: timestamp)
         } else {
             let duplicate = try String.fetchOne(db, sql: """
                 SELECT id FROM assetcrate_sync_targets
@@ -530,14 +543,15 @@ private enum SyncHistory {
             try db.execute(sql: """
                 INSERT INTO assetcrate_sync_targets (
                     id, project_id, category_id, name, destination, manifest, rules_json, layout_json, transform_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, arguments: [id, input.projectId, rawCategory, name, canonicalDestination,
-                                 input.manifest?.rawValue, rulesJSON, layoutJSON, timestamp])
+                                 input.manifest?.rawValue, rulesJSON, layoutJSON, transformJSON, timestamp])
             try syncPreferenceRow(projectId: input.projectId, categoryId: rawCategory,
                                   destination: canonicalDestination, manifest: input.manifest, db: db)
             return ProjectSyncTarget(id: id, projectId: input.projectId, categoryId: input.categoryId,
                                      name: name, destination: canonicalDestination, manifest: input.manifest,
-                                     filters: filters, layout: input.layout, naming: input.naming, updatedAt: timestamp)
+                                     filters: filters, layout: input.layout, naming: input.naming,
+                                     transform: transform, updatedAt: timestamp)
         }
     }
 
@@ -566,22 +580,33 @@ private enum SyncHistory {
         }
     }
 
-    static func load(for request: ProjectSyncRequest, db: Database) throws -> [String: Delivery] {
+    struct DeliveryKey: Hashable, Comparable {
+        let assetId: String
+        let variantKey: String
+
+        static func < (lhs: DeliveryKey, rhs: DeliveryKey) -> Bool {
+            if lhs.assetId != rhs.assetId { return lhs.assetId < rhs.assetId }
+            return lhs.variantKey < rhs.variantKey
+        }
+    }
+
+    static func load(for request: ProjectSyncRequest, db: Database) throws -> [DeliveryKey: Delivery] {
         guard try db.tableExists("assetcrate_sync_deliveries") else { return [:] }
         let columns = Set(try db.columns(in: "assetcrate_sync_deliveries").map(\.name))
         let version = columns.contains("version") ? "version" : "NULL AS version"
         let sourceHash = columns.contains("source_sha256") ? "source_sha256" : "sha256 AS source_sha256"
         let signature = columns.contains("transform_signature") ? "transform_signature" : "'' AS transform_signature"
-        let variantFilter = columns.contains("variant_key") ? "AND variant_key = ''" : ""
+        let variantColumn = columns.contains("variant_key") ? "variant_key" : "'' AS variant_key"
         let rows = try Row.fetchAll(db, sql: """
-            SELECT asset_id, name, path, sha256, \(sourceHash), \(version), \(signature)
+            SELECT asset_id, \(variantColumn), name, path, sha256, \(sourceHash), \(version), \(signature)
             FROM assetcrate_sync_deliveries
-            WHERE project_id = ? AND category_id = ? AND destination = ? \(variantFilter)
+            WHERE project_id = ? AND category_id = ? AND destination = ?
             """, arguments: key(request))
         return Dictionary(uniqueKeysWithValues: rows.map { row in
-            (row["asset_id"], Delivery(name: row["name"], path: row["path"], hash: row["sha256"],
-                                       sourceHash: row["source_sha256"], version: row["version"],
-                                       transformSignature: row["transform_signature"]))
+            let deliveryKey = DeliveryKey(assetId: row["asset_id"], variantKey: row["variant_key"])
+            return (deliveryKey, Delivery(name: row["name"], path: row["path"], hash: row["sha256"],
+                                          sourceHash: row["source_sha256"], version: row["version"],
+                                          transformSignature: row["transform_signature"]))
         })
     }
 
@@ -589,6 +614,7 @@ private enum SyncHistory {
         let rawCategory = request.categoryId ?? ""
         let rulesJSON = try encodeJSON(request.effectiveFilters)
         let layoutJSON = try encodeJSON(SyncLayoutConfiguration(layout: request.effectiveLayout, naming: request.effectiveNaming))
+        let transformJSON = try encodeJSON(request.effectiveTransform)
         let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
 
         if let existing = try Row.fetchOne(db, sql: """
@@ -599,18 +625,18 @@ private enum SyncHistory {
             let updatedName = request.targetName.map { normalizedSyncTargetName($0, fallback: request.destination) } ?? existingName
             try db.execute(sql: """
                 UPDATE assetcrate_sync_targets
-                SET name = ?, manifest = ?, rules_json = ?, layout_json = ?, updated_at = ?
+                SET name = ?, manifest = ?, rules_json = ?, layout_json = ?, transform_json = ?, updated_at = ?
                 WHERE id = ?
-                """, arguments: [updatedName, request.manifest?.rawValue, rulesJSON, layoutJSON, timestamp, existingID])
+                """, arguments: [updatedName, request.manifest?.rawValue, rulesJSON, layoutJSON, transformJSON, timestamp, existingID])
         } else {
             let id = request.targetId.flatMap { $0.hasPrefix(legacyPrefix) ? nil : $0 } ?? newIdentifier()
             let name = normalizedSyncTargetName(request.targetName, fallback: request.destination)
             try db.execute(sql: """
                 INSERT INTO assetcrate_sync_targets (
                     id, project_id, category_id, name, destination, manifest, rules_json, layout_json, transform_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, arguments: [id, request.projectId, rawCategory, name, request.destination,
-                                 request.manifest?.rawValue, rulesJSON, layoutJSON, timestamp])
+                                 request.manifest?.rawValue, rulesJSON, layoutJSON, transformJSON, timestamp])
         }
         try syncPreferenceRow(projectId: request.projectId, categoryId: rawCategory,
                               destination: request.destination, manifest: request.manifest, db: db)
@@ -618,16 +644,17 @@ private enum SyncHistory {
 
     static func record(_ resource: ProjectSyncResult.Resource, sourceHash: String, transformSignature: String,
                        for request: ProjectSyncRequest, db: Database) throws {
+        let variantKey = resource.variant ?? ""
         try db.execute(sql: """
             INSERT INTO assetcrate_sync_deliveries (
                 project_id, category_id, destination, asset_id, variant_key,
                 name, path, sha256, source_sha256, version, transform_signature
-            ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (project_id, category_id, destination, asset_id, variant_key)
                 DO UPDATE SET name = excluded.name, path = excluded.path, sha256 = excluded.sha256,
                               source_sha256 = excluded.source_sha256, version = excluded.version,
                               transform_signature = excluded.transform_signature
-            """, arguments: key(request) + [resource.assetId, resource.name, resource.path, resource.sha256,
+            """, arguments: key(request) + [resource.assetId, variantKey, resource.name, resource.path, resource.sha256,
                                             sourceHash, resource.version, transformSignature])
     }
 
@@ -637,9 +664,9 @@ private enum SyncHistory {
         for entry in entries {
             try db.execute(sql: """
                 DELETE FROM assetcrate_sync_deliveries
-                WHERE project_id = ? AND category_id = ? AND destination = ? AND asset_id = ? AND variant_key = ''
+                WHERE project_id = ? AND category_id = ? AND destination = ? AND asset_id = ? AND variant_key = ?
                   AND path = ? AND sha256 = ?
-                """, arguments: key(request) + [entry.id, entry.path, entry.deliveredSha256])
+                """, arguments: key(request) + [entry.assetId, entry.variant ?? "", entry.path, entry.deliveredSha256])
             count += db.changesCount
         }
         return count
@@ -658,8 +685,10 @@ private enum SyncHistory {
         let format: String? = row["manifest"]
         let rulesRaw: String = row["rules_json"]
         let layoutRaw: String = row["layout_json"]
+        let transformRaw: String = row["transform_json"] ?? "{}"
         let filters = (try? JSONDecoder().decode(ProjectSyncFilters.self, from: Data(rulesRaw.utf8))) ?? ProjectSyncFilters()
         let layoutConfig = (try? JSONDecoder().decode(SyncLayoutConfiguration.self, from: Data(layoutRaw.utf8))) ?? SyncLayoutConfiguration()
+        let transform = (try? JSONDecoder().decode(ProjectSyncTransform.self, from: Data(transformRaw.utf8))) ?? ProjectSyncTransform()
         return ProjectSyncTarget(
             id: row["id"],
             projectId: row["project_id"],
@@ -670,6 +699,7 @@ private enum SyncHistory {
             filters: filters,
             layout: layoutConfig.layout,
             naming: layoutConfig.naming,
+            transform: transform,
             updatedAt: row["updated_at"]
         )
     }
@@ -725,6 +755,11 @@ private struct SyncCandidate {
     var source: SyncFileContents?
     var target: SyncFileContents?
     var mimeType: String?
+    var outputHash: String?
+    var outputWidth: Int?
+    var outputHeight: Int?
+    var renderedData: Data?
+    var transformSignature: String = ""
 }
 
 private struct DeliveredSyncFile {
@@ -746,93 +781,224 @@ private extension ProjectSyncContext {
         return try statIfPresent(url) == nil
     }
 
-    func plan(using history: [String: SyncHistory.Delivery]) throws -> [SyncCandidate] {
+    func activeDeliveryKeys() -> Set<SyncHistory.DeliveryKey> {
+        let transform = request.effectiveTransform
+        var keys: Set<SyncHistory.DeliveryKey> = []
+        for asset in candidates {
+            if let source = try? confirmedSyncSource(asset, in: library) {
+                for variant in SyncImageTransformer.planVariants(for: asset, sourceURL: source.url, transform: transform) {
+                    keys.insert(.init(assetId: asset.id, variantKey: variant.variantKey))
+                }
+            } else {
+                keys.insert(.init(assetId: asset.id, variantKey: ""))
+            }
+        }
+        return keys
+    }
+
+    func canKeepPriorPath(_ prior: SyncHistory.Delivery, asset: LibraryAsset, variant: PlannedDeliveryVariant) -> Bool {
+        let priorRule = pathRuleFromSignature(prior.transformSignature)
+        guard priorRule.layout == request.effectiveLayout, priorRule.naming == request.effectiveNaming else {
+            return false
+        }
+        let priorExt = canonicalSyncExtension((prior.path as NSString).pathExtension)
+        let expectedExt = canonicalSyncExtension(variant.outputExtension ?? (asset.name as NSString).pathExtension)
+        return priorExt == expectedExt
+    }
+
+    func plan(using history: [SyncHistory.DeliveryKey: SyncHistory.Delivery], keepPayload: Bool) throws -> [SyncCandidate] {
         try checkRoot()
-        let active = Set(candidates.map(\.id))
-        let currentSignature = request.pathSignature
+        let transform = request.effectiveTransform
+        let activeAssetIDs = Set(candidates.map(\.id))
+
+        struct AssetPlanPrep {
+            let asset: LibraryAsset
+            let source: SyncFileContents?
+            let sourceError: Error?
+            let variants: [PlannedDeliveryVariant]
+        }
+
+        var preps: [AssetPlanPrep] = []
+        var activeKeys: Set<SyncHistory.DeliveryKey> = []
+        var keepPriorKeys: Set<SyncHistory.DeliveryKey> = []
+
+        for asset in candidates {
+            try Task.checkCancellation()
+            do {
+                let source = try confirmedSyncSource(asset, in: library)
+                let variants = SyncImageTransformer.planVariants(for: asset, sourceURL: source.url, transform: transform)
+                for variant in variants {
+                    let key = SyncHistory.DeliveryKey(assetId: asset.id, variantKey: variant.variantKey)
+                    activeKeys.insert(key)
+                    if let prior = history[key], canKeepPriorPath(prior, asset: asset, variant: variant) {
+                        keepPriorKeys.insert(key)
+                    }
+                }
+                preps.append(.init(asset: asset, source: source, sourceError: nil, variants: variants))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let key = SyncHistory.DeliveryKey(assetId: asset.id, variantKey: "")
+                activeKeys.insert(key)
+                if history[key] != nil { keepPriorKeys.insert(key) }
+                preps.append(.init(asset: asset, source: nil, sourceError: error, variants: [
+                    .init(variantKey: "", filenameSuffix: "", factor: 1.0, mode: .original,
+                          outputExtension: nil, outputMimeType: asset.mimeType, passthroughReason: nil)
+                ]))
+            }
+        }
+
         var removed: [SyncCandidate] = []
         var usedPaths: Set<String> = []
-        for (id, record) in history.sorted(by: { $0.key < $1.key }) {
+        for (key, record) in history.sorted(by: { $0.key < $1.key }) {
             try Task.checkCancellation()
-            let inScope = active.contains(id)
-            if inScope {
-                if record.transformSignature == currentSignature {
+            if activeKeys.contains(key) {
+                if keepPriorKeys.contains(key) {
                     usedPaths.insert(pathKey(record.path))
                 }
                 continue
             }
-            let excludedByRule = scopeAssetIDs.contains(id)
             let missing = (try? deliveryIsMissing(at: record.path)) == true
             if !missing { usedPaths.insert(pathKey(record.path)) }
             let detail: String?
-            if excludedByRule {
+            if activeAssetIDs.contains(key.assetId) {
+                let label = key.variantKey.isEmpty ? "原件" : key.variantKey
+                detail = missing
+                    ? "交付变体（\(label)）已不在当前配置中，且工程文件已不存在，同步时将清理交付记录。"
+                    : "交付变体（\(label)）已不在当前配置中，工程文件将保留并从资源清单移出。"
+            } else if scopeAssetIDs.contains(key.assetId) {
                 detail = missing
                     ? "已被当前过滤规则排除，且工程文件已不存在，同步时将清理交付记录。"
                     : "已被当前过滤规则排除，工程文件将保留并从资源清单移出。"
             } else {
                 detail = missing ? "工程文件已不存在，同步时将清理交付记录。" : nil
             }
-            removed.append(.init(entry: .init(assetId: id, name: record.name, path: record.path, status: .removed,
-                                              sourceSha256: nil, targetSha256: nil, deliveredSha256: record.hash,
-                                              sourceVersion: nil, targetVersion: nil, deliveredVersion: record.version,
-                                              detail: detail, canOverwrite: false, targetIdentity: nil,
-                                              canReleasePath: missing)))
+            removed.append(.init(entry: .init(
+                assetId: key.assetId, name: record.name, path: record.path, status: .removed,
+                sourceSha256: nil, targetSha256: nil, deliveredSha256: record.hash,
+                sourceVersion: nil, targetVersion: nil, deliveredVersion: record.version,
+                detail: detail, canOverwrite: false,
+                variant: key.variantKey.isEmpty ? nil : key.variantKey,
+                deliveryMode: nil, outputWidth: nil, outputHeight: nil,
+                targetIdentity: nil, canReleasePath: missing
+            )))
         }
-        var output: [SyncCandidate] = []
 
-        for asset in candidates {
-            try Task.checkCancellation()
-            let prior = history[asset.id]
-            let layoutChanged = prior != nil && prior?.transformSignature != currentSignature
-            var path = (prior != nil && !layoutChanged) ? (prior?.path ?? "") : ""
-            var source: SyncFileContents?
-            do {
-                if prior == nil || layoutChanged {
-                    let folder = try folder(for: asset).joined(separator: "/")
-                    path = try nextPath(folder: folder, name: filename(for: asset),
-                                        naming: request.effectiveNaming, usedPaths: &usedPaths)
+        var output: [SyncCandidate] = []
+        for prep in preps {
+            let asset = prep.asset
+            for variant in prep.variants {
+                try Task.checkCancellation()
+                let key = SyncHistory.DeliveryKey(assetId: asset.id, variantKey: variant.variantKey)
+                let prior = history[key]
+                let keepPath = keepPriorKeys.contains(key)
+                let signature = transform.signature(layout: request.effectiveLayout, naming: request.effectiveNaming,
+                                                    variantKey: variant.variantKey,
+                                                    transformed: variant.mode == .transformed)
+                let variantTag = variant.variantKey.isEmpty ? nil : variant.variantKey
+                var path = keepPath ? (prior?.path ?? "") : ""
+                do {
+                    if let sourceError = prep.sourceError { throw sourceError }
+                    guard let contents = prep.source else { throw ProjectSyncError.changed }
+
+                    if !keepPath {
+                        let folder = try folder(for: asset).joined(separator: "/")
+                        let baseName = filename(for: asset, outputExtension: variant.outputExtension)
+                        path = try nextPath(folder: folder, name: baseName, naming: request.effectiveNaming,
+                                            variantSuffix: variant.filenameSuffix, usedPaths: &usedPaths)
+                    }
+                    let targetURL = try targetURL(for: path, createParent: false)
+                    let target = try SyncFileContents.read(targetURL)
+                    let samePathAsPrior = prior?.path == path
+                    let baselineHash = samePathAsPrior ? prior?.hash : nil
+                    let baselineVersion = samePathAsPrior ? prior?.version : nil
+
+                    let expectedHash: String
+                    let outputMime: String
+                    let outputWidth: Int?
+                    let outputHeight: Int?
+                    var payloadData: Data?
+
+                    if variant.mode == .transformed {
+                        let fastUnchanged = samePathAsPrior
+                            && prior?.sourceHash == contents.hash
+                            && prior?.transformSignature == signature
+                            && target != nil
+                            && target?.hash == prior?.hash
+                        if fastUnchanged, let prior {
+                            expectedHash = prior.hash
+                            outputMime = variant.outputMimeType
+                            let dims = SyncImageTransformer.imageDimensions(at: targetURL)
+                            outputWidth = dims?.width
+                            outputHeight = dims?.height
+                        } else {
+                            let rendered = try SyncImageTransformer.render(asset: asset, sourceURL: contents.url,
+                                                                           variant: variant, transform: transform)
+                            expectedHash = rendered.sha256
+                            outputMime = rendered.mimeType
+                            outputWidth = rendered.width
+                            outputHeight = rendered.height
+                            if keepPayload { payloadData = rendered.data }
+                        }
+                    } else {
+                        expectedHash = contents.hash
+                        outputMime = asset.mimeType
+                        outputWidth = asset.width > 0 ? asset.width : nil
+                        outputHeight = asset.height > 0 ? asset.height : nil
+                    }
+
+                    let targetVersion = target.flatMap { file -> Int? in
+                        if file.hash == baselineHash, let delivered = baselineVersion { return delivered }
+                        return file.hash == expectedHash ? asset.currentVersion : nil
+                    }
+                    let status: ProjectSyncPreview.Status
+                    if let target {
+                        if target.hash == expectedHash { status = .unchanged }
+                        else if target.hash == baselineHash { status = .updated }
+                        else { status = .conflict }
+                    } else {
+                        status = samePathAsPrior ? .updated : .added
+                    }
+                    var notes: [String] = []
+                    if status == .conflict {
+                        notes.append(samePathAsPrior ? "工程文件与上次交付内容不同。" : "目标已有同名文件，且内容不同。")
+                    } else if let prior, !samePathAsPrior {
+                        notes.append("交付规则或输出格式已变更，将写入新路径；旧文件（\(prior.path)）保留在工程中。")
+                    }
+                    if let reason = variant.passthroughReason {
+                        notes.append(reason)
+                    }
+                    let detail = notes.isEmpty ? nil : notes.joined(separator: " ")
+
+                    output.append(.init(
+                        entry: .init(
+                            assetId: asset.id, name: asset.name, path: path, status: status,
+                            sourceSha256: contents.hash, targetSha256: target?.hash,
+                            deliveredSha256: prior?.hash,
+                            sourceVersion: asset.currentVersion, targetVersion: targetVersion,
+                            deliveredVersion: prior?.version, detail: detail,
+                            canOverwrite: status == .conflict,
+                            variant: variantTag, deliveryMode: variant.mode,
+                            outputWidth: outputWidth, outputHeight: outputHeight,
+                            targetIdentity: target?.state.identity
+                        ),
+                        source: contents, target: target, mimeType: outputMime,
+                        outputHash: expectedHash, outputWidth: outputWidth, outputHeight: outputHeight,
+                        renderedData: status == .unchanged ? nil : payloadData,
+                        transformSignature: signature
+                    ))
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    output.append(.init(entry: .init(
+                        assetId: asset.id, name: asset.name, path: path, status: .conflict,
+                        sourceSha256: prep.source?.hash, targetSha256: nil, deliveredSha256: prior?.hash,
+                        sourceVersion: asset.currentVersion, targetVersion: nil, deliveredVersion: prior?.version,
+                        detail: error.localizedDescription, canOverwrite: false,
+                        variant: variantTag, deliveryMode: variant.mode,
+                        outputWidth: nil, outputHeight: nil, targetIdentity: nil
+                    )))
                 }
-                let targetURL = try targetURL(for: path, createParent: false)
-                let contents = try confirmedSyncSource(asset, in: library)
-                source = contents
-                let target = try SyncFileContents.read(targetURL)
-                let samePathAsPrior = prior?.path == path
-                let baselineHash = samePathAsPrior ? prior?.hash : nil
-                let baselineVersion = samePathAsPrior ? prior?.version : nil
-                let targetVersion = target.flatMap { file -> Int? in
-                    if file.hash == baselineHash, let delivered = baselineVersion { return delivered }
-                    return file.hash == contents.hash ? asset.currentVersion : nil
-                }
-                let status: ProjectSyncPreview.Status
-                if let target {
-                    if target.hash == contents.hash { status = .unchanged }
-                    else if target.hash == baselineHash { status = .updated }
-                    else { status = .conflict }
-                } else {
-                    status = samePathAsPrior ? .updated : .added
-                }
-                let detail: String?
-                if status == .conflict {
-                    detail = samePathAsPrior ? "工程文件与上次交付内容不同。" : "目标已有同名文件，且内容不同。"
-                } else if let prior, layoutChanged, prior.path != path {
-                    detail = "布局或命名规则已变更，将写入新路径；旧文件（\(prior.path)）保留在工程中。"
-                } else {
-                    detail = nil
-                }
-                output.append(.init(entry: .init(assetId: asset.id, name: asset.name, path: path, status: status,
-                                                 sourceSha256: contents.hash, targetSha256: target?.hash,
-                                                 deliveredSha256: prior?.hash,
-                                                 sourceVersion: asset.currentVersion, targetVersion: targetVersion,
-                                                 deliveredVersion: prior?.version, detail: detail, canOverwrite: status == .conflict,
-                                                 targetIdentity: target?.state.identity),
-                                    source: contents, target: target, mimeType: asset.mimeType))
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                output.append(.init(entry: .init(assetId: asset.id, name: asset.name, path: path, status: .conflict,
-                                                 sourceSha256: source?.hash, targetSha256: nil, deliveredSha256: prior?.hash,
-                                                 sourceVersion: asset.currentVersion, targetVersion: nil, deliveredVersion: prior?.version,
-                                                 detail: error.localizedDescription, canOverwrite: false, targetIdentity: nil)))
             }
         }
         return output + removed
@@ -856,7 +1022,8 @@ private extension ProjectSyncContext {
 
     func deliver(_ candidate: SyncCandidate) throws -> DeliveredSyncFile {
         let entry = candidate.entry
-        guard let source = candidate.source, let mimeType = candidate.mimeType else { throw ProjectSyncError.changed }
+        guard let source = candidate.source, let mimeType = candidate.mimeType,
+              let expectedHash = candidate.outputHash else { throw ProjectSyncError.changed }
         let target = try targetURL(for: entry.path, createParent: entry.status != .unchanged)
         guard try source.state.matches(source.url), try matchesTarget(candidate.target, at: target) else {
             throw ProjectSyncError.changed
@@ -864,15 +1031,36 @@ private extension ProjectSyncContext {
         let state: FileState
         if entry.status == .unchanged, let existing = candidate.target {
             state = existing.state
+        } else if entry.deliveryMode == .transformed {
+            guard let payload = candidate.renderedData else { throw ProjectSyncError.changed }
+            state = try stageAndPublish(expectedHash: expectedHash, source: source, to: target,
+                                        expected: candidate.target, path: entry.path) { staged in
+                try payload.write(to: staged, options: .withoutOverwriting)
+            }
         } else {
-            state = try stageAndPublish(source, to: target, expected: candidate.target, path: entry.path)
+            state = try stageAndPublish(expectedHash: source.hash, source: source, to: target,
+                                        expected: candidate.target, path: entry.path) { staged in
+                try copyWorkingFile(source.url, to: staged)
+            }
         }
-        let resource = ProjectSyncResult.Resource(assetId: entry.id, name: entry.name, path: entry.path,
-                                                  mimeType: mimeType, sha256: source.hash, version: entry.sourceVersion)
+        let resource = ProjectSyncResult.Resource(
+            assetId: entry.assetId,
+            name: entry.name,
+            path: entry.path,
+            mimeType: mimeType,
+            sha256: expectedHash,
+            version: entry.sourceVersion,
+            sourceSha256: entry.deliveryMode == .transformed ? source.hash : nil,
+            width: candidate.outputWidth,
+            height: candidate.outputHeight,
+            variant: entry.variant
+        )
         return DeliveredSyncFile(resource: resource, url: target, state: state, source: source)
     }
 
-    func stageAndPublish(_ source: SyncFileContents, to target: URL, expected: SyncFileContents?, path: String) throws -> FileState {
+    func stageAndPublish(expectedHash: String, source: SyncFileContents, to target: URL,
+                         expected: SyncFileContents?, path: String,
+                         writeStaged: (URL) throws -> Void) throws -> FileState {
         let manager = FileManager.default
         let parent = target.deletingLastPathComponent()
         let temporary = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: parent, create: true)
@@ -880,8 +1068,8 @@ private extension ProjectSyncContext {
         defer { if !keepScratch { try? manager.removeItem(at: temporary) } }
         guard let scratch = canonicalFileURL(temporary) else { throw MutationError.unsafeDirectory }
         let staged = scratch.appendingPathComponent(target.lastPathComponent)
-        try copyWorkingFile(source.url, to: staged)
-        guard let stagedContents = try SyncFileContents.read(staged), stagedContents.hash == source.hash,
+        try writeStaged(staged)
+        guard let stagedContents = try SyncFileContents.read(staged), stagedContents.hash == expectedHash,
               try source.state.matches(source.url), try targetURL(for: path, createParent: false).path == target.path,
               try matchesTarget(expected, at: target)
         else { throw ProjectSyncError.changed }
@@ -898,7 +1086,7 @@ private extension ProjectSyncContext {
                     throw ProjectSyncError.changed
                 }
             } catch {
-                if (try? stagedContents.state.revalidateSource(target, hash: source.hash, verifyHash: true)) != nil,
+                if (try? stagedContents.state.revalidateSource(target, hash: expectedHash, verifyHash: true)) != nil,
                    renamex_np(staged.path, target.path, UInt32(RENAME_SWAP)) == 0 {
                     throw ProjectSyncError.changed
                 }
@@ -910,7 +1098,7 @@ private extension ProjectSyncContext {
             if code == EEXIST { throw ProjectSyncError.changed }
             throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
         }
-        guard let published = try stagedContents.state.revalidateSource(target, hash: source.hash) else {
+        guard let published = try stagedContents.state.revalidateSource(target, hash: expectedHash) else {
             throw ProjectSyncError.changed
         }
         return published
@@ -922,9 +1110,10 @@ private func matchesTarget(_ expected: SyncFileContents?, at url: URL) throws ->
     return try statIfPresent(url) == nil
 }
 
-private func nextPath(folder: String, name: String, naming: ProjectSyncNaming, usedPaths: inout Set<String>) throws -> String {
+private func nextPath(folder: String, name: String, naming: ProjectSyncNaming,
+                      variantSuffix: String = "", usedPaths: inout Set<String>) throws -> String {
     for number in 0..<10_000 {
-        let numbered = numberedSyncFilename(name, number: number, naming: naming)
+        let numbered = numberedSyncFilename(name, number: number, naming: naming, variantSuffix: variantSuffix)
         let path = folder.isEmpty ? numbered : folder + "/" + numbered
         if usedPaths.insert(pathKey(path)).inserted { return path }
     }

@@ -5,6 +5,7 @@ import GRDB
 import ImageIO
 import UniformTypeIdentifiers
 import XCTest
+import zlib
 
 final class IncrementalProjectSyncTests: XCTestCase {
     func testPreviewAndRepeatDeliveryKeepPathsAndScopeRecords() async throws {
@@ -557,6 +558,270 @@ final class IncrementalProjectSyncTests: XCTestCase {
         XCTAssertEqual(migratedTargets[0].destination, fixture.destination.path)
     }
 
+    func testImageTransformFormatsResizingRetinaVariantsAndMetadataStripping() async throws {
+        let fixture = try await makeFixture()
+        let aiPNG = try pngWithGenerationAndExif("portrait.png", width: 64, height: 32, in: fixture.root)
+        let svgFile = try staticSVG("badge.svg", width: 64, height: 64, in: fixture.root)
+        let gifFile = try animatedGIF("spinner.gif", in: fixture.root)
+        let wavFile = try wav("hit.wav", in: fixture.root)
+        let imported = try await LibraryStore.importFiles([aiPNG, svgFile, gifFile, wavFile], into: fixture.index,
+                                                          scope: .category(fixture.project, fixture.child))
+        XCTAssertEqual(imported.imported, 4)
+
+        let assets = try LibraryStore.open(fixture.index).assets
+        let portrait = try XCTUnwrap(assets.first { $0.name == "portrait.png" })
+        let badge = try XCTUnwrap(assets.first { $0.name == "badge.svg" })
+        let spinner = try XCTUnwrap(assets.first { $0.name == "spinner.gif" })
+        let hit = try XCTUnwrap(assets.first { $0.name == "hit.wav" })
+        XCTAssertEqual(portrait.generation?.prompt, "cyberpunk knight")
+        XCTAssertEqual(portrait.generation?.seed, "42")
+
+        // 1. Keep original PNG format but strip EXIF & AI generation chunks + verify passthrough boundaries.
+        let stripDir = try makeDirectory("transform-strip", in: fixture.root)
+        let stripRequest = ProjectSyncRequest(
+            projectId: fixture.project,
+            destination: stripDir.path,
+            manifest: .json,
+            transform: ProjectSyncTransform(imageFormat: .original, stripMetadata: true)
+        )
+        let stripPreview = try LibraryStore.previewProjectSync(stripRequest, in: fixture.index)
+        XCTAssertEqual(stripPreview.entries.first { $0.assetId == portrait.id }?.deliveryMode, .transformed)
+        XCTAssertEqual(stripPreview.entries.first { $0.assetId == badge.id }?.deliveryMode, .passthrough)
+        XCTAssertEqual(stripPreview.entries.first { $0.assetId == spinner.id }?.deliveryMode, .passthrough)
+        XCTAssertEqual(stripPreview.entries.first { $0.assetId == hit.id }?.deliveryMode, .passthrough)
+
+        let stripResult = try LibraryStore.applyProjectSync(stripPreview, overwriting: [], in: fixture.index)
+        XCTAssertTrue(stripResult.problems.isEmpty, stripResult.problems.joined(separator: "\n"))
+        let strippedPortraitPath = try XCTUnwrap(stripResult.resources.first { $0.assetId == portrait.id }?.path)
+        let strippedPortraitURL = stripDir.appendingPathComponent(strippedPortraitPath)
+        XCTAssertNil(PNGGeneration.read(strippedPortraitURL))
+        let strippedExif = imageProperties(at: strippedPortraitURL)?[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        XCTAssertNil(strippedExif?[kCGImagePropertyExifUserComment])
+        // Vault master retains its AI generation metadata and EXIF comment untouched.
+        let vaultMasterURL = try XCTUnwrap(LibraryStore.open(fixture.index).originalURL(for: portrait))
+        XCTAssertEqual(PNGGeneration.read(vaultMasterURL)?.prompt, "cyberpunk knight")
+        let masterExif = imageProperties(at: vaultMasterURL)?[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        XCTAssertEqual(masterExif?[kCGImagePropertyExifUserComment] as? String, "secret-camera-exif")
+        // Animated GIF and WAV audio are byte-for-byte identical passthrough copies.
+        let deliveredGifPath = try XCTUnwrap(stripResult.resources.first { $0.assetId == spinner.id }?.path)
+        let deliveredWavPath = try XCTUnwrap(stripResult.resources.first { $0.assetId == hit.id }?.path)
+        XCTAssertEqual(try sha256(stripDir.appendingPathComponent(deliveredGifPath)), spinner.contentHash)
+        XCTAssertEqual(try sha256(stripDir.appendingPathComponent(deliveredWavPath)), hit.contentHash)
+
+        // 2. Convert formats (JPEG, HEIC, AVIF) + maxDimension shrinkOnly & upscale + SVG rasterization.
+        for (format, expectedExt, expectedMime) in [
+            (ProjectSyncImageFormat.jpeg, "jpg", "image/jpeg"),
+            (ProjectSyncImageFormat.heic, "heic", "image/heic"),
+            (ProjectSyncImageFormat.avif, "avif", "image/avif"),
+        ] {
+            let dir = try makeDirectory("transform-\(format.rawValue)", in: fixture.root)
+            let req = ProjectSyncRequest(
+                projectId: fixture.project,
+                destination: dir.path,
+                manifest: .json,
+                filters: ProjectSyncFilters(mediaKinds: [.image]),
+                layout: .flat,
+                naming: .kebabCase,
+                transform: ProjectSyncTransform(imageFormat: format, quality: 0.80, maxDimension: 32,
+                                                shrinkOnly: true, stripMetadata: true)
+            )
+            let synced = try LibraryStore.syncProjectIncrementally(req, in: fixture.index)
+            XCTAssertTrue(synced.problems.isEmpty, "\(format): \(synced.problems.joined(separator: "\n"))")
+            let portraitRes = try XCTUnwrap(synced.resources.first { $0.assetId == portrait.id })
+            XCTAssertEqual(portraitRes.path, "portrait.\(expectedExt)")
+            XCTAssertEqual(portraitRes.mimeType, expectedMime)
+            XCTAssertEqual(portraitRes.width, 32)
+            XCTAssertEqual(portraitRes.height, 16)
+            XCTAssertEqual(portraitRes.sourceSha256, portrait.contentHash)
+            XCTAssertNotEqual(portraitRes.sha256, portrait.contentHash)
+            let badgeRes = try XCTUnwrap(synced.resources.first { $0.assetId == badge.id })
+            XCTAssertEqual(badgeRes.path, "badge.\(expectedExt)")
+            XCTAssertEqual(badgeRes.width, 32)
+            XCTAssertEqual(badgeRes.height, 32)
+            // Small image (icon.png 24x8) is NOT upscaled when shrinkOnly == true.
+            let iconRes = try XCTUnwrap(synced.resources.first { $0.assetId == fixture.second.id })
+            XCTAssertEqual(iconRes.width, 24)
+            XCTAssertEqual(iconRes.height, 8)
+        }
+
+        // Upscaling works when shrinkOnly == false.
+        let upscaleDir = try makeDirectory("transform-upscale", in: fixture.root)
+        let upscaleResult = try LibraryStore.syncProjectIncrementally(
+            ProjectSyncRequest(
+                projectId: fixture.project,
+                destination: upscaleDir.path,
+                filters: ProjectSyncFilters(includeFormats: ["png"]),
+                transform: ProjectSyncTransform(imageFormat: .png, maxDimension: 64, shrinkOnly: false, stripMetadata: true)
+            ),
+            in: fixture.index
+        )
+        let upscaledIcon = try XCTUnwrap(upscaleResult.resources.first { $0.assetId == fixture.second.id })
+        XCTAssertEqual(upscaledIcon.width, 64)
+        XCTAssertEqual(upscaledIcon.height, 21)
+
+        // 3. Retina @2x/@1x multi-scale variants + valid Swift and TypeScript manifests.
+        let retinaDir = try makeDirectory("transform-retina", in: fixture.root)
+        let retinaBase = ProjectSyncRequest(
+            projectId: fixture.project,
+            destination: retinaDir.path,
+            manifest: .swift,
+            filters: ProjectSyncFilters(includeFormats: ["png"]),
+            layout: .categoryTree,
+            transform: ProjectSyncTransform(imageFormat: .png, stripMetadata: true, scaleSet: .retina2x)
+        )
+        let retinaResult = try LibraryStore.syncProjectIncrementally(retinaBase, in: fixture.index)
+        XCTAssertTrue(retinaResult.problems.isEmpty, retinaResult.problems.joined(separator: "\n"))
+        let portrait2x = try XCTUnwrap(retinaResult.resources.first { $0.assetId == portrait.id && $0.variant == "@2x" })
+        let portrait1x = try XCTUnwrap(retinaResult.resources.first { $0.assetId == portrait.id && $0.variant == "@1x" })
+        XCTAssertEqual(portrait2x.path, "Art/UI/portrait@2x.png")
+        XCTAssertEqual(portrait1x.path, "Art/UI/portrait.png")
+        XCTAssertEqual(portrait2x.width, 64)
+        XCTAssertEqual(portrait2x.height, 32)
+        XCTAssertEqual(portrait1x.width, 32)
+        XCTAssertEqual(portrait1x.height, 16)
+
+        // Verify generated Swift manifest typechecks with swiftc (duplicate-key safe for multi-variant outputs!).
+        let swiftManifestURL = retinaDir.appendingPathComponent(try XCTUnwrap(retinaResult.manifestPath))
+        let swiftCheck = Process()
+        swiftCheck.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        swiftCheck.arguments = ["swiftc", "-typecheck", swiftManifestURL.path]
+        try swiftCheck.run()
+        swiftCheck.waitUntilExit()
+        XCTAssertEqual(swiftCheck.terminationStatus, 0)
+    }
+
+    func testTransformedSyncIncrementalUpdatesConflictsFormatSwitchAndSourceRevision() async throws {
+        let fixture = try await makeFixture()
+        let audioFile = try wav("bgm.wav", in: fixture.root)
+        _ = try await LibraryStore.importFiles([audioFile], into: fixture.index,
+                                               scope: .category(fixture.project, fixture.child))
+        let audio = try XCTUnwrap(LibraryStore.open(fixture.index).assets.first { $0.name == "bgm.wav" })
+
+        let webDir = try makeDirectory("end2end-web", in: fixture.root)
+        let xcodeDir = try makeDirectory("end2end-xcode", in: fixture.root)
+
+        let webTarget = try LibraryStore.saveProjectSyncTarget(
+            ProjectSyncTargetInput(
+                projectId: fixture.project,
+                name: "Web",
+                destination: webDir.path,
+                manifest: .typescript,
+                layout: .categoryTree,
+                naming: .kebabCase,
+                transform: ProjectSyncTransform(imageFormat: .jpeg, quality: 0.85, stripMetadata: true)
+            ),
+            in: fixture.index
+        )
+        let xcodeTarget = try LibraryStore.saveProjectSyncTarget(
+            ProjectSyncTargetInput(
+                projectId: fixture.project,
+                name: "Xcode",
+                destination: xcodeDir.path,
+                manifest: .swift,
+                layout: .categoryTree,
+                transform: ProjectSyncTransform(imageFormat: .png, stripMetadata: true, scaleSet: .retina2x)
+            ),
+            in: fixture.index
+        )
+
+        let initialWeb = try LibraryStore.syncProjectIncrementally(webTarget.request(), in: fixture.index)
+        XCTAssertEqual(initialWeb.added, 3, initialWeb.problems.joined(separator: "\n"))
+        let initialXcode = try LibraryStore.syncProjectIncrementally(xcodeTarget.request(), in: fixture.index)
+        XCTAssertEqual(initialXcode.added, 5, initialXcode.problems.joined(separator: "\n")) // 2 images * 2 scales + 1 wav
+
+        // Repeat sync is unchanged (fast path without rewriting files).
+        let heroWebURL = webDir.appendingPathComponent("Art/UI/hero.jpg")
+        let audioWebURL = webDir.appendingPathComponent("Art/UI/bgm.wav")
+        let heroInodeBefore = try XCTUnwrap(statIfPresent(heroWebURL)).st_ino
+        let audioInodeBefore = try XCTUnwrap(statIfPresent(audioWebURL)).st_ino
+        let repeatedWeb = try LibraryStore.syncProjectIncrementally(webTarget.request(), in: fixture.index)
+        XCTAssertEqual(repeatedWeb.unchanged, 3)
+        XCTAssertEqual(try XCTUnwrap(statIfPresent(heroWebURL)).st_ino, heroInodeBefore)
+
+        // Changing JPEG quality updates ONLY images in place; passthrough WAV remains unchanged!
+        let lowerQualityWeb = try LibraryStore.saveProjectSyncTarget(
+            ProjectSyncTargetInput(
+                id: webTarget.id,
+                projectId: fixture.project,
+                name: "Web",
+                destination: webDir.path,
+                manifest: .typescript,
+                layout: .categoryTree,
+                naming: .kebabCase,
+                transform: ProjectSyncTransform(imageFormat: .jpeg, quality: 0.45, stripMetadata: true)
+            ),
+            in: fixture.index
+        )
+        let qualityPreview = try LibraryStore.previewProjectSync(lowerQualityWeb.request(), in: fixture.index)
+        XCTAssertEqual(qualityPreview.entries.first { $0.assetId == fixture.first.id }?.status, .updated)
+        XCTAssertEqual(qualityPreview.entries.first { $0.assetId == fixture.first.id }?.path, "Art/UI/hero.jpg")
+        XCTAssertEqual(qualityPreview.entries.first { $0.assetId == audio.id }?.status, .unchanged)
+        let qualityApplied = try LibraryStore.applyProjectSync(qualityPreview, overwriting: [], in: fixture.index)
+        XCTAssertEqual(qualityApplied.updated, 2)
+        XCTAssertEqual(qualityApplied.unchanged, 1)
+        XCTAssertEqual(try XCTUnwrap(statIfPresent(audioWebURL)).st_ino, audioInodeBefore)
+
+        // Editing ONLY @2x variant in Xcode engineering folder causes conflict ONLY on @2x, leaving @1x unchanged.
+        let hero2xURL = xcodeDir.appendingPathComponent("Art/UI/hero@2x.png")
+        let hero1xURL = xcodeDir.appendingPathComponent("Art/UI/hero.png")
+        try Data("hand-edited-2x".utf8).write(to: hero2xURL)
+        let conflictPreview = try LibraryStore.previewProjectSync(xcodeTarget.request(), in: fixture.index)
+        let entry2x = try XCTUnwrap(conflictPreview.entries.first { $0.assetId == fixture.first.id && $0.variant == "@2x" })
+        let entry1x = try XCTUnwrap(conflictPreview.entries.first { $0.assetId == fixture.first.id && $0.variant == "@1x" })
+        XCTAssertEqual(entry2x.status, .conflict)
+        XCTAssertTrue(entry2x.canOverwrite)
+        XCTAssertEqual(entry1x.status, .unchanged)
+
+        // Default incremental sync skips the conflicted @2x file; explicit overwrite replaces ONLY @2x.
+        XCTAssertEqual(try LibraryStore.syncProjectIncrementally(xcodeTarget.request(), in: fixture.index).skipped, 1)
+        XCTAssertEqual(try String(contentsOf: hero2xURL, encoding: .utf8), "hand-edited-2x")
+        let overwritten = try LibraryStore.applyProjectSync(conflictPreview, overwriting: [entry2x.id], in: fixture.index)
+        XCTAssertEqual(overwritten.updated, 1)
+        XCTAssertEqual(overwritten.unchanged, 4)
+        XCTAssertNotEqual(try Data(contentsOf: hero2xURL), Data("hand-edited-2x".utf8))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: hero1xURL.path))
+
+        // Phase 7 source revision: update vault hero.png to v2 while hero@2x is locally edited in Xcode target.
+        try Data("local-xcode-tweak".utf8).write(to: hero2xURL)
+        let revisedHero = try png("hero-v2.png", width: 48, in: fixture.root)
+        _ = try await LibraryStore.updateOriginal(fixture.first.id, input: revisedHero, in: fixture.index) { backup in
+            try FileManager.default.removeItem(at: backup)
+        }
+        let webV2 = try LibraryStore.syncProjectIncrementally(lowerQualityWeb.request(), in: fixture.index)
+        XCTAssertEqual(webV2.updated, 1)
+        XCTAssertEqual(webV2.resources.first { $0.assetId == fixture.first.id }?.version, 2)
+        let xcodeV2 = try LibraryStore.syncProjectIncrementally(xcodeTarget.request(), in: fixture.index)
+        XCTAssertEqual(xcodeV2.updated, 1) // @1x updated cleanly to v2
+        XCTAssertEqual(xcodeV2.skipped, 1) // @2x protected as conflict
+        XCTAssertEqual(try String(contentsOf: hero2xURL, encoding: .utf8), "local-xcode-tweak")
+
+        // Format switch on Web target (JPEG -> PNG) writes hero.png and preserves old hero.jpg on disk!
+        let pngWeb = try LibraryStore.saveProjectSyncTarget(
+            ProjectSyncTargetInput(
+                id: webTarget.id,
+                projectId: fixture.project,
+                name: "Web",
+                destination: webDir.path,
+                manifest: .typescript,
+                layout: .categoryTree,
+                naming: .kebabCase,
+                transform: ProjectSyncTransform(imageFormat: .png, stripMetadata: true)
+            ),
+            in: fixture.index
+        )
+        let formatSwitchPreview = try LibraryStore.previewProjectSync(pngWeb.request(), in: fixture.index)
+        let switchedHero = try XCTUnwrap(formatSwitchPreview.entries.first { $0.assetId == fixture.first.id })
+        XCTAssertEqual(switchedHero.path, "Art/UI/hero.png")
+        XCTAssertTrue(switchedHero.detail?.contains("保留在工程中") == true)
+        let formatSwitchApplied = try LibraryStore.applyProjectSync(formatSwitchPreview, overwriting: [], in: fixture.index)
+        XCTAssertEqual(formatSwitchApplied.added, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: heroWebURL.path)) // old .jpg preserved!
+        XCTAssertTrue(FileManager.default.fileExists(atPath: webDir.appendingPathComponent("Art/UI/hero.png").path))
+        let tsManifest = try String(contentsOf: webDir.appendingPathComponent(try XCTUnwrap(formatSwitchApplied.manifestPath)), encoding: .utf8)
+        XCTAssertTrue(tsManifest.contains("Art/UI/hero.png"))
+        XCTAssertFalse(tsManifest.contains("Art/UI/hero.jpg"))
+    }
+
     private struct Fixture {
         let root: URL
         let index: URL
@@ -655,5 +920,75 @@ final class IncrementalProjectSyncTests: XCTestCase {
         let url = root.appendingPathComponent(name, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         return url
+    }
+
+    private func pngWithGenerationAndExif(_ name: String, width: Int, height: Int, in root: URL) throws -> URL {
+        let url = root.appendingPathComponent(name)
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+        context.setFillColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 0.8)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let encoded = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(encoded, UTType.png.identifier as CFString, 1, nil))
+        let props: [CFString: Any] = [
+            kCGImagePropertyExifDictionary: [kCGImagePropertyExifUserComment: "secret-camera-exif"],
+        ]
+        CGImageDestinationAddImage(dest, try XCTUnwrap(context.makeImage()), props as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        let raw = encoded as Data
+        let params = Data("parameters\0cyberpunk knight\nSteps: 28, Sampler: Euler, Seed: 42, Model: Flux".utf8)
+        let tagged = raw.dropLast(12) + pngChunk("tEXt", params) + raw.suffix(12)
+        try Data(tagged).write(to: url)
+        return url
+    }
+
+    private func pngChunk(_ type: String, _ payload: Data) -> Data {
+        let typeData = Data(type.utf8)
+        var length = UInt32(payload.count).bigEndian
+        var crcInput = typeData
+        crcInput.append(payload)
+        let checksum = crcInput.withUnsafeBytes { ptr -> UInt32 in
+            UInt32(crc32(0, ptr.bindMemory(to: Bytef.self).baseAddress, uInt(crcInput.count)))
+        }
+        var crcBig = checksum.bigEndian
+        var chunk = Data(bytes: &length, count: 4)
+        chunk.append(typeData)
+        chunk.append(payload)
+        chunk.append(Data(bytes: &crcBig, count: 4))
+        return chunk
+    }
+
+    private func staticSVG(_ name: String, width: Int, height: Int, in root: URL) throws -> URL {
+        let url = root.appendingPathComponent(name)
+        let xml = """
+        <svg xmlns="http://www.w3.org/2000/svg" width="\(width)" height="\(height)" viewBox="0 0 \(width) \(height)">
+          <rect x="4" y="4" width="\(width - 8)" height="\(height - 8)" fill="#2288ee"/>
+        </svg>
+        """
+        try Data(xml.utf8).write(to: url)
+        return url
+    }
+
+    private func animatedGIF(_ name: String, in root: URL) throws -> URL {
+        let url = root.appendingPathComponent(name)
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, 2, nil))
+        let gifProps = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary
+        CGImageDestinationSetProperties(dest, gifProps)
+        let frameProps = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.1]] as CFDictionary
+        for red in [CGFloat(0.9), CGFloat(0.2)] {
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            ctx.setFillColor(red: red, green: 0.3, blue: 0.4, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+            CGImageDestinationAddImage(dest, try XCTUnwrap(ctx.makeImage()), frameProps)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return url
+    }
+
+    private func imageProperties(at url: URL) -> [CFString: Any]? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        return CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
     }
 }

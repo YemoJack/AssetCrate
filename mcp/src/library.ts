@@ -346,6 +346,18 @@ class LibraryReader {
         naming: typeof obj.naming === 'string' ? obj.naming : 'preserve',
       };
     };
+    const parseTransform = (raw: unknown) => {
+      const obj = parseJson(raw);
+      return {
+        imageFormat: typeof obj.imageFormat === 'string' ? obj.imageFormat : 'original',
+        quality: typeof obj.quality === 'number' ? Math.max(0.1, Math.min(1, obj.quality)) : 0.85,
+        maxDimension: typeof obj.maxDimension === 'number' && obj.maxDimension > 0 ? Math.trunc(obj.maxDimension) : null,
+        shrinkOnly: obj.shrinkOnly === undefined ? true : Boolean(obj.shrinkOnly),
+        stripMetadata: Boolean(obj.stripMetadata),
+        alphaBackground: typeof obj.alphaBackground === 'string' ? obj.alphaBackground : 'white',
+        scaleSet: typeof obj.scaleSet === 'string' ? obj.scaleSet : 'single',
+      };
+    };
 
     const results: Array<{
       id: string;
@@ -357,16 +369,17 @@ class LibraryReader {
       filters: ReturnType<typeof parseFilters>;
       layout: string;
       naming: string;
+      transform: ReturnType<typeof parseTransform>;
       updatedAt: number;
     }> = [];
     const seen = new Set<string>();
 
     if (this.tables.has('assetcrate_sync_targets')) {
       const rows = categoryId !== undefined
-        ? this.db.prepare(`SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, updated_at
+        ? this.db.prepare(`SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, transform_json, updated_at
             FROM assetcrate_sync_targets WHERE project_id = ? AND category_id = ?
             ORDER BY updated_at DESC, name COLLATE NOCASE ASC, id ASC`).all(projectId, categoryId)
-        : this.db.prepare(`SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, updated_at
+        : this.db.prepare(`SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, transform_json, updated_at
             FROM assetcrate_sync_targets WHERE project_id = ?
             ORDER BY CASE WHEN category_id = '' THEN 0 ELSE 1 END, updated_at DESC, name COLLATE NOCASE ASC, id ASC`).all(projectId);
       for (const row of rows) {
@@ -384,6 +397,7 @@ class LibraryReader {
           filters: parseFilters(row.rules_json),
           layout: layout.layout,
           naming: layout.naming,
+          transform: parseTransform(row.transform_json),
           updatedAt: Number(row.updated_at ?? 0),
         });
       }
@@ -411,6 +425,7 @@ class LibraryReader {
           filters: parseFilters('{}'),
           layout: 'projectTree',
           naming: 'preserve',
+          transform: parseTransform('{}'),
           updatedAt: 0,
         });
       }

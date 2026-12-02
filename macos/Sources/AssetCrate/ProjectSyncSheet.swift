@@ -36,6 +36,13 @@ struct ProjectSyncSheet: View {
     @State private var mediaKinds: Set<AssetMediaKind> = []
     @State private var favoritesOnly = false
     @State private var minRating = 0
+    @State private var imageFormat: ProjectSyncImageFormat = .original
+    @State private var imageQuality = 0.85
+    @State private var maxDimensionText = ""
+    @State private var shrinkOnly = true
+    @State private var stripMetadata = false
+    @State private var alphaBackground: ProjectSyncAlphaBackground = .white
+    @State private var scaleSet: ProjectSyncScaleSet = .single
     @State private var showRules = false
     @State private var preview: ProjectSyncPreview?
     @State private var result: IncrementalProjectSyncResult?
@@ -50,6 +57,18 @@ struct ProjectSyncSheet: View {
         var id: Self { self }
     }
 
+    private enum EngineeringPreset: String, CaseIterable {
+        case web, xcode, gameEngine
+
+        var title: String {
+            switch self {
+            case .web: "Web 静态资源（AVIF · ≤2048px · TypeScript）"
+            case .xcode: "Apple / Xcode 工程（PNG · @2x/@1x · Swift）"
+            case .gameEngine: "游戏引擎 Unity / Godot（原格式 · snake_case · JSON）"
+            }
+        }
+    }
+
     private var currentFilters: ProjectSyncFilters {
         ProjectSyncFilters(
             includeTags: parseCommaList(includeTagsText),
@@ -62,9 +81,24 @@ struct ProjectSyncSheet: View {
         ).normalized()
     }
 
+    private var currentTransform: ProjectSyncTransform {
+        let maxDimension = Int(maxDimensionText.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0 > 0 ? $0 : nil }
+        return ProjectSyncTransform(
+            imageFormat: imageFormat,
+            quality: imageQuality,
+            maxDimension: maxDimension,
+            shrinkOnly: shrinkOnly,
+            stripMetadata: stripMetadata,
+            alphaBackground: alphaBackground,
+            scaleSet: scaleSet
+        ).normalized()
+    }
+
     private var request: ProjectSyncRequest? {
         guard let destination, !destination.isEmpty else { return nil }
         let filters = currentFilters
+        let transform = currentTransform
         return ProjectSyncRequest(
             projectId: draft.projectId,
             categoryId: draft.categoryId,
@@ -74,7 +108,8 @@ struct ProjectSyncSheet: View {
             targetName: targetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : targetName,
             filters: filters.isEmpty ? nil : filters,
             layout: layout == .projectTree ? nil : layout,
-            naming: naming == .preserve ? nil : naming
+            naming: naming == .preserve ? nil : naming,
+            transform: transform.isIdentity ? nil : transform
         )
     }
 
@@ -99,6 +134,13 @@ struct ProjectSyncSheet: View {
         if !filters.mediaKinds.isEmpty { parts.append("媒体类型 \(filters.mediaKinds.count)") }
         if filters.favoritesOnly { parts.append("仅收藏") }
         if filters.minRating > 0 { parts.append("≥\(filters.minRating)星") }
+        let transform = currentTransform
+        if !transform.isIdentity {
+            if transform.imageFormat != .original { parts.append(transform.imageFormat.label) }
+            if let limit = transform.maxDimension { parts.append("≤\(limit)px") }
+            if transform.scaleSet != .single { parts.append(transform.scaleSet.shortLabel) }
+            if transform.stripMetadata { parts.append("剥离元数据") }
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -168,7 +210,7 @@ struct ProjectSyncSheet: View {
                     .padding(.top, 8)
             } label: {
                 HStack(spacing: 8) {
-                    Text("交付规则与路径").font(.subheadline.weight(.medium))
+                    Text("交付规则、路径与图片转换").font(.subheadline.weight(.medium))
                     Text(rulesSummary)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -226,14 +268,14 @@ struct ProjectSyncSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 760, height: 600)
+        .frame(width: 780, height: 640)
         .interactiveDismissDisabled(busy)
         .task { loadTargets() }
         .alert(item: $confirmation) { confirmation in
             switch confirmation {
             case .overwrite:
                 Alert(title: Text("覆盖 \(overwritten.count) 个工程文件？"),
-                      message: Text("将用库内已确认的版本替换预览中勾选的目标文件。"),
+                      message: Text("将用库内已确认的版本及当前交付规则替换预览中勾选的目标文件。"),
                       primaryButton: .destructive(Text("同步并覆盖"), action: apply),
                       secondaryButton: .cancel())
             case .clearRemoved:
@@ -298,111 +340,205 @@ struct ProjectSyncSheet: View {
     }
 
     private var rulesEditor: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Picker("目录布局", selection: Binding(get: { layout }, set: {
-                    layout = $0
-                    saveAndRefresh()
-                })) {
-                    ForEach(ProjectSyncLayout.allCases, id: \.self) { option in
-                        Text(option.label).tag(option)
-                    }
-                }
-                .frame(maxWidth: 250)
-
-                Picker("文件名规范", selection: Binding(get: { naming }, set: {
-                    naming = $0
-                    saveAndRefresh()
-                })) {
-                    ForEach(ProjectSyncNaming.allCases, id: \.self) { option in
-                        Text(option.label).tag(option)
-                    }
-                }
-                .frame(maxWidth: 230)
-
-                Spacer()
-            }
-
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
-                GridRow {
-                    Text("排除标签").font(.caption).foregroundStyle(.secondary)
-                    TextField("逗号分隔，例如 wip, draft", text: $excludeTagsText)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { saveAndRefresh() }
-                    Text("必含标签").font(.caption).foregroundStyle(.secondary)
-                    TextField("逗号分隔，需全部包含", text: $includeTagsText)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { saveAndRefresh() }
-                }
-                GridRow {
-                    Text("排除格式").font(.caption).foregroundStyle(.secondary)
-                    TextField("逗号分隔，例如 psd, tiff", text: $excludeFormatsText)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { saveAndRefresh() }
-                    Text("仅含格式").font(.caption).foregroundStyle(.secondary)
-                    TextField("逗号分隔，例如 png, svg", text: $includeFormatsText)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { saveAndRefresh() }
-                }
-            }
-
-            HStack(spacing: 8) {
-                Text("媒体类型").font(.caption).foregroundStyle(.secondary)
-                ForEach(AssetMediaKind.allCases, id: \.self) { kind in
-                    let selected = mediaKinds.contains(kind)
-                    Button(kind.syncLabel) {
-                        if selected { mediaKinds.remove(kind) } else { mediaKinds.insert(kind) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    Picker("目录布局", selection: Binding(get: { layout }, set: {
+                        layout = $0
                         saveAndRefresh()
+                    })) {
+                        ForEach(ProjectSyncLayout.allCases, id: \.self) { option in
+                            Text(option.label).tag(option)
+                        }
                     }
-                    .buttonStyle(.bordered)
-                    .tint(selected ? .accentColor : .secondary)
-                    .controlSize(.small)
-                }
-                Spacer()
-            }
+                    .frame(maxWidth: 245)
 
-            HStack(spacing: 14) {
-                Toggle("仅同步收藏", isOn: Binding(get: { favoritesOnly }, set: {
-                    favoritesOnly = $0
-                    saveAndRefresh()
-                }))
-                .toggleStyle(.checkbox)
-
-                Picker("最低评分", selection: Binding(get: { minRating }, set: {
-                    minRating = $0
-                    saveAndRefresh()
-                })) {
-                    Text("不限").tag(0)
-                    ForEach(1...5, id: \.self) { score in
-                        Text("\(score) 星及以上").tag(score)
-                    }
-                }
-                .frame(maxWidth: 180)
-
-                Spacer()
-
-                if !currentFilters.isEmpty || layout != .projectTree || naming != .preserve {
-                    Button("恢复默认规则") {
-                        layout = .projectTree
-                        naming = .preserve
-                        excludeTagsText = ""
-                        includeTagsText = ""
-                        excludeFormatsText = ""
-                        includeFormatsText = ""
-                        mediaKinds.removeAll()
-                        favoritesOnly = false
-                        minRating = 0
+                    Picker("文件名规范", selection: Binding(get: { naming }, set: {
+                        naming = $0
                         saveAndRefresh()
+                    })) {
+                        ForEach(ProjectSyncNaming.allCases, id: \.self) { option in
+                            Text(option.label).tag(option)
+                        }
                     }
+                    .frame(maxWidth: 215)
+
+                    Spacer()
+
+                    Menu("套用工程预设") {
+                        ForEach(EngineeringPreset.allCases, id: \.self) { preset in
+                            Button(preset.title) { applyPreset(preset) }
+                        }
+                    }
+                    .fixedSize()
                     .controlSize(.small)
                 }
 
-                Button("应用规则并预览") { saveAndRefresh() }
-                    .controlSize(.small)
-                    .disabled(request == nil)
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        Picker("图片格式", selection: Binding(get: { imageFormat }, set: {
+                            imageFormat = $0
+                            if $0 != .original { stripMetadata = true }
+                            saveAndRefresh()
+                        })) {
+                            ForEach(ProjectSyncImageFormat.allCases, id: \.self) { format in
+                                Text(format.label).tag(format)
+                            }
+                        }
+                        .frame(maxWidth: 200)
+
+                        Picker("多倍图", selection: Binding(get: { scaleSet }, set: {
+                            scaleSet = $0
+                            if $0 != .single { stripMetadata = true }
+                            saveAndRefresh()
+                        })) {
+                            ForEach(ProjectSyncScaleSet.allCases, id: \.self) { set in
+                                Text(set.label).tag(set)
+                            }
+                        }
+                        .frame(maxWidth: 220)
+
+                        HStack(spacing: 6) {
+                            Text("最大边").font(.caption).foregroundStyle(.secondary)
+                            TextField("不限", text: $maxDimensionText)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 72)
+                                .onSubmit { saveAndRefresh() }
+                            Menu {
+                                Button("不限制") { maxDimensionText = ""; saveAndRefresh() }
+                                ForEach([512, 1024, 2048, 4096], id: \.self) { value in
+                                    Button("\(value) px") {
+                                        maxDimensionText = "\(value)"
+                                        stripMetadata = true
+                                        saveAndRefresh()
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "chevron.down")
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+
+                        Spacer()
+                    }
+
+                    HStack(spacing: 14) {
+                        Toggle("仅缩小不放大", isOn: Binding(get: { shrinkOnly }, set: {
+                            shrinkOnly = $0
+                            saveAndRefresh()
+                        }))
+                        .toggleStyle(.checkbox)
+
+                        Toggle("剥离 EXIF 与 AI 生图参数", isOn: Binding(get: { stripMetadata }, set: {
+                            stripMetadata = $0
+                            saveAndRefresh()
+                        }))
+                        .toggleStyle(.checkbox)
+
+                        if imageFormat == .jpeg {
+                            Picker("透明底色", selection: Binding(get: { alphaBackground }, set: {
+                                alphaBackground = $0
+                                saveAndRefresh()
+                            })) {
+                                Text("白底").tag(ProjectSyncAlphaBackground.white)
+                                Text("黑底").tag(ProjectSyncAlphaBackground.black)
+                            }
+                            .frame(maxWidth: 150)
+                        }
+
+                        if [.jpeg, .heic, .avif].contains(imageFormat) {
+                            HStack(spacing: 6) {
+                                Text("质量 \(Int((imageQuality * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 64, alignment: .leading)
+                                Slider(value: $imageQuality, in: 0.1...1.0, step: 0.05)
+                                    .frame(width: 110)
+                            }
+                        }
+                        Spacer()
+                    }
+                }
+
+                Divider()
+
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                    GridRow {
+                        Text("排除标签").font(.caption).foregroundStyle(.secondary)
+                        TextField("逗号分隔，例如 wip, draft", text: $excludeTagsText)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { saveAndRefresh() }
+                        Text("必含标签").font(.caption).foregroundStyle(.secondary)
+                        TextField("逗号分隔，需全部包含", text: $includeTagsText)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { saveAndRefresh() }
+                    }
+                    GridRow {
+                        Text("排除格式").font(.caption).foregroundStyle(.secondary)
+                        TextField("逗号分隔，例如 psd, tiff", text: $excludeFormatsText)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { saveAndRefresh() }
+                        Text("仅含格式").font(.caption).foregroundStyle(.secondary)
+                        TextField("逗号分隔，例如 png, svg", text: $includeFormatsText)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { saveAndRefresh() }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("媒体类型").font(.caption).foregroundStyle(.secondary)
+                    ForEach(AssetMediaKind.allCases, id: \.self) { kind in
+                        let selected = mediaKinds.contains(kind)
+                        Button(kind.syncLabel) {
+                            if selected { mediaKinds.remove(kind) } else { mediaKinds.insert(kind) }
+                            saveAndRefresh()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(selected ? .accentColor : .secondary)
+                        .controlSize(.small)
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 14) {
+                    Toggle("仅同步收藏", isOn: Binding(get: { favoritesOnly }, set: {
+                        favoritesOnly = $0
+                        saveAndRefresh()
+                    }))
+                    .toggleStyle(.checkbox)
+
+                    Picker("最低评分", selection: Binding(get: { minRating }, set: {
+                        minRating = $0
+                        saveAndRefresh()
+                    })) {
+                        Text("不限").tag(0)
+                        ForEach(1...5, id: \.self) { score in
+                            Text("\(score) 星及以上").tag(score)
+                        }
+                    }
+                    .frame(maxWidth: 180)
+
+                    Spacer()
+
+                    if !currentFilters.isEmpty || !currentTransform.isIdentity || layout != .projectTree || naming != .preserve {
+                        Button("恢复默认规则") {
+                            resetFormRules()
+                            saveAndRefresh()
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Button("应用规则并预览") { saveAndRefresh() }
+                        .controlSize(.small)
+                        .disabled(request == nil)
+                }
             }
+            .padding(10)
         }
-        .padding(10)
+        .frame(maxHeight: 245)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
         .disabled(busy)
     }
@@ -418,18 +554,35 @@ struct ProjectSyncSheet: View {
         let path = entry.path.isEmpty ? root : URL(fileURLWithPath: root).appendingPathComponent(entry.path).path
         let engineeringVersion = entry.targetVersion.map { "工程 v\($0)" }
             ?? entry.deliveredVersion.map { "上次交付 v\($0)" }
-        let versions = [entry.sourceVersion.map { "库内 v\($0)" }, engineeringVersion]
-            .compactMap { $0 }
+        var metaParts = [entry.sourceVersion.map { "库内 v\($0)" }, engineeringVersion].compactMap { $0 }
+        if entry.deliveryMode == .transformed, let width = entry.outputWidth, let height = entry.outputHeight {
+            metaParts.append("\(width)×\(height)")
+        }
         return HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
+                HStack(spacing: 6) {
                     Text(entry.name).fontWeight(.medium)
+                    if let variant = entry.variant {
+                        Text(variant)
+                            .font(.caption2.monospaced())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                    if let mode = entry.deliveryMode, mode != .original {
+                        Text(mode == .transformed ? "转换" : "透传")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.12), in: Capsule())
+                    }
                     Text(entry.status.label).font(.caption)
                         .foregroundStyle(entry.status == .conflict ? Color.orange : Color.secondary)
                 }
                 Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled).help(path)
-                if !versions.isEmpty {
-                    Text(versions.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                if !metaParts.isEmpty {
+                    Text(metaParts.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
                 }
                 if let detail = entry.detail {
                     Text(detail).font(.caption).foregroundStyle(.secondary)
@@ -465,11 +618,7 @@ struct ProjectSyncSheet: View {
         }
     }
 
-    private func startNewTarget() {
-        selectedTargetID = nil
-        targetName = ""
-        destination = nil
-        manifest = nil
+    private func resetFormRules() {
         layout = .projectTree
         naming = .preserve
         excludeTagsText = ""
@@ -479,6 +628,56 @@ struct ProjectSyncSheet: View {
         mediaKinds.removeAll()
         favoritesOnly = false
         minRating = 0
+        imageFormat = .original
+        imageQuality = 0.85
+        maxDimensionText = ""
+        shrinkOnly = true
+        stripMetadata = false
+        alphaBackground = .white
+        scaleSet = .single
+    }
+
+    private func applyPreset(_ preset: EngineeringPreset) {
+        resetFormRules()
+        switch preset {
+        case .web:
+            layout = .categoryTree
+            naming = .kebabCase
+            excludeTagsText = "wip, source"
+            excludeFormatsText = "psd, tiff"
+            imageFormat = .avif
+            imageQuality = 0.80
+            maxDimensionText = "2048"
+            shrinkOnly = true
+            stripMetadata = true
+            manifest = .typescript
+        case .xcode:
+            layout = .categoryTree
+            naming = .preserve
+            excludeTagsText = "wip"
+            excludeFormatsText = "psd"
+            imageFormat = .png
+            scaleSet = .retina2x
+            stripMetadata = true
+            manifest = .swift
+        case .gameEngine:
+            layout = .categoryTree
+            naming = .snakeCase
+            excludeTagsText = "wip, source"
+            excludeFormatsText = "psd"
+            imageFormat = .original
+            stripMetadata = true
+            manifest = .json
+        }
+        if destination != nil { saveAndRefresh() }
+    }
+
+    private func startNewTarget() {
+        selectedTargetID = nil
+        targetName = ""
+        destination = nil
+        manifest = nil
+        resetFormRules()
         preview = nil
         result = nil
         overwritten.removeAll()
@@ -500,6 +699,13 @@ struct ProjectSyncSheet: View {
         mediaKinds = Set(target.filters.mediaKinds)
         favoritesOnly = target.filters.favoritesOnly
         minRating = target.filters.minRating
+        imageFormat = target.transform.imageFormat
+        imageQuality = target.transform.quality
+        maxDimensionText = target.transform.maxDimension.map(String.init) ?? ""
+        shrinkOnly = target.transform.shrinkOnly
+        stripMetadata = target.transform.stripMetadata
+        alphaBackground = target.transform.alphaBackground
+        scaleSet = target.transform.scaleSet
         preview = nil
         result = nil
         overwritten.removeAll()
@@ -553,7 +759,8 @@ struct ProjectSyncSheet: View {
             manifest: manifest,
             filters: currentFilters,
             layout: layout,
-            naming: naming
+            naming: naming,
+            transform: currentTransform
         )
         run({
             let saved = try LibraryStore.saveProjectSyncTarget(input, in: index)
@@ -618,15 +825,7 @@ struct ProjectSyncSheet: View {
                 targetName = ""
                 destination = nil
                 manifest = nil
-                layout = .projectTree
-                naming = .preserve
-                excludeTagsText = ""
-                includeTagsText = ""
-                excludeFormatsText = ""
-                includeFormatsText = ""
-                mediaKinds.removeAll()
-                favoritesOnly = false
-                minRating = 0
+                resetFormRules()
                 preview = nil
                 result = nil
                 overwritten.removeAll()
@@ -719,6 +918,36 @@ private extension ProjectSyncNaming {
         case .kebabCase: "kebab-case"
         case .snakeCase: "snake_case"
         case .lowerASCII: "lower-ascii"
+        }
+    }
+}
+
+private extension ProjectSyncImageFormat {
+    var label: String {
+        switch self {
+        case .original: "保持原格式"
+        case .png: "PNG"
+        case .jpeg: "JPEG"
+        case .heic: "HEIC"
+        case .avif: "AVIF"
+        }
+    }
+}
+
+private extension ProjectSyncScaleSet {
+    var label: String {
+        switch self {
+        case .single: "单倍（原图）"
+        case .retina2x: "@2x / @1x"
+        case .retina3x: "@3x / @2x / @1x"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .single: ""
+        case .retina2x: "@2x/@1x"
+        case .retina3x: "@3x/@2x/@1x"
         }
     }
 }

@@ -49,7 +49,7 @@ export function createMcpServer(library: Library) {
   }, ({ projectId }) => result({ categories: library.categories(projectId) }));
 
   server.registerTool('list_sync_targets', {
-    description: 'List saved engineering sync targets for a project (or a specific category), including destination paths, manifest formats, filter rules, layout, and filename naming conventions.',
+    description: 'List saved engineering sync targets for a project (or a specific category), including destination paths, manifest formats, filter rules, layout, filename naming conventions, and image transform presets.',
     annotations: readOnly,
     inputSchema: z.object({ projectId: identifier, categoryId: identifier.optional() }),
   }, ({ projectId, categoryId }) => result({ targets: library.syncTargets(projectId, categoryId) }));
@@ -86,10 +86,10 @@ export function createMcpServer(library: Library) {
   }, async ({ batchId }) => result({ batch: await changes.undo(batchId) }));
 
   server.registerTool('sync_project_assets', {
-    description: 'Copy assets in a project or category (including subcategories) into an existing local engineering directory, '
+    description: 'Copy or transform assets in a project or category (including subcategories) into an existing local engineering directory, '
       + 'optionally generating a JSON, TypeScript, or Swift manifest. '
-      + 'Pass targetId (from list_sync_targets) to reuse a saved target directory and its filter/layout/naming rules, '
-      + 'or pass destination with optional inline filters, layout, and naming rules. '
+      + 'Pass targetId (from list_sync_targets) to reuse a saved target directory and its filter/layout/naming/transform rules, '
+      + 'or pass destination with optional inline filters, layout, naming, and image transform rules. '
       + 'Set mode to preview for a read-only change list, or incremental to update files that still match their last '
       + 'delivery and skip conflicts. Omitting mode preserves the original copy behavior.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },

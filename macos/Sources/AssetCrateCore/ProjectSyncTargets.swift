@@ -108,11 +108,13 @@ public struct ProjectSyncTarget: Codable, Equatable, Identifiable, Sendable {
     public var filters: ProjectSyncFilters
     public var layout: ProjectSyncLayout
     public var naming: ProjectSyncNaming
+    public var transform: ProjectSyncTransform
     public let updatedAt: Int64
 
     public init(id: String, projectId: String, categoryId: String?, name: String, destination: String,
                 manifest: ResourceManifestFormat?, filters: ProjectSyncFilters = .init(),
-                layout: ProjectSyncLayout = .projectTree, naming: ProjectSyncNaming = .preserve, updatedAt: Int64) {
+                layout: ProjectSyncLayout = .projectTree, naming: ProjectSyncNaming = .preserve,
+                transform: ProjectSyncTransform = .init(), updatedAt: Int64) {
         self.id = id
         self.projectId = projectId
         self.categoryId = categoryId
@@ -122,6 +124,7 @@ public struct ProjectSyncTarget: Codable, Equatable, Identifiable, Sendable {
         self.filters = filters.normalized()
         self.layout = layout
         self.naming = naming
+        self.transform = transform.normalized()
         self.updatedAt = updatedAt
     }
 
@@ -134,9 +137,10 @@ public struct ProjectSyncTarget: Codable, Equatable, Identifiable, Sendable {
             mode: mode,
             targetId: id,
             targetName: name,
-            filters: filters,
-            layout: layout,
-            naming: naming
+            filters: filters.isEmpty ? nil : filters,
+            layout: layout == .projectTree ? nil : layout,
+            naming: naming == .preserve ? nil : naming,
+            transform: transform.isIdentity ? nil : transform
         )
     }
 }
@@ -151,11 +155,12 @@ public struct ProjectSyncTargetInput: Equatable, Sendable {
     public var filters: ProjectSyncFilters
     public var layout: ProjectSyncLayout
     public var naming: ProjectSyncNaming
+    public var transform: ProjectSyncTransform
 
     public init(id: String? = nil, projectId: String, categoryId: String? = nil, name: String? = nil,
                 destination: String, manifest: ResourceManifestFormat? = nil,
                 filters: ProjectSyncFilters = .init(), layout: ProjectSyncLayout = .projectTree,
-                naming: ProjectSyncNaming = .preserve) {
+                naming: ProjectSyncNaming = .preserve, transform: ProjectSyncTransform = .init()) {
         self.id = id
         self.projectId = projectId
         self.categoryId = categoryId
@@ -165,6 +170,7 @@ public struct ProjectSyncTargetInput: Equatable, Sendable {
         self.filters = filters
         self.layout = layout
         self.naming = naming
+        self.transform = transform
     }
 }
 
@@ -201,18 +207,24 @@ func normalizedSyncTargetName(_ name: String?, fallback destination: String) -> 
     return trimmed.isEmpty ? defaultSyncTargetName(for: destination) : trimmed
 }
 
-func formattedSyncFilename(_ rawName: String, naming: ProjectSyncNaming) -> String {
+func formattedSyncFilename(_ rawName: String, naming: ProjectSyncNaming, outputExtension: String? = nil) -> String {
     let sanitized = filename(rawName)
-    guard naming != .preserve else { return sanitized }
     let (rawStem, rawExtension) = splitFilenameParts(sanitized)
-    let normalizedExtension = normalizedFilenameExtension(rawExtension, asciiOnly: naming == .lowerASCII)
+    let chosenExtension = outputExtension ?? rawExtension
+    if naming == .preserve {
+        guard outputExtension != nil else { return sanitized }
+        let candidate = rawStem + (chosenExtension.isEmpty ? "" : "." + chosenExtension)
+        return filename(candidate)
+    }
+    let normalizedExtension = normalizedFilenameExtension(chosenExtension, asciiOnly: naming == .lowerASCII)
     let separator = naming == .snakeCase ? "_" : "-"
     let stem = normalizeFilenameStem(rawStem, separator: separator, asciiOnly: naming == .lowerASCII)
     let candidate = stem + (normalizedExtension.isEmpty ? "" : "." + normalizedExtension)
     return filename(candidate)
 }
 
-func numberedSyncFilename(_ name: String, number: Int, naming: ProjectSyncNaming = .preserve) -> String {
+func numberedSyncFilename(_ name: String, number: Int, naming: ProjectSyncNaming = .preserve,
+                          variantSuffix: String = "") -> String {
     let (stemPart, extensionName) = splitFilenameParts(name)
     var stem = stemPart
     let suffix: String
@@ -225,9 +237,29 @@ func numberedSyncFilename(_ name: String, number: Int, naming: ProjectSyncNaming
         case .snakeCase: suffix = "_\(number)"
         }
     }
-    let ending = suffix + (extensionName.isEmpty ? "" : "." + extensionName)
+    let ending = suffix + variantSuffix + (extensionName.isEmpty ? "" : "." + extensionName)
     while (stem + ending).utf8.count > 255, !stem.isEmpty { stem.removeLast() }
     return stem + ending
+}
+
+func pathRuleFromSignature(_ signature: String) -> (layout: ProjectSyncLayout, naming: ProjectSyncNaming) {
+    if signature.isEmpty { return (.projectTree, .preserve) }
+    let parts = signature.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+    if parts.count >= 3, parts[0] == "v1",
+       let layout = ProjectSyncLayout(rawValue: parts[1]),
+       let naming = ProjectSyncNaming(rawValue: parts[2]) {
+        return (layout, naming)
+    }
+    if parts.count >= 4, parts[0] == "v2",
+       let layout = ProjectSyncLayout(rawValue: parts[2]),
+       let naming = ProjectSyncNaming(rawValue: parts[3]) {
+        return (layout, naming)
+    }
+    return (.projectTree, .preserve)
+}
+
+func canonicalSyncExtension(_ ext: String) -> String {
+    canonicalFormatName(ext)
 }
 
 private func splitFilenameParts(_ name: String) -> (stem: String, extensionName: String) {

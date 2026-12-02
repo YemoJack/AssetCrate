@@ -1137,6 +1137,15 @@ private struct ProjectSyncTargetsSection: View {
             }
         }
         if !target.filters.isEmpty { parts.append("已设过滤规则") }
+        let transform = target.transform
+        if !transform.isIdentity {
+            if transform.imageFormat != .original { parts.append(transform.imageFormat.rawValue.uppercased()) }
+            if let limit = transform.maxDimension { parts.append("≤\(limit)px") }
+            if transform.scaleSet != .single {
+                parts.append(transform.scaleSet == .retina2x ? "@2x/@1x" : "@3x/@2x/@1x")
+            }
+            if transform.stripMetadata { parts.append("剥离元数据") }
+        }
         return parts.joined(separator: " · ")
     }
 }

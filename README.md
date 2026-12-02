@@ -33,9 +33,9 @@ Swift 构建缓存和打包产物位于项目根目录的 `build/`。构建生�
 
 ## 工程同步与灾难恢复
 
-在项目或分类的右键菜单选择「同步素材到工程…」。同步整个项目，或所选分类及其子分类中的素材。同一项目或分类可保存多个具名交付目标（例如分别面向 Unity、Godot、Xcode 或 Web 工程），每个目标可独立配置目录、资源清单格式（JSON、TypeScript、Swift）、过滤规则（排除或必含标签、媒体大类、扩展名黑白名单、仅收藏与最低评分）、目录布局（含项目目录、仅分类目录或扁平输出）和文件名规范（原样保留、`kebab-case`、`snake_case` 或 `lower-ascii`）。选择项目时，右侧概览会列出该项目已保存的交付目标，点击可直接打开同步预览。
+在项目或分类的右键菜单选择「同步素材到工程…」。同步整个项目，或所选分类及其子分类中的素材。同一项目或分类可保存多个具名交付目标（例如分别面向 Unity、Godot、Xcode 或 Web 工程），每个目标可独立配置目录、资源清单格式（JSON、TypeScript、Swift）、过滤规则（排除或必含标签、媒体大类、扩展名黑白名单、仅收藏与最低评分）、目录布局（含项目目录、仅分类目录或扁平输出）、文件名规范（原样保留、`kebab-case`、`snake_case` 或 `lower-ascii`）以及图片交付转换（转 PNG、JPEG、HEIC、AVIF，设置压缩质量、最大边限制与仅缩小、生成 `@2x`/`@1x` 或 `@3x`/`@2x`/`@1x` 多倍图，并剥离 EXIF、GPS 与 PNG AI 生图参数；提供 Web、Apple/Xcode 与游戏引擎快捷预设）。非图片素材、多帧动图与保持原格式的 SVG/WebP/PSD 透传原件。选择项目时，右侧概览会列出该项目已保存的交付目标，点击可直接打开同步预览。
 
-预览会列出新增、更新、未变化、冲突和已移出范围的素材，以及已知的工程版本号和库内版本号。工程同步使用已确认的托管快照，增量同步沿用已交付素材的相对路径；仅在新建交付、切换布局或命名规范，或重置同步记录后按新规则规划路径。工程文件内容与上次交付一致时可安全更新，与当前素材一致时直接复用。工程里的本地修改和同名异内容文件默认跳过，可在预览中逐项或批量勾选后确认覆盖。结果页可直接重新预览。
+预览会列出新增、更新、未变化、冲突和已移出范围的素材，以及已知的工程版本号、库内版本号、交付方式和输出尺寸。工程同步使用已确认的托管快照，增量同步沿用已交付素材的相对路径；仅在新建交付、切换布局/命名或输出格式导致扩展名变化，或重置同步记录后按新规则规划路径。源快照与转换规则均未变化且工程文件一致时跳过重复编码。工程文件内容与上次交付一致时可安全更新，与当前预期产物一致时直接复用。工程里的本地修改和同名异内容文件默认跳过，可在预览中逐项或批量勾选后确认覆盖。结果页可直接重新预览。
 
 已移出范围或被当前过滤规则排除的文件留在工程中，新清单只收录当前范围内已核验的文件。工程文件已缺失时，同步会清理该素材的交付记录并释放路径。也可在预览中选择「清理已移出记录…」，保留工程文件和现有清单。「重置该目录同步记录」会用当前项目、分类与命名路径规则重新规划下次同步。删除交付目标配置绝不会删除工程目录中的已有文件。交付目标和交付记录保存在素材库 SQLite 索引内。从托管目录重建索引后，增量同步按初次规则重新建立记录。
 
@@ -73,7 +73,7 @@ ASSETCRATE_INDEX = "/absolute/path/to/dev-asset-vault.sqlite"
 
 先用 `list_projects`、`list_categories` 和 `list_sync_targets` 取得项目、分类或已保存交付目标的 ID，再用 `search_assets` 组合筛选。可叠加媒体大类 `mediaKind`（`image`、`audio`、`model`、`video`、`document`、`font`）、扩展名 `format` 和 `mimeType`。项目分类默认包含子分类，多个标签需要全部匹配。素材结果包含媒体大类及可用的原文件和预览路径，`find_duplicates` 按索引中已有的 SHA-256 分组。用 `sync_project_assets` 将项目或分类范围内的素材交付到指定的本地工程目录。
 
-调用 `sync_project_assets` 时可传 `targetId` 复用已保存目标的目录与规则，或传 `destination` 并按需叠加内联 `filters`、`layout` 和 `naming`。传 `mode: "preview"` 查看差异，传 `mode: "incremental"` 执行增量同步并默认跳过冲突；省略 `mode` 时沿用原有复制和编号避让行为。签名包内的原生助手也接受相同请求，把 JSON 写入 `assetcrate-library sync <索引路径>` 的标准输入即可。
+调用 `sync_project_assets` 时可传 `targetId` 复用已保存目标的目录与规则，或传 `destination` 并按需叠加内联 `filters`、`layout`、`naming` 和 `transform`（图片格式、质量、最大边、多倍图与剥离元数据）。传 `mode: "preview"` 查看差异，传 `mode: "incremental"` 执行增量同步并默认跳过冲突；省略 `mode` 时沿用原有复制和编号避让行为。签名包内的原生助手也接受相同请求，把 JSON 写入 `assetcrate-library sync <索引路径>` 的标准输入即可。
 
 写入和同步使用签名 App 包内的 `Contents/Helpers/assetcrate-library`，也可用 `ASSETCRATE_LIBRARY_CLI` 指定它的绝对路径。Agent 写入流程如下。
 
@@ -104,4 +104,4 @@ swift build --package-path macos --scratch-path build --product assetcrate-libra
 ASSETCRATE_LIBRARY_CLI="$PWD/build/debug/assetcrate-library" npm --prefix mcp test
 ```
 
-在具有辅助功能权限的图形会话中运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2`，可采样签名包的启动和物理内存。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐测试窗口。显示器支持 HiDPI 时，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 临时切换倍率。历史验收记录见 [阶段性计划（阶段 1–4）](docs/plans/phase-1-to-4-plan.md) 和 [第五阶段计划](docs/plans/phase-5-asset-types-plan.md)。素材更新、工程同步及版本管理的验收记录见 [第六阶段：素材更新与工程增量同步](docs/plans/phase-6-asset-updates-and-sync-plan.md) 和 [第七阶段：托管素材版本管理](docs/plans/phase-7-asset-versioning-plan.md)。下一阶段规划见 [第八阶段：工程交付管线升级](docs/plans/phase-8-delivery-pipeline-plan.md)。
+在具有辅助功能权限的图形会话中运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2`，可采样签名包的启动和物理内存。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐测试窗口。显示器支持 HiDPI 时，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 临时切换倍率。历史验收记录见 [阶段性计划（阶段 1–4）](docs/plans/phase-1-to-4-plan.md) 和 [第五阶段计划](docs/plans/phase-5-asset-types-plan.md)。素材更新、工程同步、版本管理及交付管线的验收记录见 [第六阶段：素材更新与工程增量同步](docs/plans/phase-6-asset-updates-and-sync-plan.md)、[第七阶段：托管素材版本管理](docs/plans/phase-7-asset-versioning-plan.md) 和 [第八阶段：工程交付管线升级](docs/plans/phase-8-delivery-pipeline-plan.md)。
