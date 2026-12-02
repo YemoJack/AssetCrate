@@ -205,6 +205,7 @@ struct SmartViewEditorSheet: View {
                                           query: query, filter: currentFilter))
                     dismiss()
                 }
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(!canSave)
             }

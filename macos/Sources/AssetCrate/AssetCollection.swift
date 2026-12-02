@@ -32,6 +32,8 @@ struct AssetCollection: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsetsZero
         let collection = coordinator.collection
         collection.autoresizingMask = [.width]
         collection.backgroundColors = [.clear]
@@ -450,17 +452,17 @@ private final class AssetItem: NSCollectionViewItem {
         overlayCard.layer?.masksToBounds = true
 
         overlayTitle.lineBreakMode = .byTruncatingTail
-        overlayTitle.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        overlayTitle.font = .systemFont(ofSize: 12, weight: .semibold)
         overlayTitle.textColor = .white
         overlayTitle.setContentCompressionResistancePriority(.required, for: .vertical)
 
         overlayMeta.lineBreakMode = .byTruncatingTail
-        overlayMeta.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        overlayMeta.textColor = NSColor.white.withAlphaComponent(0.84)
+        overlayMeta.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        overlayMeta.textColor = NSColor.white.withAlphaComponent(0.88)
         overlayMeta.setContentCompressionResistancePriority(.required, for: .vertical)
 
         listName.lineBreakMode = .byTruncatingTail
-        listName.font = .systemFont(ofSize: 12.5, weight: .medium)
+        listName.font = .systemFont(ofSize: 13, weight: .medium)
         listName.textColor = .labelColor
 
         info.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
@@ -604,21 +606,27 @@ private final class AssetItem: NSCollectionViewItem {
     private func refreshAppearance() {
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            overlayCard.layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.72).cgColor
-            badgePill.layer?.backgroundColor = (isDark ? NSColor(white: 0.14, alpha: 0.85) : NSColor(white: 1.0, alpha: 0.88)).cgColor
-            let stageFill = isDark ? NSColor(white: 0.14, alpha: 1.0) : NSColor(white: 0.965, alpha: 1.0)
+            let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            let overlayAlpha: CGFloat = (reduceTransparency || increaseContrast) ? 0.94 : 0.76
+            let badgeAlpha: CGFloat = (reduceTransparency || increaseContrast) ? 0.98 : (isDark ? 0.85 : 0.88)
+            overlayCard.layer?.backgroundColor = NSColor(white: 0.06, alpha: overlayAlpha).cgColor
+            badgePill.layer?.backgroundColor = (isDark ? NSColor(white: 0.14, alpha: badgeAlpha) : NSColor(white: 1.0, alpha: badgeAlpha)).cgColor
+            let stageFill = isDark ? NSColor.controlBackgroundColor : NSColor.underPageBackgroundColor
+            let restingBorderAlpha: CGFloat = increaseContrast ? 0.34 : 0.07
+            let hoverBorderAlpha: CGFloat = increaseContrast ? 0.55 : 0.18
             if mode == .list {
                 overlayCard.isHidden = true
                 badgePill.isHidden = true
                 view.layer?.cornerRadius = 8
-                view.layer?.borderWidth = isSelected ? 1 : 0
-                view.layer?.borderColor = (isSelected ? NSColor.controlAccentColor.withAlphaComponent(0.55) : .clear).cgColor
+                view.layer?.borderWidth = isSelected ? (increaseContrast ? 1.5 : 1) : 0
+                view.layer?.borderColor = (isSelected ? NSColor.controlAccentColor.withAlphaComponent(increaseContrast ? 0.85 : 0.55) : .clear).cgColor
                 view.layer?.backgroundColor = (isSelected
-                    ? NSColor.controlAccentColor.withAlphaComponent(0.12)
-                    : hovered ? NSColor.labelColor.withAlphaComponent(0.04) : .clear).cgColor
+                    ? NSColor.controlAccentColor.withAlphaComponent(increaseContrast ? 0.22 : 0.12)
+                    : hovered ? NSColor.labelColor.withAlphaComponent(increaseContrast ? 0.09 : 0.04) : .clear).cgColor
                 stage.layer?.cornerRadius = 6
-                stage.layer?.borderWidth = 0.5
-                stage.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+                stage.layer?.borderWidth = increaseContrast ? 1 : 0.5
+                stage.layer?.borderColor = NSColor.labelColor.withAlphaComponent(increaseContrast ? 0.3 : 0.08).cgColor
                 stage.layer?.backgroundColor = stageFill.cgColor
             } else {
                 overlayCard.isHidden = !(isSelected || hovered)
@@ -630,7 +638,7 @@ private final class AssetItem: NSCollectionViewItem {
                 stage.layer?.borderWidth = isSelected ? 2.5 : 1
                 stage.layer?.borderColor = (isSelected
                     ? NSColor.controlAccentColor
-                    : hovered ? NSColor.labelColor.withAlphaComponent(0.18) : NSColor.labelColor.withAlphaComponent(0.07)).cgColor
+                    : hovered ? NSColor.labelColor.withAlphaComponent(hoverBorderAlpha) : NSColor.labelColor.withAlphaComponent(restingBorderAlpha)).cgColor
                 stage.layer?.backgroundColor = stageFill.cgColor
             }
         }

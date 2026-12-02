@@ -38,7 +38,9 @@ struct AssetRenameEditor: View {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                     .disabled(saving)
-                Button("保存", action: submit).keyboardShortcut(.defaultAction)
+                Button("保存", action: submit)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
                     .disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }

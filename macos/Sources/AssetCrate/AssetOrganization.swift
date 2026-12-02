@@ -7,6 +7,7 @@ struct AssetOrganization: View {
     let leadingInset: CGFloat
     @ObservedObject var workspace: Workspace
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var choosingTags = false
     @State private var choosingFolders = false
 
@@ -28,8 +29,14 @@ struct AssetOrganization: View {
                                 workspace.edit([.removeTag(tag)], ids: [asset.id])
                             }
                         }
-                        .font(.system(size: 12))
-                        .background(chipFill, in: RoundedRectangle(cornerRadius: 6))
+                        .font(DesignTokens.Typography.callout)
+                        .background(chipFill, in: RoundedRectangle(cornerRadius: DesignTokens.Metrics.compactCornerRadius, style: .continuous))
+                        .overlay {
+                            if contrast == .increased {
+                                RoundedRectangle(cornerRadius: DesignTokens.Metrics.compactCornerRadius, style: .continuous)
+                                    .strokeBorder(DesignTokens.borderStroke(colorScheme: colorScheme, contrast: contrast), lineWidth: 1)
+                            }
+                        }
                         .help(tag)
                     }
                     addButton("添加标签", showing: $choosingTags)
@@ -60,7 +67,7 @@ struct AssetOrganization: View {
     }
 
     private var chipFill: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06)
+        DesignTokens.chipFill(colorScheme: colorScheme, contrast: contrast)
     }
 
     private func pickerAnchor<Content: View>(showing: Binding<Bool>,
@@ -74,17 +81,17 @@ struct AssetOrganization: View {
 
     private func heading(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 12, weight: .medium))
+            .font(DesignTokens.Typography.calloutMedium)
             .foregroundStyle(.secondary)
     }
 
     private func addButton(_ title: String, showing: Binding<Bool>) -> some View {
         Button { showing.wrappedValue = true } label: {
             Image(systemName: "plus")
-                .font(.system(size: 12, weight: .medium))
+                .font(DesignTokens.Typography.calloutMedium)
                 .foregroundStyle(.secondary)
                 .frame(width: 30, height: 30)
-                .background(chipFill, in: RoundedRectangle(cornerRadius: 6))
+                .background(chipFill, in: RoundedRectangle(cornerRadius: DesignTokens.Metrics.compactCornerRadius, style: .continuous))
         }
         .buttonStyle(HoverButtonStyle())
         .help(title)
@@ -95,7 +102,7 @@ struct AssetOrganization: View {
     private func removeButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: "xmark")
-                .font(.system(size: 9, weight: .semibold))
+                .font(DesignTokens.Typography.compactIcon)
                 .foregroundStyle(.secondary)
                 .frame(width: 25, height: 30)
         }
@@ -115,7 +122,7 @@ struct AssetOrganization: View {
             } label: {
                 Label(title, systemImage: "folder")
                     .labelStyle(.titleAndIcon)
-                    .font(.system(size: 12))
+                    .font(DesignTokens.Typography.callout)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .padding(.leading, 8)
@@ -131,8 +138,14 @@ struct AssetOrganization: View {
                 }
             }
         }
-        .background(Color.accentColor.opacity(colorScheme == .dark ? 0.12 : 0.08),
-                    in: RoundedRectangle(cornerRadius: 6))
+        .background(Color.accentColor.opacity(contrast == .increased ? 0.22 : (colorScheme == .dark ? 0.12 : 0.08)),
+                    in: RoundedRectangle(cornerRadius: DesignTokens.Metrics.compactCornerRadius, style: .continuous))
+        .overlay {
+            if contrast == .increased {
+                RoundedRectangle(cornerRadius: DesignTokens.Metrics.compactCornerRadius, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.6), lineWidth: 1)
+            }
+        }
     }
 }
 

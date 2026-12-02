@@ -292,11 +292,11 @@ private struct VersionRowCard: View {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
                             Text("v\(version.number)")
-                                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                                .font(DesignTokens.Typography.calloutSemibold.monospacedDigit())
                                 .foregroundStyle(.primary)
                             if isCurrent {
                                 Text("当前")
-                                    .font(.system(size: 10, weight: .medium))
+                                    .font(DesignTokens.Typography.captionMedium)
                                     .foregroundStyle(Color.accentColor)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
@@ -304,12 +304,12 @@ private struct VersionRowCard: View {
                                                 in: Capsule())
                             }
                             Text("· \(sourceLabel)")
-                                .font(.system(size: 11.5))
+                                .font(DesignTokens.Typography.callout)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
                         Text("\(dateLabel) · \(sizeLabel)")
-                            .font(.system(size: 11).monospacedDigit())
+                            .font(DesignTokens.Typography.subheadline.monospacedDigit())
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
                     }
@@ -326,7 +326,7 @@ private struct VersionRowCard: View {
                 if canCompare {
                     Button(action: onCompare) {
                         Image(systemName: "rectangle.split.2x1")
-                            .font(.system(size: 11.5))
+                            .font(DesignTokens.Typography.callout)
                             .foregroundStyle(hovered ? .primary : .secondary)
                             .frame(width: 24, height: 24)
                             .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -339,7 +339,7 @@ private struct VersionRowCard: View {
 
                 Button(action: onPreview) {
                     Image(systemName: "eye")
-                        .font(.system(size: 11.5))
+                        .font(DesignTokens.Typography.callout)
                         .foregroundStyle(hovered ? .primary : .secondary)
                         .frame(width: 24, height: 24)
                         .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -359,7 +359,7 @@ private struct VersionRowCard: View {
                         Button("移除历史记录…", role: .destructive, action: onRemove)
                     } label: {
                         Image(systemName: "ellipsis")
-                            .font(.system(size: 11.5))
+                            .font(DesignTokens.Typography.callout)
                             .foregroundStyle(hovered ? .primary : .secondary)
                             .frame(width: 24, height: 24)
                             .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))

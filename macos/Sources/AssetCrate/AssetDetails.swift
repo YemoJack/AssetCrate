@@ -13,6 +13,7 @@ struct AssetInspector: View {
     let onPreview: () -> Void
     let onVersionHistory: () -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(AssetShortcut.orderKey) private var shortcutOrder = ""
     @State private var shortcutsExpanded = false
@@ -25,20 +26,23 @@ struct AssetInspector: View {
     @State private var mediaDetail: String?
 
     private var fieldSurface: Color {
-        colorScheme == .dark ? Color.white.opacity(0.06) : Color.white
+        DesignTokens.surfaceFill(colorScheme: colorScheme, contrast: contrast)
     }
 
     private var borderStroke: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08)
+        DesignTokens.borderStroke(colorScheme: colorScheme, contrast: contrast)
     }
 
     private var previewSurface: Color {
-        colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)
+        DesignTokens.previewStageFill(colorScheme: colorScheme, contrast: contrast)
     }
 
     private var specLine: String {
         var parts: [String] = []
         parts.append(AssetMedia.formatLabels[asset.mimeType] ?? asset.mimeType.uppercased())
+        if let version = asset.currentVersion, asset.versionCount > 1 {
+            parts.append("v\(version)")
+        }
         if [.image, .video].contains(asset.mediaKind), asset.width > 0, asset.height > 0 {
             parts.append("\(asset.width) × \(asset.height)")
         }
@@ -82,7 +86,9 @@ struct AssetInspector: View {
             .padding(.horizontal, Self.horizontalInset)
             .padding(.top, 8)
             .padding(.bottom, 20)
+            .background(DisableScrollAutoInsets())
         }
+        .contentMargins(.top, 0, for: .scrollContent)
         .task(id: SourceKey(path: asset.path, thumbnailPath: asset.thumbnailPath, loader: ObjectIdentifier(loader))) {
             let url = await Task.detached { snapshot.originalURL(for: asset) }.value
             let thumbnail = await loader.thumbnail(for: asset, in: snapshot)
@@ -133,10 +139,14 @@ struct AssetInspector: View {
                 .controlSize(.small)
                 .disabled(workspace.loading)
         }
-        .font(.system(size: 12))
+        .font(DesignTokens.Typography.callout)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
-        .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8))
+        .background(fieldSurface, in: RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous)
+                .strokeBorder(borderStroke, lineWidth: 1)
+        )
     }
 
     private func originalBackupNotice(_ backup: OriginalBackup) -> some View {
@@ -150,10 +160,14 @@ struct AssetInspector: View {
                 .disabled(workspace.loading)
         }
         .controlSize(.small)
-        .font(.system(size: 12))
+        .font(DesignTokens.Typography.callout)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
-        .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8))
+        .background(fieldSurface, in: RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous)
+                .strokeBorder(borderStroke, lineWidth: 1)
+        )
     }
 
     private var previewCard: some View {
@@ -193,7 +207,7 @@ struct AssetInspector: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text((asset.name as NSString).deletingPathExtension)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(DesignTokens.Typography.inspectorTitle)
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                     .textSelection(.enabled)
@@ -202,7 +216,7 @@ struct AssetInspector: View {
                     workspace.performFileAction(.rename, for: asset)
                 } label: {
                     Image(systemName: "pencil")
-                        .font(.system(size: 12))
+                        .font(DesignTokens.Typography.callout)
                         .foregroundStyle(.secondary)
                         .frame(width: 30, height: 30)
                         .contentShape(Rectangle())
@@ -213,7 +227,7 @@ struct AssetInspector: View {
                 .disabled(workspace.loading)
             }
             Text(specLine)
-                .font(.system(size: 12))
+                .font(DesignTokens.Typography.callout)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
                 .textSelection(.enabled)
@@ -228,7 +242,7 @@ struct AssetInspector: View {
                         edit(.rating(asset.rating == score ? 0 : score))
                     } label: {
                         Image(systemName: score <= asset.rating ? "star.fill" : "star")
-                            .font(.system(size: 13))
+                            .font(DesignTokens.Typography.body)
                             .foregroundStyle(score <= asset.rating ? Color.accentColor : Color.secondary.opacity(0.65))
                             .frame(width: 24, height: 30)
                     }
@@ -241,7 +255,7 @@ struct AssetInspector: View {
                 edit(.favorite(!asset.favorite))
             } label: {
                 Image(systemName: asset.favorite ? "heart.fill" : "heart")
-                    .font(.system(size: 13))
+                    .font(DesignTokens.Typography.body)
                     .foregroundStyle(asset.favorite ? Color.pink : Color.secondary)
                     .frame(width: 30, height: 30)
                     .contentShape(Rectangle())
@@ -330,7 +344,7 @@ struct AssetInspector: View {
                 .font(.system(size: 14, weight: .medium))
                 .frame(height: 16)
             Text(title)
-                .font(.system(size: 11, weight: .medium))
+                .font(DesignTokens.Typography.subheadlineMedium)
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity)
@@ -345,7 +359,7 @@ struct AssetInspector: View {
                 workspace.performFileAction(.delete, for: asset)
             } label: {
                 Label(AssetFileAction.delete.title, systemImage: "trash")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(DesignTokens.Typography.subheadlineMedium)
                     .foregroundStyle(.red)
                     .padding(.horizontal, 6)
                     .frame(minHeight: 30)
@@ -365,14 +379,14 @@ struct AssetInspector: View {
                 notesEdited = true
             }), axis: .vertical)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+                .font(DesignTokens.Typography.body)
                 .lineLimit(3...6)
                 .focused($notesFocused)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
-                .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8))
+                .background(fieldSurface, in: RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 8)
+                    RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous)
                         .strokeBorder(notesFocused ? Color.accentColor : borderStroke, lineWidth: 1)
                         .allowsHitTesting(false)
                 }
@@ -417,18 +431,18 @@ struct AssetInspector: View {
                 if let prompt = generation.prompt { field("Prompt", prompt) }
                 if let negative = generation.negativePrompt { field("Negative", negative) }
             }
-            .font(.system(size: 12))
+            .font(DesignTokens.Typography.callout)
             .padding(.top, 8)
         } label: {
             Text("AI 生图参数")
-                .font(.system(size: 12, weight: .medium))
+                .font(DesignTokens.Typography.calloutMedium)
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(fieldSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(fieldSurface, in: RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous)
                 .strokeBorder(borderStroke, lineWidth: 1)
         )
     }
@@ -437,7 +451,7 @@ struct AssetInspector: View {
         VStack(alignment: .leading, spacing: 8) {
             if original == nil {
                 Label("原图不可用", systemImage: "exclamationmark.triangle")
-                    .font(.system(size: 12))
+                    .font(DesignTokens.Typography.callout)
                     .foregroundStyle(.secondary)
             }
             if asset.storageMode == "legacy_external" {
@@ -455,7 +469,7 @@ struct AssetInspector: View {
 
     private func sectionTitle(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 12, weight: .medium))
+            .font(DesignTokens.Typography.calloutMedium)
             .foregroundStyle(.secondary)
     }
 

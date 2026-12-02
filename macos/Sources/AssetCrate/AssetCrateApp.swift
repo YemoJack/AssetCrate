@@ -6,12 +6,25 @@ import UniformTypeIdentifiers
 @main
 struct AssetCrateApp: App {
     @StateObject private var workspace = Workspace()
+    @StateObject private var presentation = WorkspacePresentation()
     @AppStorage("appearancePreference") private var appearance: AppearancePreference = .system
     @State private var showingAgentReview = false
 
+    private var filteredAssets: [LibraryAsset] {
+        presentation.filteredAssets(in: workspace.scope, workspace: workspace)
+    }
+
+    private var selectedAssets: [LibraryAsset] {
+        filteredAssets.filter { workspace.selection.contains($0.id) }
+    }
+
+    private var selectedIDs: Set<String> {
+        Set(selectedAssets.map(\.id))
+    }
+
     var body: some Scene {
         Window("AssetCrate", id: "workspace") {
-            WorkspaceView(workspace: workspace)
+            WorkspaceView(workspace: workspace, presentation: presentation)
                 .frame(minWidth: 900, minHeight: 560)
                 .onChange(of: appearance, initial: true) {
                     NSApp.appearance = appearance.appKitAppearance
@@ -24,7 +37,8 @@ struct AssetCrateApp: App {
                     if let index = workspace.snapshot?.indexURL { AgentReviewSheet(index: index) }
                 }
         }
-        .windowStyle(.hiddenTitleBar)
+        .windowStyle(.automatic)
+        .windowToolbarStyle(.unified)
         .defaultSize(width: 1440, height: 868)
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -61,6 +75,143 @@ struct AssetCrateApp: App {
                     .disabled(workspace.snapshot == nil || workspace.loading)
                 Button("从托管素材重建索引…", action: workspace.rebuildPortableIndex)
                     .disabled(workspace.loading)
+            }
+
+            CommandGroup(replacing: .sidebar) {
+                Button(presentation.showsSidebar ? "隐藏侧栏" : "显示侧栏") {
+                    presentation.toggleSidebar()
+                }
+                .keyboardShortcut("s", modifiers: [.control, .command])
+
+                Button(presentation.showsInspector ? "隐藏详情栏" : "显示详情栏") {
+                    presentation.toggleInspector()
+                }
+                .keyboardShortcut("i", modifiers: [.option, .command])
+
+                Button(presentation.showsSidebar || presentation.showsInspector ? "专注浏览（收起两侧栏）" : "恢复两侧栏") {
+                    presentation.toggleFocusMode()
+                }
+                .keyboardShortcut("s", modifiers: [.control, .option, .command])
+
+                Divider()
+
+                Button("网格视图") { presentation.mode = .grid }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("列表视图") { presentation.mode = .list }
+                    .keyboardShortcut("2", modifiers: .command)
+
+                Divider()
+
+                Button("放大缩略图") { presentation.stepZoom(by: 30) }
+                    .keyboardShortcut("+", modifiers: .command)
+                    .disabled(presentation.mode != .grid || presentation.zoom >= WorkspacePresentation.maxZoom)
+                Button("缩小缩略图") { presentation.stepZoom(by: -30) }
+                    .keyboardShortcut("-", modifiers: .command)
+                    .disabled(presentation.mode != .grid || presentation.zoom <= WorkspacePresentation.minZoom)
+                Button("重置缩略图大小") { presentation.zoom = WorkspacePresentation.defaultZoom }
+                    .keyboardShortcut("0", modifiers: .command)
+                    .disabled(presentation.mode != .grid || presentation.zoom == WorkspacePresentation.defaultZoom)
+
+                Divider()
+
+                Picker("排序方式", selection: $presentation.sorting) {
+                    ForEach(AssetSort.allCases) { sort in
+                        Text(sort.rawValue).tag(sort)
+                    }
+                }
+                Button("清除全部筛选") {
+                    presentation.clearFilters()
+                }
+                .disabled(!presentation.hasFilters)
+                Button("搜索语法速查") {
+                    presentation.showsSyntaxHelp = true
+                }
+                .disabled(workspace.snapshot == nil)
+            }
+
+            CommandMenu("素材") {
+                Button("聚焦搜索") {
+                    presentation.focusSearch()
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(workspace.snapshot == nil)
+
+                Button("新建项目…") {
+                    presentation.projectDraft = .newProject
+                }
+                .disabled(workspace.snapshot == nil || workspace.loading)
+
+                Divider()
+
+                let currentSelection = selectedAssets
+                let currentIDs = Set(currentSelection.map(\.id))
+                let singleAsset = currentSelection.count == 1 ? currentSelection.first : nil
+                let allFavorited = !currentSelection.isEmpty && currentSelection.allSatisfy(\.favorite)
+
+                Button("重命名…") {
+                    if let asset = singleAsset { workspace.performFileAction(.rename, for: asset) }
+                }
+                .disabled(singleAsset == nil || workspace.loading)
+
+                Button("归类到项目…") {
+                    presentation.assignment = AssignmentDraft(assets: currentIDs, target: nil)
+                }
+                .disabled(currentIDs.isEmpty || workspace.loading)
+
+                Button(allFavorited ? "取消收藏" : "加入收藏") {
+                    workspace.edit([.favorite(!allFavorited)], ids: currentIDs)
+                }
+                .disabled(currentIDs.isEmpty || workspace.loading)
+
+                Menu("评分") {
+                    Button("清除评分") { workspace.edit([.rating(0)], ids: currentIDs) }
+                    Divider()
+                    ForEach(1...5, id: \.self) { score in
+                        Button("\(score) 星") { workspace.edit([.rating(score)], ids: currentIDs) }
+                    }
+                }
+                .disabled(currentIDs.isEmpty || workspace.loading)
+
+                Divider()
+
+                Button("版本历史…") {
+                    if let asset = singleAsset { presentation.versionHistoryAssetID = asset.id }
+                }
+                .disabled(singleAsset?.storageMode != "managed" || workspace.loading)
+
+                Button("同步当前范围到工程…") {
+                    workspace.syncProjectAssets(workspace.scope)
+                }
+                .disabled(!workspace.canSyncCurrentScope)
+
+                Divider()
+
+                Button("复制文件") {
+                    if let asset = singleAsset { workspace.performFileAction(.copyFile, for: asset) }
+                }
+                .disabled(singleAsset == nil || workspace.loading)
+
+                Button("复制路径") {
+                    if let asset = singleAsset { workspace.performFileAction(.copyPath, for: asset) }
+                }
+                .disabled(singleAsset == nil || workspace.loading)
+
+                Button("在 Finder 中显示") {
+                    if let asset = singleAsset { workspace.performFileAction(.reveal, for: asset) }
+                }
+                .disabled(singleAsset == nil || workspace.loading)
+
+                Button("导出所选素材…") {
+                    workspace.export(currentIDs, scope: workspace.scope)
+                }
+                .disabled(currentIDs.isEmpty || workspace.loading)
+
+                Divider()
+
+                Button("移到废纸篓…", role: .destructive) {
+                    workspace.delete(currentIDs)
+                }
+                .disabled(currentIDs.isEmpty || workspace.loading)
             }
         }
         Settings {
@@ -137,6 +288,14 @@ final class Workspace: ObservableObject {
         return snapshot?.assets.first { selection.contains($0.id) }
     }
     var canImport: Bool { !loading && acceptsImport(into: scope) }
+    var canSyncCurrentScope: Bool {
+        guard !loading, let snapshot, let projectID = scope.projectID,
+              snapshot.projects.contains(where: { $0.id == projectID && !$0.archived }) else { return false }
+        switch scope {
+        case .project, .category: return true
+        default: return false
+        }
+    }
 
     struct Feedback: Identifiable {
         let id = UUID()

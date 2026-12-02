@@ -57,9 +57,13 @@ struct AgentReviewSheet: View {
                 Spacer()
                 if let batch, batch.status == .proposed {
                     Button("拒绝") { review(batch, approve: false) }.disabled(loading)
-                    Button("审批应用…") { pending = batch }.disabled(loading)
+                    Button("审批应用…") { pending = batch }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(loading)
                 } else if let batch, batch.status == .applied {
-                    Button("审批撤销…") { pending = batch }.disabled(loading)
+                    Button("审批撤销…") { pending = batch }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(loading)
                 }
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }

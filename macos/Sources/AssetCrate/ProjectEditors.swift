@@ -71,7 +71,9 @@ struct ProjectEditor: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存", action: submit).keyboardShortcut(.defaultAction)
+                Button("保存", action: submit)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -203,6 +205,7 @@ struct ProjectAssignment: View {
                     dismiss()
                     save(assets, Array(placements.values))
                 }
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(assets.isEmpty || placements.isEmpty)
             }

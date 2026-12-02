@@ -27,10 +27,9 @@ enum AppearancePreference: String, CaseIterable, Identifiable {
 struct WorkspaceSettings: View {
     @ObservedObject var workspace: Workspace
     @Binding var appearance: AppearancePreference
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(AssetShortcut.orderKey) private var shortcutOrder = ""
-    @State private var page = Page.library
+    @AppStorage("lastSettingsTab") private var page = Page.general
     @GestureState private var shortcutDrag: ShortcutDrag?
     @State private var formatKind = AssetMediaKind.image
     @State private var draftExceptions: Set<String> = []
@@ -41,69 +40,64 @@ struct WorkspaceSettings: View {
     }) { AssetMediaKind(mimeType: $0.key) }
 
     private enum Page: String, CaseIterable, Identifiable {
+        case general = "通用"
         case library = "素材库"
-        case appearance = "外观"
         case shortcuts = "详情栏"
         case formats = "格式设置"
         case archive = "归档项目"
-        case about = "关于"
 
         var id: Self { self }
 
         var symbol: String {
             switch self {
+            case .general: return "gearshape"
             case .library: return "shippingbox"
-            case .appearance: return "circle.lefthalf.filled"
             case .shortcuts: return "sidebar.trailing"
             case .formats: return "slider.horizontal.3"
             case .archive: return "archivebox"
-            case .about: return "info.circle"
             }
         }
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            navigation
-            Divider()
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(page.rawValue)
-                        .font(.title2.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    if workspace.loading {
-                        ProgressView().controlSize(.small)
-                            .accessibilityLabel("正在处理素材库")
-                    }
-                }
-                .padding(.horizontal, 22)
-                .padding(.top, 20)
-                .padding(.bottom, 14)
+        TabView(selection: $page) {
+            generalTab
+                .tabItem { Label(Page.general.rawValue, systemImage: Page.general.symbol) }
+                .tag(Page.general)
 
-                if page == .formats {
-                    Picker("素材大类", selection: $formatKind) {
-                        ForEach(AssetMediaKind.allCases, id: \.self) { kind in
-                            Text(kind.label).tag(kind)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 14)
-                }
+            libraryTab
+                .tabItem { Label(Page.library.rawValue, systemImage: Page.library.symbol) }
+                .tag(Page.library)
 
-                ScrollView {
-                    pageContent
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 22)
-                        .padding(.bottom, 16)
-                }
-                .id(page)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            shortcutsTab
+                .tabItem { Label(Page.shortcuts.rawValue, systemImage: Page.shortcuts.symbol) }
+                .tag(Page.shortcuts)
+
+            formatsTab
+                .tabItem { Label(Page.formats.rawValue, systemImage: Page.formats.symbol) }
+                .tag(Page.formats)
+
+            archiveTab
+                .tabItem { Label(Page.archive.rawValue, systemImage: Page.archive.symbol) }
+                .tag(Page.archive)
         }
-        .frame(width: 720, height: 500)
+        .frame(width: 600, height: 480)
+        .overlay(alignment: .bottomTrailing) {
+            if workspace.loading {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("正在处理素材库…")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.regularMaterial, in: Capsule())
+                .padding(14)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("正在处理素材库")
+            }
+        }
         .alert("删除归档项目", isPresented: Binding(
             get: { projectToDelete != nil },
             set: { if !$0 { projectToDelete = nil } }
@@ -118,83 +112,112 @@ struct WorkspaceSettings: View {
         }
     }
 
-    private var navigation: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("设置")
-                .font(.headline)
-                .padding(.horizontal, 10)
-                .padding(.bottom, 8)
-            ForEach(Page.allCases) { item in
-                Button { page = item } label: {
-                    SidebarRowChrome(title: item.rawValue, symbol: item.symbol, count: nil,
-                                     selected: page == item, indent: 0, colorScheme: colorScheme)
+    // MARK: - 通用（外观 + 关于）
+
+    private var generalTab: some View {
+        let bundle = Bundle.main
+        let name = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "AssetCrate"
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let versionText = version.map { value in
+            if let build { return "版本 \(value)（构建号 \(build)）" }
+            return "版本 \(value)"
+        } ?? "开发构建"
+
+        return Form {
+            Section("外观") {
+                Picker("显示模式", selection: $appearance) {
+                    ForEach(AppearancePreference.allCases) { choice in
+                        Text(choice.title).tag(choice)
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(page == item ? .isSelected : [])
+                .pickerStyle(.segmented)
             }
-            Spacer(minLength: 0)
+
+            Section("关于") {
+                HStack(spacing: 14) {
+                    if let icon = NSApp.applicationIconImage {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 52, height: 52)
+                            .accessibilityHidden(true)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(name).font(.headline)
+                        Text(versionText)
+                            .font(DesignTokens.Typography.callout)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        Text("面向开发者的本机 macOS 素材管理与工程交付工作台")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 4)
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 22)
-        .frame(width: 166)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(.regularMaterial)
+        .formStyle(.grouped)
     }
 
+    // MARK: - 素材库
+
     @ViewBuilder
-    private var pageContent: some View {
-        switch page {
-        case .appearance:
-            GroupBox {
-                HStack {
-                    Text("显示模式")
-                    Spacer(minLength: 12)
-                    Picker("显示模式", selection: $appearance) {
-                        ForEach(AppearancePreference.allCases) { choice in
-                            Text(choice.title).tag(choice)
+    private var libraryTab: some View {
+        if let library = workspace.snapshot {
+            let legacyCount = library.assets.filter { $0.storageMode == "legacy_external" }.count
+            Form {
+                Section("存储位置") {
+                    libraryPath("索引", path: library.indexURL.path)
+                    libraryPath("托管库", path: library.vaultURL.path)
+                    LabeledContent("旧外链", value: "\(legacyCount) 项")
+                    HStack(spacing: 10) {
+                        Button("搬迁托管库…", action: workspace.relocateVault)
+                        Button("迁入旧外链", action: workspace.migrateLegacyAssets)
+                            .disabled(legacyCount == 0)
+                        if library.hasPendingVaultMove {
+                            Button("重试搬迁恢复", action: workspace.finishVaultMove)
                         }
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 248)
+                    .disabled(workspace.loading)
                 }
-                .padding(8)
+
+                LibraryVersionStorageSection(index: library.indexURL, loading: workspace.loading)
             }
-        case .library:
-            if let library = workspace.snapshot {
-                libraryPage(library)
-            } else {
-                Text("未打开素材库").foregroundStyle(.secondary)
-            }
-        case .shortcuts:
-            shortcutSettings
-        case .formats:
-            formatPage(for: formatKind)
-        case .archive:
-            if let library = workspace.snapshot {
-                archivePage(library)
-            } else {
-                Text("未打开素材库").foregroundStyle(.secondary)
-            }
-        case .about:
-            aboutPage
+            .formStyle(.grouped)
+        } else {
+            ContentUnavailableView("未打开素材库", systemImage: "shippingbox",
+                                   description: Text("请先在主窗口打开或新建一个素材库索引。"))
         }
     }
+
+    private func libraryPath(_ title: String, path: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+            Text(path)
+                .font(DesignTokens.Typography.callout)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - 详情栏快捷按钮排序
 
     private struct ShortcutDrag {
         let shortcut: AssetShortcut
         let offset: CGFloat
     }
 
-    private static let shortcutRowHeight: CGFloat = 38
+    private static let shortcutRowHeight: CGFloat = 36
 
-    private var shortcutSettings: some View {
+    private var shortcutsTab: some View {
         let shortcuts = AssetShortcut.ordered(from: shortcutOrder)
         let displayed = shortcutDrag.map { reorderedShortcuts(shortcuts, moving: $0.shortcut, distance: $0.offset) } ?? shortcuts
-        return VStack(alignment: .leading, spacing: 12) {
-            Text("按住按钮名称并拖动。前 \(AssetShortcut.visibleCount) 个可用按钮常显，其余通过「更多」展开。")
-                .foregroundStyle(.secondary)
-            GroupBox {
+        return Form {
+            Section {
                 VStack(spacing: 0) {
                     ForEach(Array(shortcuts.enumerated()), id: \.element) { index, shortcut in
                         let dragging = shortcutDrag?.shortcut == shortcut
@@ -206,12 +229,20 @@ struct WorkspaceSettings: View {
                             .zIndex(dragging ? 1 : 0)
                     }
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
+            } header: {
+                Text("按钮顺序")
+            } footer: {
+                HStack {
+                    Text("按住按钮名称并拖动。前 \(AssetShortcut.visibleCount) 个可用按钮常显，其余通过「更多」展开。")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("恢复默认顺序") { shortcutOrder = "" }
+                        .disabled(shortcuts == AssetShortcut.allCases || shortcutDrag != nil)
+                }
+                .padding(.top, 4)
             }
-            Button("恢复默认顺序") { shortcutOrder = "" }
-                .disabled(shortcuts == AssetShortcut.allCases || shortcutDrag != nil)
         }
+        .formStyle(.grouped)
     }
 
     private func shortcutRow(_ shortcut: AssetShortcut, index: Int, count: Int, dragging: Bool) -> some View {
@@ -222,13 +253,16 @@ struct WorkspaceSettings: View {
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
         }
-        .padding(.horizontal, 9)
+        .padding(.horizontal, 8)
         .frame(height: Self.shortcutRowHeight)
         .background {
             if dragging {
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: DesignTokens.Metrics.compactCornerRadius, style: .continuous)
                     .fill(.regularMaterial)
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor.opacity(0.55)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DesignTokens.Metrics.compactCornerRadius, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.55))
+                    )
                     .shadow(color: .black.opacity(0.16), radius: 5, y: 2)
             }
         }
@@ -287,75 +321,53 @@ struct WorkspaceSettings: View {
         shortcutOrder = reordered.map(\.rawValue).joined(separator: ",")
     }
 
-    private var aboutPage: some View {
-        let bundle = Bundle.main
-        let name = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "AssetCrate"
-        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        let versionText = version.map { value in
-            if let build { return "版本 \(value)（构建号 \(build)）" }
-            return "版本 \(value)"
-        } ?? "开发构建"
+    // MARK: - 格式设置
 
-        return GroupBox {
-            HStack(spacing: 14) {
-                if let icon = NSApp.applicationIconImage {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 56, height: 56)
-                        .accessibilityHidden(true)
-                }
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(name).font(.headline)
-                    Text(versionText)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(8)
-        }
-    }
-
-    @ViewBuilder
-    private func formatPage(for kind: AssetMediaKind) -> some View {
-        if let formats = Self.formatsByKind[kind] {
-            let exceptions = formats.filter { format in
-                draftExceptions.contains(format.key) || AssetOpenAction.allCases.contains {
-                    workspace.openingPreference(for: format.key, action: $0) != nil
+    private var formatsTab: some View {
+        VStack(spacing: 0) {
+            Picker("素材大类", selection: $formatKind) {
+                ForEach(AssetMediaKind.allCases, id: \.self) { kind in
+                    Text(kind.label).tag(kind)
                 }
             }
-            let exceptionMimes = Set(exceptions.map(\.key))
-            let availableFormats = formats.filter { !exceptionMimes.contains($0.key) }
-            VStack(alignment: .leading, spacing: 12) {
-                GroupBox("大类默认") {
-                    VStack(alignment: .leading, spacing: 10) {
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 6)
+
+            if let formats = Self.formatsByKind[formatKind] {
+                let exceptions = formats.filter { format in
+                    draftExceptions.contains(format.key) || AssetOpenAction.allCases.contains {
+                        workspace.openingPreference(for: format.key, action: $0) != nil
+                    }
+                }
+                let exceptionMimes = Set(exceptions.map(\.key))
+                let availableFormats = formats.filter { !exceptionMimes.contains($0.key) }
+
+                Form {
+                    Section("大类默认") {
                         ForEach(AssetOpenAction.allCases, id: \.self) { action in
                             openingPicker(action, automaticTitle: categoryDefaultTitle(for: formats.map(\.key), action: action),
-                                          choices: AssetPreviewStrategy.choices(for: kind),
+                                          choices: AssetPreviewStrategy.choices(for: formatKind),
                                           selection: Binding(
-                                            get: { workspace.categoryOpeningPreference(for: kind, action: action) },
-                                            set: { workspace.setCategoryOpeningPreference($0, for: kind, action: action) }
+                                            get: { workspace.categoryOpeningPreference(for: formatKind, action: action) },
+                                            set: { workspace.setCategoryOpeningPreference($0, for: formatKind, action: action) }
                                           ))
                                 .accessibilityIdentifier("AssetCrate.Opening.Category.\(action.rawValue)")
                         }
                     }
-                    .padding(8)
-                }
 
-                GroupBox("格式例外") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(exceptions, id: \.key) { format in
-                            exceptionOptions(for: format, in: kind)
-                            Divider()
+                    Section {
+                        if exceptions.isEmpty {
+                            Text("本类格式都沿用大类默认。")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(exceptions, id: \.key) { format in
+                                exceptionOptions(for: format, in: formatKind)
+                            }
                         }
                         HStack {
-                            if exceptions.isEmpty {
-                                Text("本类格式都沿用大类默认。")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                            }
                             Spacer()
                             Menu {
                                 ForEach(availableFormats, id: \.key) { format in
@@ -364,28 +376,34 @@ struct WorkspaceSettings: View {
                             } label: {
                                 Label("添加格式例外…", systemImage: "plus")
                             }
+                            .fixedSize()
                             .disabled(availableFormats.isEmpty)
                         }
+                    } header: {
+                        Text("格式例外")
+                    } footer: {
+                        Text("点击详情缩略图沿用双击设置。按 ⌘↩ 可直接交给默认应用。")
+                            .foregroundStyle(.secondary)
                     }
-                    .padding(8)
                 }
-                Text("点击详情缩略图沿用双击设置。按 ⌘↩ 可直接交给默认应用。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .formStyle(.grouped)
             }
         }
     }
 
     private func exceptionOptions(for format: (key: String, value: String), in kind: AssetMediaKind) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(format.value).font(.body.weight(.medium))
+                Text(format.value).font(DesignTokens.Typography.bodyMedium)
                 Spacer()
                 Button {
                     draftExceptions.remove(format.key)
                     workspace.removeOpeningExceptions(for: format.key)
                 } label: {
-                    Image(systemName: "minus.circle").foregroundStyle(.secondary)
+                    Image(systemName: "minus.circle")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .help("移除格式例外")
@@ -403,6 +421,7 @@ struct WorkspaceSettings: View {
                     .accessibilityIdentifier("AssetCrate.Opening.Exception.\(format.key).\(action.rawValue)")
             }
         }
+        .padding(.vertical, 4)
     }
 
     private func categoryDefaultTitle(for mimes: [String], action: AssetOpenAction) -> String {
@@ -431,82 +450,51 @@ struct WorkspaceSettings: View {
         }
     }
 
-    private func libraryPage(_ library: LibrarySnapshot) -> some View {
-        let legacyCount = library.assets.filter { $0.storageMode == "legacy_external" }.count
-        return VStack(alignment: .leading, spacing: 12) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    libraryPath("索引", path: library.indexURL.path)
-                    Divider()
-                    libraryPath("托管库", path: library.vaultURL.path)
-                    Divider()
-                    LabeledContent("旧外链", value: "\(legacyCount) 项")
-                    HStack {
-                        Button("搬迁托管库…", action: workspace.relocateVault)
-                        Button("迁入旧外链", action: workspace.migrateLegacyAssets)
-                            .disabled(legacyCount == 0)
-                        if library.hasPendingVaultMove {
-                            Button("重试搬迁恢复", action: workspace.finishVaultMove)
+    // MARK: - 归档项目
+
+    @ViewBuilder
+    private var archiveTab: some View {
+        if let library = workspace.snapshot {
+            let projects = library.projects.filter(\.archived)
+            let projectsWithContents = Set(library.categories.map(\.projectID)).union(library.memberships.map(\.projectID))
+            if projects.isEmpty {
+                ContentUnavailableView("暂无归档项目", systemImage: "archivebox",
+                                       description: Text("从侧栏右键菜单归档的项目会显示在这里，可随时恢复或彻底删除。"))
+            } else {
+                Form {
+                    Section("已归档项目（\(projects.count)）") {
+                        ForEach(projects) { project in
+                            let hasContents = projectsWithContents.contains(project.id)
+                            HStack {
+                                Text(project.name).lineLimit(1)
+                                Spacer()
+                                Button("恢复") {
+                                    workspace.change(.archive(project: project.id, archived: false), fromSettings: true)
+                                }
+                                .accessibilityLabel("恢复归档项目 \(project.name)")
+                                Button(hasContents ? "删除…" : "删除", role: .destructive) {
+                                    if hasContents {
+                                        projectToDelete = (project, library.indexURL)
+                                    } else {
+                                        workspace.deleteArchivedProject(project, onlyIfEmpty: true)
+                                    }
+                                }
+                                .accessibilityLabel("删除归档项目 \(project.name)")
+                            }
                         }
                     }
                     .disabled(workspace.loading)
                 }
-                .padding(8)
+                .formStyle(.grouped)
             }
-            LibraryVersionStorageCard(index: library.indexURL, loading: workspace.loading)
-        }
-    }
-
-    private func libraryPath(_ title: String, path: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-            Text(path)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder
-    private func archivePage(_ library: LibrarySnapshot) -> some View {
-        let projects = library.projects.filter(\.archived)
-        let projectsWithContents = Set(library.categories.map(\.projectID)).union(library.memberships.map(\.projectID))
-        if projects.isEmpty {
-            Text("暂无归档项目").foregroundStyle(.secondary)
         } else {
-            LazyVStack(alignment: .leading, spacing: 10) {
-                ForEach(projects) { project in
-                    let hasContents = projectsWithContents.contains(project.id)
-                    GroupBox {
-                        HStack {
-                            Text(project.name).lineLimit(1)
-                            Spacer()
-                            Button("恢复") {
-                                workspace.change(.archive(project: project.id, archived: false), fromSettings: true)
-                            }
-                            .accessibilityLabel("恢复归档项目 \(project.name)")
-                            Button(hasContents ? "删除…" : "删除", role: .destructive) {
-                                if hasContents {
-                                    projectToDelete = (project, library.indexURL)
-                                } else {
-                                    workspace.deleteArchivedProject(project, onlyIfEmpty: true)
-                                }
-                            }
-                            .accessibilityLabel("删除归档项目 \(project.name)")
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                    }
-                }
-            }
-            .disabled(workspace.loading)
+            ContentUnavailableView("未打开素材库", systemImage: "archivebox",
+                                   description: Text("请先在主窗口打开或新建一个素材库索引。"))
         }
     }
 }
 
-private struct LibraryVersionStorageCard: View {
+private struct LibraryVersionStorageSection: View {
     let index: URL
     let loading: Bool
 
@@ -522,30 +510,28 @@ private struct LibraryVersionStorageCard: View {
     }
 
     var body: some View {
-        GroupBox("版本历史空间") {
-            VStack(alignment: .leading, spacing: 10) {
-                if let errorMessage {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                } else if let summary {
-                    LabeledContent("已建版本素材", value: "\(summary.versionedAssets) 项（共 \(summary.totalVersions) 条版本记录）")
-                    LabeledContent("去重快照总占用",
-                                   value: ByteCountFormatter.string(fromByteCount: summary.totalBytes, countStyle: .file))
-                    LabeledContent("历史版本可回收",
-                                   value: ByteCountFormatter.string(fromByteCount: summary.reclaimableBytes, countStyle: .file))
-                    HStack {
-                        Button("清理历史版本…") { showCleanup = true }
-                            .disabled(loading || summary.historyVersions == 0)
-                        Spacer()
-                    }
-                } else {
-                    ProgressView("正在统计版本历史空间…")
+        Section("版本历史空间") {
+            if let errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle")
+                    .font(DesignTokens.Typography.callout)
+                    .foregroundStyle(.orange)
+            } else if let summary {
+                LabeledContent("已建版本素材", value: "\(summary.versionedAssets) 项（共 \(summary.totalVersions) 条版本记录）")
+                    .monospacedDigit()
+                LabeledContent("去重快照总占用",
+                               value: ByteCountFormatter.string(fromByteCount: summary.totalBytes, countStyle: .file))
+                    .monospacedDigit()
+                LabeledContent("历史版本可回收",
+                               value: ByteCountFormatter.string(fromByteCount: summary.reclaimableBytes, countStyle: .file))
+                    .monospacedDigit()
+                HStack {
+                    Button("清理历史版本…") { showCleanup = true }
+                        .disabled(loading || summary.historyVersions == 0)
+                    Spacer()
                 }
+            } else {
+                ProgressView("正在统计版本历史空间…")
             }
-            .font(.callout.monospacedDigit())
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
         }
         .task(id: LoadKey(index: index, loading: loading, reloadToken: reloadToken)) {
             guard !loading else { return }

@@ -4,40 +4,27 @@ import SwiftUI
 
 struct WorkspaceView: View {
     static let panelAnimationDuration = 0.24
-    private static let windowDragPadding: CGFloat = 16
     @ObservedObject var workspace: Workspace
+    @ObservedObject var presentation: WorkspacePresentation
     @Environment(\.openSettings) private var openSettings
-    @State private var mode: GridMode = .grid
-    @State private var zoom: CGFloat = 210
     @State private var preview: PreviewRequest?
     @State private var versionHistory: VersionHistoryRequest?
     @State private var opening: Task<Void, Never>?
     @State private var scopeNavigation: Task<Void, Never>?
     @State private var canvasSize = CGSize.zero
-    @State private var projectDraft: ProjectDraft?
     @State private var projectDeletion: ProjectDeletion?
-    @State private var smartViewDraft: SmartViewDraft?
     @State private var smartViewToDelete: SmartView?
-    @State private var showsSyntaxHelp = false
     @State private var syncDirectoryRevision = 0
     @State private var assetToLocate: String?
-    @State private var assignment: AssignmentDraft?
-    @State private var showsSidebar = true
-    @State private var showsInspector = true
     @State private var showsLibraryActions = false
-    @State private var showsLayoutPopover = false
-    @State private var format: String?
-    @State private var mediaKind: AssetMediaKind?
-    @State private var tag: String?
-    @State private var rating = 0
-    @State private var favoritesOnly = false
-    @State private var sorting = AssetSort.recent
+    @State private var inspectorWidth: CGFloat = 286
     @State private var fileDropTarget = false
     @State private var expandedProjects: Set<String> = []
     @State private var expandedCategories: Set<String> = []
-    @FocusState private var searching: Bool
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private struct PreviewRequest: Identifiable {
         let asset: LibraryAsset
@@ -58,53 +45,48 @@ struct WorkspaceView: View {
         let change: ProjectChange
     }
 
-    private var sidebarFill: Color {
-        colorScheme == .dark ? Color(red: 0.10, green: 0.105, blue: 0.12) : Color(red: 0.968, green: 0.969, blue: 0.975)
-    }
-
-    private var canvasFill: Color {
-        colorScheme == .dark ? Color(red: 0.075, green: 0.08, blue: 0.09) : Color.white
-    }
-
     private var pillFill: Color {
-        colorScheme == .dark ? Color.white.opacity(0.06) : Color.white
+        DesignTokens.surfaceFill(colorScheme: colorScheme, contrast: contrast)
     }
 
     private var subtleBorder: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08)
+        DesignTokens.borderStroke(colorScheme: colorScheme, contrast: contrast)
     }
 
     var body: some View {
         let assets = assets(in: workspace.scope)
-        WorkspaceSplitContainer(
-            showsSidebar: $showsSidebar,
-            showsInspector: $showsInspector,
-            reduceMotion: reduceMotion,
-            quickLook: workspace.quickLook,
-            sidebar: {
-                sidebar
-                    .padding(.top, Self.windowDragPadding)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(sidebarFill)
-            },
-            content: {
-                canvas(assets)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(canvasFill)
-            },
-            inspector: {
-                inspectorColumn(assets)
-                    .padding(.top, Self.windowDragPadding)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(sidebarFill)
+        let scopedTotal = workspace.matchingAssets.count
+        NavigationSplitView(columnVisibility: $presentation.columnVisibility) {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 190, ideal: 224, max: 320)
+                .toolbar {
+                    sidebarToolbarContent
+                }
+        } detail: {
+            DetailInspectorSplit(
+                showsInspector: $presentation.showsInspector,
+                reduceMotion: reduceMotion,
+                onInspectorWidthChange: { width in
+                    if abs(inspectorWidth - width) >= 1 {
+                        inspectorWidth = width
+                    }
+                },
+                content: { canvas(assets) },
+                inspector: {
+                    inspectorColumn(assets)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .underPageBackgroundColor))
+                }
+            )
+            .navigationTitle("")
+            .toolbar {
+                workspaceToolbarContent(resultCount: assets.count, scopedTotal: scopedTotal)
             }
-        )
-        .ignoresSafeArea(.all, edges: .top)
-        .overlay(alignment: .top) {
-            WindowDragRegion()
-                .frame(maxWidth: .infinity)
-                .frame(height: Self.windowDragPadding)
-                .accessibilityHidden(true)
+        }
+        .onChange(of: presentation.versionHistoryAssetID) { _, assetID in
+            guard let assetID, let index = workspace.snapshot?.indexURL else { return }
+            versionHistory = VersionHistoryRequest(id: assetID, index: index)
+            presentation.versionHistoryAssetID = nil
         }
         .onChange(of: workspace.scope) {
             if let assetToLocate, workspace.scope == .all {
@@ -135,7 +117,7 @@ struct WorkspaceView: View {
         .sheet(item: $versionHistory, onDismiss: { workspace.versionHistoryFeedback = nil }) { request in
             AssetVersionHistorySheet(assetID: request.id, index: request.index, workspace: workspace)
         }
-        .sheet(item: $projectDraft) { draft in
+        .sheet(item: $presentation.projectDraft) { draft in
             if let snapshot = workspace.snapshot {
                 ProjectEditor(draft: draft, snapshot: snapshot) { workspace.change($0, navigate: true) }
             }
@@ -166,14 +148,14 @@ struct WorkspaceView: View {
         .sheet(item: $workspace.projectSyncDraft, onDismiss: { syncDirectoryRevision += 1 }) { draft in
             ProjectSyncSheet(draft: draft)
         }
-        .sheet(item: $assignment) { draft in
+        .sheet(item: $presentation.assignment) { draft in
             if let snapshot = workspace.snapshot {
                 ProjectAssignment(draft: draft, snapshot: snapshot) { ids, targets in
                     workspace.change(.assign(assets: ids, to: targets))
                 }
             }
         }
-        .sheet(item: $smartViewDraft) { draft in
+        .sheet(item: $presentation.smartViewDraft) { draft in
             if let snapshot = workspace.snapshot {
                 let allTags = Array(Set(snapshot.assets.flatMap(\.tags))).sorted {
                     $0.localizedStandardCompare($1) == .orderedAscending
@@ -186,11 +168,7 @@ struct WorkspaceView: View {
                     workspace.saveSmartView(input)
                     if case .create = draft {
                         workspace.query = ""
-                        format = nil
-                        mediaKind = nil
-                        tag = nil
-                        rating = 0
-                        favoritesOnly = false
+                        presentation.clearFilters()
                     }
                 }
             }
@@ -212,13 +190,7 @@ struct WorkspaceView: View {
     }
 
     private func assets(in scope: LibraryScope) -> [LibraryAsset] {
-        let matching = workspace.snapshot?.matching(scope, query: workspace.query) ?? []
-        return sorting.order(matching.filter { asset in
-            (format == nil || asset.mimeType == format)
-                && (mediaKind == nil || asset.mediaKind == mediaKind)
-                && (tag == nil || asset.tags.contains(tag ?? ""))
-                && asset.rating >= rating && (!favoritesOnly || asset.favorite)
-        })
+        presentation.filteredAssets(in: scope, workspace: workspace)
     }
 
     private func selectScope(_ scope: LibraryScope) {
@@ -233,7 +205,7 @@ struct WorkspaceView: View {
             return
         }
         let target = assets(in: scope)
-        let count = AssetGridLayout.firstViewportItemCount(size: canvasSize, mode: mode, tileWidth: zoom, total: target.count)
+        let count = AssetGridLayout.firstViewportItemCount(size: canvasSize, mode: presentation.mode, tileWidth: presentation.zoom, total: target.count)
         let firstViewport = target.prefix(count)
         let loader = workspace.loader
         guard firstViewport.contains(where: {
@@ -247,10 +219,6 @@ struct WorkspaceView: View {
             guard !Task.isCancelled, workspace.scope == currentScope, workspace.loader === loader else { return }
             workspace.scope = scope
         }
-    }
-
-    private func togglePanel(_ visibility: Binding<Bool>) {
-        visibility.wrappedValue.toggle()
     }
 
     private func openAsset(_ asset: LibraryAsset, action: AssetOpenAction) {
@@ -283,11 +251,7 @@ struct WorkspaceView: View {
     private func locateAsset(_ id: String) {
         scopeNavigation?.cancel()
         workspace.query = ""
-        format = nil
-        mediaKind = nil
-        tag = nil
-        rating = 0
-        favoritesOnly = false
+        presentation.clearFilters()
         if workspace.scope == .all {
             workspace.selection = [id]
         } else {
@@ -296,7 +260,7 @@ struct WorkspaceView: View {
         }
     }
 
-    // MARK: - 左侧极简侧栏（参考 Sooty 风格）
+    // MARK: - 左侧导航侧栏
 
     private var sidebar: some View {
         let snapshot = workspace.snapshot
@@ -306,7 +270,7 @@ struct WorkspaceView: View {
         let favoriteCount = snapshot?.assets.filter(\.favorite).count ?? 0
 
         return VStack(spacing: 0) {
-            sidebarHeader(snapshot)
+            sidebarBrandHeader(snapshot)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
@@ -320,12 +284,12 @@ struct WorkspaceView: View {
                         let active = snapshot.projects.filter { !$0.archived }
                         projectSectionHeader
                         if active.isEmpty {
-                            Button { projectDraft = .newProject } label: {
+                            Button { presentation.projectDraft = .newProject } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: "plus.circle")
-                                        .font(.system(size: 12))
+                                        .font(DesignTokens.Typography.callout)
                                     Text("新建第一个项目")
-                                        .font(.system(size: 12.5))
+                                        .font(DesignTokens.Typography.body)
                                 }
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 10)
@@ -339,10 +303,14 @@ struct WorkspaceView: View {
                     }
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 4)
+                .padding(.top, 4)
+                .padding(.bottom, 12)
+                .background(DisableScrollAutoInsets())
             }
+            .contentMargins(.top, 0, for: .scrollContent)
 
             if workspace.loading {
+                Divider()
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
                     Text("正在处理…").font(.caption).foregroundStyle(.secondary)
@@ -352,97 +320,107 @@ struct WorkspaceView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
             }
-
-            Divider().overlay(subtleBorder)
-            Button {
-                openSettings()
-            } label: {
-                SidebarRowChrome(title: "设置", symbol: "gearshape", count: nil,
-                                 selected: false, indent: 0, colorScheme: colorScheme)
-            }
-            .buttonStyle(HoverButtonStyle(cornerRadius: 8))
-            .help("打开设置（⌘,）")
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
         }
     }
 
-    private func sidebarHeader(_ snapshot: LibrarySnapshot?) -> some View {
+    private func sidebarBrandHeader(_ snapshot: LibrarySnapshot?) -> some View {
         let name = snapshot?.projects.first { $0.id == workspace.scope.projectID }?.name ?? "AssetCrate"
-        let branding = HStack(spacing: 8) {
+        let headerLabel = HStack(spacing: 8) {
             Image(systemName: "shippingbox.fill")
-                .font(.system(size: 16.25))
-                .frame(width: 16)
+                .font(DesignTokens.Typography.brandTitle)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 18)
                 .accessibilityHidden(true)
             Text(name)
-                .font(.system(size: 16.25, weight: .semibold))
+                .font(DesignTokens.Typography.brandTitle)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(DesignTokens.Typography.compactIcon)
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
         }
-        .foregroundStyle(.primary)
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: 32)
-        .contentShape(Rectangle())
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-        return HStack(spacing: 8) {
-            if let snapshot {
-                Button { showsLibraryActions.toggle() } label: { branding }
-                    .buttonStyle(.plain)
-                    .help("素材库操作")
-                    .popover(isPresented: $showsLibraryActions, arrowEdge: .bottom) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            libraryAction("打开其他索引…", action: workspace.chooseIndex)
-                            libraryAction("新建素材库…", action: workspace.createIndex)
-                            Divider()
-                            libraryAction("在 Finder 中打开托管库") { NSWorkspace.shared.open(snapshot.vaultURL) }
-                            libraryAction("重新读取素材库", action: workspace.reload)
-                        }
-                        .padding(12)
-                        .frame(width: 210)
-                    }
-            } else {
-                branding
-            }
-            Spacer(minLength: 0)
-            chromeIconButton("sidebar.leading", help: "收起侧栏") {
-                togglePanel($showsSidebar)
-            }
+        return Button { showsLibraryActions.toggle() } label: {
+            headerLabel
         }
-        .padding(.leading, 20)
-        .padding(.trailing, 10)
-        .frame(height: 44)
+        .buttonStyle(HoverButtonStyle(cornerRadius: 8))
+        .help("素材库操作")
+        .accessibilityLabel("素材库操作，当前：\(name)")
+        .popover(isPresented: $showsLibraryActions, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 2) {
+                if let snapshot {
+                    let folderName = snapshot.indexURL.deletingLastPathComponent().lastPathComponent
+                    let displayFolder = ["AssetCrate", "dev-asset-vault", "Electron"].contains(folderName) ? "默认托管库" : folderName
+                    Text("当前库：\(displayFolder)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                    Divider().padding(.vertical, 4)
+                    libraryPopoverAction("打开其他索引…", action: workspace.chooseIndex)
+                    libraryPopoverAction("新建素材库…", action: workspace.createIndex)
+                    Divider().padding(.vertical, 4)
+                    libraryPopoverAction("在 Finder 中打开托管库") { NSWorkspace.shared.open(snapshot.vaultURL) }
+                    libraryPopoverAction("重新读取素材库", action: workspace.reload)
+                        .disabled(workspace.loading)
+                } else {
+                    libraryPopoverAction("打开素材库索引…", action: workspace.chooseIndex)
+                    libraryPopoverAction("新建素材库…", action: workspace.createIndex)
+                }
+                Divider().padding(.vertical, 4)
+                libraryPopoverAction("设置…") { openSettings() }
+            }
+            .padding(8)
+            .frame(width: 210)
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
     }
 
-    private func libraryAction(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(title) {
+    private func libraryPopoverAction(_ title: String, action: @escaping () -> Void) -> some View {
+        Button {
             showsLibraryActions = false
             DispatchQueue.main.async(execute: action)
+        } label: {
+            Text(title)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .buttonStyle(HoverButtonStyle(cornerRadius: 6))
     }
 
     private var projectSectionHeader: some View {
         HStack {
             Text("项目")
-                .font(.system(size: 11, weight: .medium))
+                .font(DesignTokens.Typography.sidebarSectionHeader)
                 .foregroundStyle(.tertiary)
             Spacer()
-            Button { projectDraft = .newProject } label: {
+            Button { presentation.projectDraft = .newProject } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(DesignTokens.Typography.subheadlineMedium)
                     .foregroundStyle(.secondary)
-                    .frame(width: 20, height: 20)
+                    .frame(width: DesignTokens.Metrics.sidebarHeaderButtonSize, height: DesignTokens.Metrics.sidebarHeaderButtonSize)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(HoverButtonStyle(cornerRadius: DesignTokens.Metrics.compactCornerRadius))
             .disabled(workspace.loading)
             .help("新建项目")
             .accessibilityLabel("新建项目")
         }
         .padding(.leading, 10)
-        .padding(.trailing, 3)
-        .padding(.top, 16)
-        .padding(.bottom, 4)
+        .padding(.trailing, 4)
+        .padding(.top, 14)
+        .padding(.bottom, 2)
     }
 
     private func sidebarRow(title: String, symbol: String, count: Int?, scope: LibraryScope) -> some View {
@@ -519,44 +497,46 @@ struct WorkspaceView: View {
         }
     }
 
-    // MARK: - 中栏画布 + 单层悬浮胶囊顶栏
+    // MARK: - 统一工具栏、筛选条与中栏画布
 
-    private var hasFilters: Bool {
-        format != nil || mediaKind != nil || tag != nil || rating > 0 || favoritesOnly
+    private var hasQueryOrFilters: Bool {
+        !workspace.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || presentation.hasFilters
     }
 
     private func smartViewsSection(_ snapshot: LibrarySnapshot) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Text("智能视图")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(DesignTokens.Typography.sidebarSectionHeader)
                     .foregroundStyle(.tertiary)
                 Spacer()
                 Button {
-                    smartViewDraft = .create(
+                    presentation.smartViewDraft = .create(
                         query: workspace.query,
-                        filter: SmartViewFilter(mediaKind: mediaKind, format: format, tag: tag,
-                                                minRating: rating, favoritesOnly: favoritesOnly)
+                        filter: presentation.currentFilterValue()
                     )
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(DesignTokens.Typography.subheadlineMedium)
                         .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 20)
+                        .frame(width: DesignTokens.Metrics.sidebarHeaderButtonSize, height: DesignTokens.Metrics.sidebarHeaderButtonSize)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(HoverButtonStyle(cornerRadius: 5))
+                .buttonStyle(HoverButtonStyle(cornerRadius: DesignTokens.Metrics.compactCornerRadius))
                 .help("新建智能视图")
+                .accessibilityLabel("新建智能视图")
                 .disabled(workspace.loading)
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 12)
+            .padding(.leading, 10)
+            .padding(.trailing, 4)
+            .padding(.top, 14)
             .padding(.bottom, 2)
 
             ForEach(snapshot.smartViews) { view in
                 let count = snapshot.matching(.smartView(view.id), query: "").count
                 sidebarRow(title: view.name, symbol: view.symbol, count: count, scope: .smartView(view.id))
                     .contextMenu {
-                        Button("编辑智能视图…") { smartViewDraft = .edit(view) }
+                        Button("编辑智能视图…") { presentation.smartViewDraft = .edit(view) }
                         Divider()
                         Button("删除智能视图…", role: .destructive) { smartViewToDelete = view }
                     }
@@ -565,7 +545,7 @@ struct WorkspaceView: View {
     }
 
     private var scopeTitle: String {
-        guard let snapshot = workspace.snapshot else { return "AssetCrate" }
+        guard let snapshot = workspace.snapshot else { return "打开素材库" }
         switch workspace.scope {
         case .all: return "全部素材"
         case .unassigned: return "未归类"
@@ -584,109 +564,242 @@ struct WorkspaceView: View {
         }
     }
 
-    private func searchControls(resultCount: Int, scopedTotal: Int) -> some View {
-        let outline = RoundedRectangle(cornerRadius: 17)
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Text(scopeTitle)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-                Text(resultCount == scopedTotal ? "\(resultCount)" : "\(resultCount)/\(scopedTotal)")
-                    .font(.system(size: 12, design: .rounded).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Rectangle().fill(subtleBorder).frame(width: 1, height: 14).padding(.horizontal, 2)
-                Button { searching = true } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 28)
+    @ToolbarContentBuilder
+    private var sidebarToolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .automatic) {
+            Menu {
+                importActions
+                if let target = placement(workspace.scope),
+                   workspace.snapshot?.projects.first(where: { $0.id == target.projectID })?.archived == false {
+                    Button("从素材库添加…") { presentation.assignment = AssignmentDraft(assets: nil, target: target) }
                 }
-                .buttonStyle(HoverButtonStyle())
-                .keyboardShortcut("k")
-                .accessibilityLabel("聚焦素材搜索")
-                TextField("搜索或输入语法（如 rating:>=4 -tag:draft）", text: $workspace.query)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
-                    .focused($searching)
-                    .padding(.horizontal, 4)
-                    .frame(minHeight: 28)
-                    .modifier(ControlFeedback())
-                if !workspace.query.isEmpty {
-                    Button { workspace.query = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 28)
-                    }
-                    .buttonStyle(HoverButtonStyle())
-                    .accessibilityLabel("清除搜索")
-                }
-                Button { showsSyntaxHelp.toggle() } label: {
-                    Image(systemName: "questionmark.circle")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 28)
-                }
-                .buttonStyle(HoverButtonStyle())
-                .help("搜索语法速查")
-                .accessibilityLabel("搜索语法速查")
-                .popover(isPresented: $showsSyntaxHelp, arrowEdge: .bottom) {
-                    SearchSyntaxHelpPopover { snippet in
-                        let trimmed = workspace.query.trimmingCharacters(in: .whitespacesAndNewlines)
-                        workspace.query = trimmed.isEmpty ? snippet : "\(trimmed) \(snippet)"
-                        showsSyntaxHelp = false
-                        searching = true
-                    }
-                }
-                if (!workspace.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasFilters),
-                   workspace.snapshot != nil {
-                    Button {
-                        smartViewDraft = .create(
-                            query: workspace.query,
-                            filter: SmartViewFilter(mediaKind: mediaKind, format: format, tag: tag,
-                                                    minRating: rating, favoritesOnly: favoritesOnly)
-                        )
-                    } label: {
-                        Image(systemName: "bookmark.badge.plus")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 26, height: 28)
-                    }
-                    .buttonStyle(HoverButtonStyle())
-                    .help("保存当前条件为智能视图")
-                    .accessibilityLabel("保存当前条件为智能视图")
-                    .disabled(workspace.loading)
-                }
-                Rectangle().fill(subtleBorder).frame(width: 1, height: 14)
-                filters
+                Divider()
+                Button("新建项目…") { presentation.projectDraft = .newProject }
+            } label: {
+                Label("添加", systemImage: "plus")
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 7)
-            .frame(height: 34)
+            .menuIndicator(.hidden)
+            .disabled(workspace.snapshot == nil || workspace.loading)
+            .help("导入素材或新建项目")
+        }
 
-            if hasFilters {
-                ChipLayout {
-                    if let mediaKind {
-                        filterChip("类型 \(mediaKind.label)") { self.mediaKind = nil }
-                    }
-                    if let format {
-                        filterChip("格式 \(AssetMedia.formatLabels[format] ?? format)") { self.format = nil }
-                    }
-                    if let tag {
-                        filterChip("标签 \(tag)") { self.tag = nil }
-                    }
-                    if rating > 0 { filterChip("至少 \(rating) 星") { rating = 0 } }
-                    if favoritesOnly { filterChip("仅收藏") { favoritesOnly = false } }
+        ToolbarItem(placement: .automatic) {
+            Spacer()
+        }
+
+        ToolbarItem(placement: .automatic) {
+            Button { openSettings() } label: {
+                Label("设置", systemImage: "gearshape")
+            }
+            .help("打开设置（⌘,）")
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func workspaceToolbarContent(resultCount: Int, scopedTotal: Int) -> some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            scopeSearchCapsule(resultCount: resultCount, scopedTotal: scopedTotal)
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 0) {
+                Menu {
+                    filterMenuItems
+                } label: {
+                    Image(systemName: presentation.hasFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
+                        .font(DesignTokens.Typography.body)
+                        .foregroundStyle(presentation.hasFilters ? Color.accentColor : Color.secondary)
+                        .frame(width: 34, height: 30)
+                        .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("筛选与排序")
+                .help("筛选与排序")
+
+                Rectangle()
+                    .fill(subtleBorder)
+                    .frame(width: 1, height: 14)
+
+                Button { presentation.showsLayoutPopover.toggle() } label: {
+                    Image(systemName: presentation.mode.symbol)
+                        .font(DesignTokens.Typography.body)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(HoverButtonStyle(cornerRadius: 12))
+                .accessibilityLabel("显示方式与缩略图大小")
+                .help("显示方式与缩略图大小")
+                .popover(isPresented: $presentation.showsLayoutPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Picker("显示方式", selection: $presentation.mode) {
+                            ForEach(GridMode.allCases) { item in
+                                Label(item.title, systemImage: item.symbol).tag(item)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        if presentation.mode == .grid {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("缩略图大小").font(.caption).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(Int(presentation.zoom)) pt").font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+                                }
+                                Slider(value: $presentation.zoom, in: WorkspacePresentation.minZoom...WorkspacePresentation.maxZoom)
+                                    .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .frame(width: 210)
+                }
+            }
+            .frame(height: 30)
+            .background(pillFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1).allowsHitTesting(false))
+            .padding(.trailing, presentation.showsInspector ? max(8, inspectorWidth - 24) : 4)
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                presentation.toggleInspector()
+            } label: {
+                Label(presentation.showsInspector ? "隐藏详情栏" : "显示详情栏", systemImage: "sidebar.trailing")
+            }
+            .help(presentation.showsInspector ? "隐藏详情栏（⌥⌘I）" : "显示详情栏（⌥⌘I）")
+        }
+    }
+
+    private func scopeSearchCapsule(resultCount: Int, scopedTotal: Int) -> some View {
+        let countText = resultCount == scopedTotal ? "\(resultCount)" : "\(resultCount)/\(scopedTotal)"
+        return HStack(spacing: 6) {
+            Text(scopeTitle)
+                .font(DesignTokens.Typography.bodySemibold)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            if workspace.snapshot != nil {
+                Text(countText)
+                    .font(DesignTokens.Typography.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Rectangle()
+                .fill(subtleBorder)
+                .frame(width: 1, height: 14)
+                .padding(.horizontal, 2)
+            Image(systemName: "magnifyingglass")
+                .font(DesignTokens.Typography.callout)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            ToolbarCapsuleSearchField(
+                text: $workspace.query,
+                focusRequestID: presentation.searchFocusID,
+                placeholder: "搜索素材或语法（如 rating:>=4）"
+            )
+            .frame(minWidth: 160, idealWidth: 220, maxWidth: 280)
+            .disabled(workspace.snapshot == nil)
+
+            if !workspace.query.isEmpty {
+                Button { workspace.query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(DesignTokens.Typography.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(HoverButtonStyle(cornerRadius: 11))
+                .accessibilityLabel("清除搜索")
+                .help("清除搜索")
+            }
+
+            Button { presentation.showsSyntaxHelp.toggle() } label: {
+                Image(systemName: "questionmark.circle")
+                    .font(DesignTokens.Typography.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HoverButtonStyle(cornerRadius: 12))
+            .disabled(workspace.snapshot == nil)
+            .accessibilityLabel("搜索语法速查")
+            .help("搜索语法速查")
+            .popover(isPresented: $presentation.showsSyntaxHelp, arrowEdge: .bottom) {
+                SearchSyntaxHelpPopover { snippet in
+                    let trimmed = workspace.query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    workspace.query = trimmed.isEmpty ? snippet : "\(trimmed) \(snippet)"
+                    presentation.showsSyntaxHelp = false
+                    presentation.focusSearch()
+                }
             }
         }
-        .frame(maxWidth: 500)
-        .background(pillFill, in: outline)
-        .overlay(outline.strokeBorder(searching ? Color.accentColor.opacity(0.65) : subtleBorder,
-                                      lineWidth: 1).allowsHitTesting(false))
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.04), radius: 4, y: 1)
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .frame(height: 30)
+        .background(pillFill, in: Capsule())
+        .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1).allowsHitTesting(false))
+    }
+
+    private var activeFilterBar: some View {
+        HStack(alignment: .center, spacing: 8) {
+            if presentation.hasFilters {
+                ChipLayout {
+                    if let mediaKind = presentation.mediaKind {
+                        filterChip("类型 \(mediaKind.label)") { presentation.mediaKind = nil }
+                    }
+                    if let format = presentation.format {
+                        filterChip("格式 \(AssetMedia.formatLabels[format] ?? format)") { presentation.format = nil }
+                    }
+                    if let tag = presentation.tag {
+                        filterChip("标签 \(tag)") { presentation.tag = nil }
+                    }
+                    if presentation.rating > 0 {
+                        filterChip("至少 \(presentation.rating) 星") { presentation.rating = 0 }
+                    }
+                    if presentation.favoritesOnly {
+                        filterChip("仅收藏") { presentation.favoritesOnly = false }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text("当前搜索：\(workspace.query.trimmingCharacters(in: .whitespacesAndNewlines))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+            }
+
+            if workspace.snapshot != nil {
+                Button {
+                    presentation.smartViewDraft = .create(
+                        query: workspace.query,
+                        filter: presentation.currentFilterValue()
+                    )
+                } label: {
+                    Label("保存为智能视图", systemImage: "bookmark.badge.plus")
+                        .font(.caption)
+                }
+                .controlSize(.small)
+                .disabled(workspace.loading)
+                .help("将当前搜索词与筛选条件保存为侧栏智能视图")
+            }
+
+            Button("清除全部") {
+                workspace.query = ""
+                presentation.clearFilters()
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .background(DesignTokens.filterBarBackground(reduceTransparency: reduceTransparency))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
     }
 
     private func filterChip(_ title: String, remove: @escaping () -> Void) -> some View {
@@ -694,14 +807,19 @@ struct WorkspaceView: View {
             HStack(spacing: 6) {
                 Text(title).lineLimit(1)
                 Image(systemName: "xmark")
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(DesignTokens.Typography.compactIcon)
                     .fixedSize()
             }
-            .font(.caption)
+            .font(DesignTokens.Typography.caption)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .foregroundStyle(Color.accentColor)
-            .background(Color.accentColor.opacity(0.12), in: Capsule())
+            .background(Color.accentColor.opacity(contrast == .increased ? 0.22 : 0.12), in: Capsule())
+            .overlay {
+                if contrast == .increased {
+                    Capsule().strokeBorder(Color.accentColor.opacity(0.6), lineWidth: 1)
+                }
+            }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -710,103 +828,35 @@ struct WorkspaceView: View {
     }
 
     private func canvas(_ assets: [LibraryAsset]) -> some View {
-        let scopedTotal = workspace.matchingAssets.count
-
-        return VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 10) {
-                if !showsSidebar {
-                    chromeIconButton("sidebar.leading", help: "展开侧栏") {
-                        togglePanel($showsSidebar)
+        ZStack(alignment: .topLeading) {
+            if let snapshot = workspace.snapshot {
+                AssetCollection(snapshot: snapshot, assets: assets, loader: workspace.loader,
+                                mode: presentation.mode, tileWidth: presentation.zoom, scope: workspace.scope,
+                                reduceMotion: reduceMotion, selection: $workspace.selection, onOpen: openAsset,
+                                onFileAction: { workspace.performFileAction($0, for: $1) },
+                                onDelete: { workspace.delete(selectedIDs(assets)) },
+                                onRating: { workspace.edit([.rating($0)], ids: selectedIDs(assets)) })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityHidden(assets.isEmpty)
+                    .overlay(alignment: .bottom) {
+                        let ids = selectedIDs(assets)
+                        if !presentation.showsInspector, ids.count > 1 { bulkActions(ids).padding(14) }
                     }
-                    .transition(.opacity)
-                }
-
-                searchControls(resultCount: assets.count, scopedTotal: scopedTotal)
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 0) {
-                    addMenu
-                    Rectangle()
-                        .fill(subtleBorder)
-                        .frame(width: 1, height: 14)
-                    Button { showsLayoutPopover.toggle() } label: {
-                        Image(systemName: mode.symbol)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 34, height: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(HoverButtonStyle(cornerRadius: 12))
-                    .help("显示方式与缩略图大小")
-                    .popover(isPresented: $showsLayoutPopover, arrowEdge: .bottom) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Picker("显示方式", selection: $mode) {
-                                ForEach(GridMode.allCases) { item in
-                                    Label(item.title, systemImage: item.symbol).tag(item)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            if mode == .grid {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack {
-                                        Text("缩略图大小").font(.caption).foregroundStyle(.secondary)
-                                        Spacer()
-                                        Text("\(Int(zoom)) pt").font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
-                                    }
-                                    Slider(value: $zoom, in: 120...320)
-                                        .controlSize(.small)
-                                }
-                            }
-                        }
-                        .padding(14)
-                        .frame(width: 210)
-                    }
-                }
-                .frame(height: 32)
-                .background(pillFill, in: Capsule())
-                .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1))
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.18 : 0.04), radius: 4, y: 1)
-                .padding(.top, 1)
-
-                if !showsInspector {
-                    chromeIconButton("sidebar.trailing", help: "显示详情栏") {
-                        togglePanel($showsInspector)
-                    }
-                    .transition(.opacity)
-                }
             }
-            .padding(.leading, showsSidebar ? 16 : 82)
-            .padding(.trailing, 16)
-            .padding(.top, Self.windowDragPadding)
-            .padding(.bottom, 8)
-            .animation(reduceMotion ? nil : .easeInOut(duration: Self.panelAnimationDuration), value: showsSidebar)
-            .animation(reduceMotion ? nil : .easeInOut(duration: Self.panelAnimationDuration), value: showsInspector)
-
-            ZStack(alignment: .topLeading) {
-                if let snapshot = workspace.snapshot {
-                    AssetCollection(snapshot: snapshot, assets: assets, loader: workspace.loader,
-                                    mode: mode, tileWidth: zoom, scope: workspace.scope,
-                                    reduceMotion: reduceMotion, selection: $workspace.selection, onOpen: openAsset,
-                                    onFileAction: { workspace.performFileAction($0, for: $1) },
-                                    onDelete: { workspace.delete(selectedIDs(assets)) },
-                                    onRating: { workspace.edit([.rating($0)], ids: selectedIDs(assets)) })
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityHidden(assets.isEmpty)
-                        .overlay(alignment: .bottom) {
-                            let ids = selectedIDs(assets)
-                            if ids.count > 1 { bulkActions(ids).padding(14) }
-                        }
-                }
-                if assets.isEmpty {
-                    canvasPlaceholder
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+            if assets.isEmpty {
+                canvasPlaceholder
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onGeometryChange(for: CGSize.self, of: { $0.size }) { canvasSize = $0 }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor), ignoresSafeAreaEdges: .top)
+        .background(WindowQuickLookAttachment(quickLook: workspace.quickLook))
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if hasQueryOrFilters {
+                activeFilterBar
+            }
+        }
+        .onGeometryChange(for: CGSize.self, of: { $0.size }) { canvasSize = $0 }
         .overlay {
             FileImportDrop(isTargeted: $fileDropTarget, allowed: workspace.canImport, receive: acceptFileDrop)
         }
@@ -836,31 +886,6 @@ struct WorkspaceView: View {
             .disabled(!workspace.canImport)
     }
 
-    private var addMenu: some View {
-        Menu {
-            importActions
-            if let target = placement(workspace.scope),
-               workspace.snapshot?.projects.first(where: { $0.id == target.projectID })?.archived == false {
-                Button("从素材库添加…") { assignment = AssignmentDraft(assets: nil, target: target) }
-            }
-            Divider()
-            Button("新建项目…") { projectDraft = .newProject }
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 34, height: 32)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .frame(width: 34, height: 32)
-        .modifier(ControlFeedback(cornerRadius: 12))
-        .disabled(workspace.snapshot == nil || workspace.loading)
-        .accessibilityLabel("添加")
-        .help("导入素材或新建项目")
-    }
-
     @ViewBuilder
     private var canvasPlaceholder: some View {
         if workspace.loading {
@@ -882,7 +907,7 @@ struct WorkspaceView: View {
             } actions: {
                 if let place = placement(workspace.scope),
                    workspace.snapshot?.projects.first(where: { $0.id == place.projectID })?.archived == false {
-                    Button("从素材库添加") { assignment = AssignmentDraft(assets: nil, target: place) }
+                    Button("从素材库添加") { presentation.assignment = AssignmentDraft(assets: nil, target: place) }
                 }
                 Menu("导入素材") { importActions }
                     .disabled(!workspace.canImport)
@@ -890,28 +915,28 @@ struct WorkspaceView: View {
         }
     }
 
-    // MARK: - 右侧全高详情栏（含空态概览卡片）
+    // MARK: - 右侧全高详情栏（支持单选、多选汇总与范围概览）
 
+    @ViewBuilder
     private func inspectorColumn(_ assets: [LibraryAsset]) -> some View {
-        let selected = assets.first { workspace.selection.contains($0.id) }
-        return VStack(spacing: 0) {
-            HStack {
-                Spacer()
-                chromeIconButton("sidebar.trailing", help: "隐藏详情栏") {
-                    togglePanel($showsInspector)
+        let selectedAssets = assets.filter { workspace.selection.contains($0.id) }
+        if let snapshot = workspace.snapshot, selectedAssets.count > 1 {
+            MultiAssetInspector(
+                snapshot: snapshot,
+                assets: selectedAssets,
+                loader: workspace.loader,
+                workspace: workspace,
+                onAssign: {
+                    presentation.assignment = AssignmentDraft(assets: Set(selectedAssets.map(\.id)), target: nil)
                 }
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 44)
-
-            if let snapshot = workspace.snapshot, let asset = selected {
-                AssetInspector(snapshot: snapshot, asset: asset, loader: workspace.loader, workspace: workspace,
-                               onPreview: { openAsset(asset, action: .open) },
-                               onVersionHistory: { versionHistory = VersionHistoryRequest(id: asset.id, index: snapshot.indexURL) })
-                    .id(asset.id)
-            } else {
-                scopeOverview(assets)
-            }
+            )
+        } else if let snapshot = workspace.snapshot, let asset = selectedAssets.first {
+            AssetInspector(snapshot: snapshot, asset: asset, loader: workspace.loader, workspace: workspace,
+                           onPreview: { openAsset(asset, action: .open) },
+                           onVersionHistory: { versionHistory = VersionHistoryRequest(id: asset.id, index: snapshot.indexURL) })
+                .id(asset.id)
+        } else {
+            scopeOverview(assets)
         }
     }
 
@@ -921,7 +946,7 @@ struct WorkspaceView: View {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(scopeTitle)
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(DesignTokens.Typography.inspectorTitle)
                     Text("\(assets.count) 项素材 · \(ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -941,7 +966,7 @@ struct WorkspaceView: View {
                             Text(summary).font(.caption).foregroundStyle(.secondary)
                         }
                         Button {
-                            smartViewDraft = .edit(view)
+                            presentation.smartViewDraft = .edit(view)
                         } label: {
                             Label("编辑智能视图…", systemImage: "slider.horizontal.3")
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -995,7 +1020,9 @@ struct WorkspaceView: View {
                     .padding(.top, 4)
             }
             .padding(16)
+            .background(DisableScrollAutoInsets())
         }
+        .contentMargins(.top, 0, for: .scrollContent)
     }
 
     private func smartViewFilterSummary(_ filter: SmartViewFilter) -> String {
@@ -1006,19 +1033,6 @@ struct WorkspaceView: View {
         if filter.minRating > 0 { parts.append("至少 \(filter.minRating) 星") }
         if filter.favoritesOnly { parts.append("仅收藏") }
         return parts.joined(separator: " · ")
-    }
-
-    private func chromeIconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 13.5, weight: .regular))
-                .foregroundStyle(.secondary)
-                .frame(width: 32, height: 32)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(HoverButtonStyle(cornerRadius: 8))
-        .help(help)
-        .accessibilityLabel(help)
     }
 
     private func receive(_ references: [AssetDragReference], into placement: ProjectPlacement) -> Bool {
@@ -1033,57 +1047,38 @@ struct WorkspaceView: View {
         workspace.selection.intersection(assets.lazy.map(\.id))
     }
 
-    private var filters: some View {
-        Menu {
-            Picker("素材类型", selection: $mediaKind) {
-                Text("全部").tag(AssetMediaKind?.none)
-                ForEach(AssetMediaKind.allCases, id: \.self) { kind in
-                    Text(kind.label).tag(Optional(kind))
-                }
+    @ViewBuilder
+    private var filterMenuItems: some View {
+        Picker("素材类型", selection: $presentation.mediaKind) {
+            Text("全部").tag(AssetMediaKind?.none)
+            ForEach(AssetMediaKind.allCases, id: \.self) { kind in
+                Text(kind.label).tag(Optional(kind))
             }
-            Picker("格式", selection: $format) {
-                Text("全部").tag(String?.none)
-                ForEach(Set(workspace.matchingAssets.map(\.mimeType)).sorted(), id: \.self) { mime in
-                    Text(AssetMedia.formatLabels[mime] ?? mime).tag(Optional(mime))
-                }
-            }
-            Picker("标签", selection: $tag) {
-                Text("全部").tag(String?.none)
-                ForEach(Set(workspace.matchingAssets.flatMap(\.tags)).sorted(), id: \.self) { tag in
-                    Text(tag).tag(Optional(tag))
-                }
-            }
-            Picker("最低评分", selection: $rating) {
-                Text("全部").tag(0)
-                ForEach(1...5, id: \.self) { rating in Text("\(rating) 星").tag(rating) }
-            }
-            Toggle("仅收藏", isOn: $favoritesOnly)
-            Picker("排序方式", selection: $sorting) {
-                ForEach(AssetSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            if hasFilters {
-                Divider()
-                Button("清除全部筛选") {
-                    format = nil
-                    mediaKind = nil
-                    tag = nil
-                    rating = 0
-                    favoritesOnly = false
-                }
-            }
-        } label: {
-            Image(systemName: hasFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
-                .font(.system(size: 12.5))
-                .foregroundStyle(hasFilters ? Color.accentColor : .secondary)
-                .frame(width: 30, height: 28)
-                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .modifier(ControlFeedback(cornerRadius: 9))
-        .accessibilityLabel("筛选与排序")
-        .help("筛选与排序")
+        Picker("格式", selection: $presentation.format) {
+            Text("全部").tag(String?.none)
+            ForEach(Set(workspace.matchingAssets.map(\.mimeType)).sorted(), id: \.self) { mime in
+                Text(AssetMedia.formatLabels[mime] ?? mime).tag(Optional(mime))
+            }
+        }
+        Picker("标签", selection: $presentation.tag) {
+            Text("全部").tag(String?.none)
+            ForEach(Set(workspace.matchingAssets.flatMap(\.tags)).sorted(), id: \.self) { tag in
+                Text(tag).tag(Optional(tag))
+            }
+        }
+        Picker("最低评分", selection: $presentation.rating) {
+            Text("全部").tag(0)
+            ForEach(1...5, id: \.self) { rating in Text("\(rating) 星").tag(rating) }
+        }
+        Toggle("仅收藏", isOn: $presentation.favoritesOnly)
+        Picker("排序方式", selection: $presentation.sorting) {
+            ForEach(AssetSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        if presentation.hasFilters {
+            Divider()
+            Button("清除全部筛选") { presentation.clearFilters() }
+        }
     }
 
     private func bulkActions(_ ids: Set<String>) -> some View {
@@ -1091,7 +1086,7 @@ struct WorkspaceView: View {
             Text("已选 \(ids.count) 项")
                 .font(.caption.weight(.semibold).monospacedDigit())
                 .padding(.horizontal, 4)
-            Button("归类") { assignment = AssignmentDraft(assets: ids, target: nil) }
+            Button("归类") { presentation.assignment = AssignmentDraft(assets: ids, target: nil) }
             Button("收藏") { workspace.edit([.favorite(true)], ids: ids) }
             if let project = workspace.scope.projectID,
                workspace.snapshot?.projects.first(where: { $0.id == project })?.archived == false {
@@ -1108,23 +1103,24 @@ struct WorkspaceView: View {
             }
             .buttonStyle(.borderless)
             .help("取消选择")
+            .accessibilityLabel("取消选择")
         }
         .controlSize(.small)
         .disabled(workspace.loading)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: Capsule())
+        .background(DesignTokens.floatingBarBackground(reduceTransparency: reduceTransparency), in: Capsule())
         .overlay(Capsule().strokeBorder(subtleBorder, lineWidth: 1))
-        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+        .shadow(color: .black.opacity(reduceTransparency ? 0.22 : 0.14), radius: 12, y: 4)
     }
 
     @ViewBuilder
     private func projectActions(_ project: LibraryProject, memberCount: Int, categoryCount: Int) -> some View {
-        Button("重命名项目") { projectDraft = .rename(project) }
+        Button("重命名项目") { presentation.projectDraft = .rename(project) }
         Button(project.archived ? "恢复项目" : "归档项目") {
             workspace.change(.archive(project: project.id, archived: !project.archived))
         }
-        if !project.archived { Button("新建分类") { projectDraft = .newCategory(project.id, nil) } }
+        if !project.archived { Button("新建分类") { presentation.projectDraft = .newCategory(project.id, nil) } }
         targetActions(.project(project.id), archived: project.archived)
         Divider()
         let hasContents = memberCount > 0 || categoryCount > 0
@@ -1138,8 +1134,8 @@ struct WorkspaceView: View {
     @ViewBuilder
     private func categoryActions(_ category: LibraryCategory, archived: Bool, hasContents: Bool) -> some View {
         if !archived {
-            Button("编辑分类") { projectDraft = .editCategory(category) }
-            Button("新建子分类") { projectDraft = .newCategory(category.projectID, category.id) }
+            Button("编辑分类") { presentation.projectDraft = .editCategory(category) }
+            Button("新建子分类") { presentation.projectDraft = .newCategory(category.projectID, category.id) }
         }
         targetActions(.category(category.projectID, category.id), archived: archived)
         if !archived {
@@ -1156,7 +1152,7 @@ struct WorkspaceView: View {
     @ViewBuilder
     private func targetActions(_ scope: LibraryScope, archived: Bool) -> some View {
         if !archived {
-            Button("从素材库添加…") { assignment = AssignmentDraft(assets: nil, target: placement(scope)) }
+            Button("从素材库添加…") { presentation.assignment = AssignmentDraft(assets: nil, target: placement(scope)) }
         }
         Button("导出…") { workspace.export(nil, scope: scope) }
         switch scope {
@@ -1232,7 +1228,7 @@ private struct ProjectSyncTargetsSection: View {
                                     Spacer(minLength: 4)
                                     if let manifest = target.manifest {
                                         Text(manifest.rawValue.uppercased())
-                                            .font(.system(size: 10, weight: .medium))
+                                            .font(DesignTokens.Typography.captionMedium)
                                             .foregroundStyle(.secondary)
                                     }
                                 }
@@ -1313,41 +1309,47 @@ struct SidebarRowChrome: View {
     let selected: Bool
     let indent: Int
     let colorScheme: ColorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var hovered = false
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: symbol)
-                .font(.system(size: 13))
+                .font(DesignTokens.Typography.body)
                 .foregroundStyle(selected ? Color.accentColor : Color.secondary)
                 .frame(width: 16)
             Text(title)
-                .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                .font(selected ? DesignTokens.Typography.bodySemibold : DesignTokens.Typography.body)
                 .foregroundStyle(.primary)
-                .opacity(selected ? 1 : 0.85)
+                .opacity(selected || contrast == .increased ? 1 : 0.88)
                 .lineLimit(1)
             Spacer(minLength: 4)
             if let count {
                 Text("\(count)")
-                    .font(.system(size: 11.5, design: .rounded).monospacedDigit())
+                    .font(DesignTokens.Typography.sidebarCount)
                     .foregroundStyle(selected ? .primary : .tertiary)
-                    .opacity(selected ? 0.75 : 1)
+                    .opacity(selected ? 0.78 : 1)
             }
         }
         .padding(.leading, CGFloat(indent) * 14 + 10)
         .padding(.trailing, 10)
-        .padding(.vertical, 6.5)
+        .padding(.vertical, 6)
         .background {
             if selected {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.11) : Color.white)
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 3, y: 1)
+                RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous)
+                    .fill(DesignTokens.sidebarSelectedFill(colorScheme: colorScheme, contrast: contrast))
+                    .overlay {
+                        if contrast == .increased {
+                            RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1)
+                        }
+                    }
             } else if hovered {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
+                RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous)
+                    .fill(DesignTokens.sidebarHoverFill(colorScheme: colorScheme, contrast: contrast))
             }
         }
-        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .contentShape(RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous))
         .onHover { hovered = $0 }
     }
 }
@@ -1381,26 +1383,6 @@ struct ChipLayout: Layout {
             position.x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
             return frame
-        }
-    }
-}
-
-private enum AssetSort: String, CaseIterable {
-    case recent = "最近导入"
-    case oldest = "最早导入"
-    case nameAscending = "文件名 A–Z"
-    case nameDescending = "文件名 Z–A"
-    case rating = "评分从高到低"
-    case size = "文件从大到小"
-
-    func order(_ assets: [LibraryAsset]) -> [LibraryAsset] {
-        switch self {
-        case .recent: return assets
-        case .oldest: return assets.sorted { $0.importedAt < $1.importedAt }
-        case .nameAscending: return assets.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        case .nameDescending: return assets.sorted { $0.name.localizedStandardCompare($1.name) == .orderedDescending }
-        case .rating: return assets.sorted { $0.rating > $1.rating }
-        case .size: return assets.sorted { $0.size > $1.size }
         }
     }
 }
@@ -1488,45 +1470,47 @@ private struct NavigationAssetTarget<Actions: View>: View {
     @State private var hovered = false
     @State private var targeted = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
-    private let rowHeight: CGFloat = 30
+    private let rowHeight = DesignTokens.Metrics.sidebarRowHeight
 
     var body: some View {
-        let disclosureInset = CGFloat(indent) * 14 + 4
+        let visualIndent = min(indent, 3)
+        let disclosureInset = CGFloat(visualIndent) * 14 + 2
         Button(action: onSelect) {
             HStack(spacing: 7) {
                 Image(systemName: symbol)
-                    .font(.system(size: 12.5))
+                    .font(DesignTokens.Typography.body)
                     .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                    .frame(width: 15)
+                    .frame(width: 16)
                 Text(title)
-                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                    .font(selected ? DesignTokens.Typography.bodySemibold : DesignTokens.Typography.body)
                     .foregroundStyle(.primary)
-                    .opacity(selected ? 1 : 0.85)
+                    .opacity(selected || contrast == .increased ? 1 : 0.88)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if !hovered, let count {
                     Text("\(count)")
-                        .font(.system(size: 11.5, design: .rounded).monospacedDigit())
+                        .font(DesignTokens.Typography.sidebarCount)
                         .foregroundStyle(selected ? .primary : .tertiary)
-                        .opacity(selected ? 0.75 : 1)
+                        .opacity(selected ? 0.78 : 1)
                 }
             }
-            .padding(.leading, disclosureInset + 18)
+            .padding(.leading, disclosureInset + DesignTokens.Metrics.sidebarDisclosureWidth)
             .padding(.trailing, hovered ? 32 : 8)
             .frame(maxWidth: .infinity)
             .frame(height: rowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(title)
         .overlay(alignment: .leading) {
             if let disclosure, let onToggleDisclosure {
                 Button(action: onToggleDisclosure) {
                     Image(systemName: disclosure ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(DesignTokens.Typography.compactIcon)
                         .foregroundStyle(.tertiary)
-                        .frame(width: 14, height: rowHeight)
-                        .padding(.trailing, 4)
+                        .frame(width: DesignTokens.Metrics.sidebarDisclosureWidth, height: rowHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1535,33 +1519,37 @@ private struct NavigationAssetTarget<Actions: View>: View {
             }
         }
         .overlay(alignment: .trailing) {
-            if hovered {
-                Menu(content: actions) {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 20, height: rowHeight)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel("\(title) 操作")
-                .padding(.trailing, 8)
+            Menu(content: actions) {
+                Image(systemName: "ellipsis")
+                    .font(DesignTokens.Typography.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: rowHeight)
+                    .contentShape(Rectangle())
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .opacity(hovered ? 1 : 0)
+            .accessibilityLabel("\(title) 操作")
+            .padding(.trailing, 8)
         }
         .background {
             if targeted {
-                RoundedRectangle(cornerRadius: 8)
+                RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous)
                     .fill(Color.accentColor.opacity(0.16))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous).strokeBorder(Color.accentColor, lineWidth: 1))
             } else if selected {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.11) : Color.white)
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 3, y: 1)
+                RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous)
+                    .fill(DesignTokens.sidebarSelectedFill(colorScheme: colorScheme, contrast: contrast))
+                    .overlay {
+                        if contrast == .increased {
+                            RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1)
+                        }
+                    }
             } else if hovered {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
+                RoundedRectangle(cornerRadius: DesignTokens.Metrics.controlCornerRadius, style: .continuous)
+                    .fill(DesignTokens.sidebarHoverFill(colorScheme: colorScheme, contrast: contrast))
             }
         }
         .contentShape(Rectangle())
@@ -1663,86 +1651,190 @@ private struct AssetAssignmentDrop: NSViewRepresentable {
     }
 }
 
-private struct WindowDragRegion: NSViewRepresentable {
-    func makeNSView(context: Context) -> DragView { DragView() }
-    func updateNSView(_ view: DragView, context: Context) {}
+private struct WindowQuickLookAttachment: NSViewRepresentable {
+    let quickLook: AssetQuickLook
 
-    final class DragView: NSView {
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    func makeNSView(context: Context) -> HostView {
+        let view = HostView()
+        view.quickLook = quickLook
+        return view
+    }
 
-        override func mouseDown(with event: NSEvent) {
-            guard let window, window.isMovable else {
-                super.mouseDown(with: event)
-                return
-            }
-            window.performDrag(with: event)
+    func updateNSView(_ view: HostView, context: Context) {
+        view.quickLook = quickLook
+        if let window = view.window {
+            quickLook.attach(to: window)
+        }
+    }
+
+    final class HostView: NSView {
+        var quickLook: AssetQuickLook?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            quickLook?.attach(to: window)
         }
     }
 }
 
-private struct WorkspaceSplitContainer<Sidebar: View, Content: View, Inspector: View>: NSViewControllerRepresentable {
-    @Binding var showsSidebar: Bool
+struct DisableScrollAutoInsets: NSViewRepresentable {
+    func makeNSView(context: Context) -> GuardView { GuardView() }
+    func updateNSView(_ view: GuardView, context: Context) { view.resetInsets() }
+
+    final class GuardView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            resetInsets()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            resetInsets()
+            DispatchQueue.main.async { [weak self] in self?.resetInsets() }
+        }
+
+        override func layout() {
+            super.layout()
+            resetInsets()
+        }
+
+        func resetInsets() {
+            guard let scrollView = enclosingScrollView else { return }
+            var changed = false
+            if scrollView.automaticallyAdjustsContentInsets {
+                scrollView.automaticallyAdjustsContentInsets = false
+                changed = true
+            }
+            let zero = NSEdgeInsetsZero
+            if scrollView.contentInsets.top != 0 || scrollView.contentInsets.bottom != 0
+                || scrollView.contentInsets.left != 0 || scrollView.contentInsets.right != 0 {
+                scrollView.contentInsets = zero
+                scrollView.scrollerInsets = zero
+                changed = true
+            }
+            if changed {
+                let clipView = scrollView.contentView
+                let constrained = clipView.constrainBoundsRect(clipView.bounds).origin
+                if clipView.bounds.origin != constrained {
+                    clipView.scroll(to: constrained)
+                    scrollView.reflectScrolledClipView(clipView)
+                }
+            }
+        }
+    }
+}
+
+private struct ToolbarCapsuleSearchField: NSViewRepresentable {
+    @Binding var text: String
+    let focusRequestID: Int
+    let placeholder: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 13)
+        field.textColor = .labelColor
+        field.placeholderString = placeholder
+        field.lineBreakMode = .byTruncatingTail
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.delegate = context.coordinator
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setAccessibilityLabel("搜索素材")
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != text {
+            field.stringValue = text
+        }
+        if field.placeholderString != placeholder {
+            field.placeholderString = placeholder
+        }
+        if context.coordinator.lastFocusRequestID != focusRequestID {
+            context.coordinator.lastFocusRequestID = focusRequestID
+            DispatchQueue.main.async {
+                field.window?.makeFirstResponder(field)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: ToolbarCapsuleSearchField
+        var lastFocusRequestID: Int
+
+        init(_ parent: ToolbarCapsuleSearchField) {
+            self.parent = parent
+            self.lastFocusRequestID = parent.focusRequestID
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            if parent.text != field.stringValue {
+                parent.text = field.stringValue
+            }
+        }
+    }
+}
+
+private struct DetailInspectorSplit<Content: View, Inspector: View>: NSViewControllerRepresentable {
     @Binding var showsInspector: Bool
     let reduceMotion: Bool
-    let quickLook: AssetQuickLook
-    @ViewBuilder let sidebar: () -> Sidebar
+    let onInspectorWidthChange: (CGFloat) -> Void
     @ViewBuilder let content: () -> Content
     @ViewBuilder let inspector: () -> Inspector
 
     func makeNSViewController(context: Context) -> Controller {
-        let controller = Controller(sidebar: sidebar(), content: content(), inspector: inspector(), quickLook: quickLook)
-        controller.onVisibilityChange = { sidebarVisible, inspectorVisible in
-            if showsSidebar != sidebarVisible { showsSidebar = sidebarVisible }
-            if showsInspector != inspectorVisible { showsInspector = inspectorVisible }
+        let controller = Controller(content: content(), inspector: inspector())
+        controller.onVisibilityChange = { visible in
+            if showsInspector != visible { showsInspector = visible }
         }
+        controller.onInspectorWidthChange = onInspectorWidthChange
         return controller
     }
 
     func updateNSViewController(_ controller: Controller, context: Context) {
-        controller.sidebarHost.rootView = sidebar()
         controller.contentHost.rootView = content()
         controller.inspectorHost.rootView = inspector()
-        controller.onVisibilityChange = { sidebarVisible, inspectorVisible in
-            if showsSidebar != sidebarVisible { showsSidebar = sidebarVisible }
-            if showsInspector != inspectorVisible { showsInspector = inspectorVisible }
+        controller.onVisibilityChange = { visible in
+            if showsInspector != visible { showsInspector = visible }
         }
-        controller.updateVisibility(sidebar: showsSidebar, inspector: showsInspector, animated: !reduceMotion)
+        controller.onInspectorWidthChange = onInspectorWidthChange
+        controller.updateVisibility(showsInspector, animated: !reduceMotion)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsViewController: Controller, context: Context) -> CGSize? {
         guard let width = proposal.width, let height = proposal.height, width.isFinite, height.isFinite else { return nil }
-        // A divider drag changes the pane widths, not the size proposed by the window.
         return CGSize(width: width, height: height)
     }
 
     final class Controller: NSSplitViewController {
-        let sidebarHost: NSHostingController<Sidebar>
         let contentHost: NSHostingController<Content>
         let inspectorHost: NSHostingController<Inspector>
-        let sidebarItem: NSSplitViewItem
         let contentItem: NSSplitViewItem
         let inspectorItem: NSSplitViewItem
-        let quickLook: AssetQuickLook
-        var onVisibilityChange: ((Bool, Bool) -> Void)?
-        private var didApplyInitialWidths = false
+        var onVisibilityChange: ((Bool) -> Void)?
+        var onInspectorWidthChange: ((CGFloat) -> Void)?
+        private var didApplyInitialWidth = false
         private var changingVisibility = false
-        private var requestedVisibility: (sidebar: Bool, inspector: Bool, animated: Bool)?
+        private var requestedVisibility: (visible: Bool, animated: Bool)?
 
-        init(sidebar: Sidebar, content: Content, inspector: Inspector, quickLook: AssetQuickLook) {
-            self.quickLook = quickLook
-            sidebarHost = NSHostingController(rootView: sidebar)
+        init(content: Content, inspector: Inspector) {
             contentHost = NSHostingController(rootView: content)
             inspectorHost = NSHostingController(rootView: inspector)
-            sidebarHost.sizingOptions = []
             contentHost.sizingOptions = []
             inspectorHost.sizingOptions = []
-
-            sidebarItem = NSSplitViewItem(viewController: sidebarHost)
-            sidebarItem.canCollapse = true
-            sidebarItem.minimumThickness = 190
-            sidebarItem.maximumThickness = 320
-            sidebarItem.holdingPriority = NSLayoutConstraint.Priority(260)
-            sidebarItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
 
             contentItem = NSSplitViewItem(viewController: contentHost)
             contentItem.canCollapse = false
@@ -1766,57 +1858,56 @@ private struct WorkspaceSplitContainer<Sidebar: View, Content: View, Inspector: 
             super.viewDidLoad()
             splitView.isVertical = true
             splitView.dividerStyle = .thin
-            addSplitViewItem(sidebarItem)
             addSplitViewItem(contentItem)
             addSplitViewItem(inspectorItem)
         }
 
-        override func viewDidAppear() {
-            super.viewDidAppear()
-            quickLook.attach(to: view.window)
-        }
-
-        override func viewDidDisappear() {
-            quickLook.attach(to: nil)
-            super.viewDidDisappear()
-        }
-
         override func viewDidLayout() {
             super.viewDidLayout()
-            guard !didApplyInitialWidths, splitView.bounds.width >= 600 else { return }
-            didApplyInitialWidths = true
-            let total = splitView.bounds.width
-            splitView.setPosition(224, ofDividerAt: 0)
-            splitView.setPosition(max(224 + 360, total - 286), ofDividerAt: 1)
+            if !didApplyInitialWidth, splitView.bounds.width >= 500 {
+                didApplyInitialWidth = true
+                let total = splitView.bounds.width
+                splitView.setPosition(max(360, total - 286), ofDividerAt: 0)
+            }
+            reportInspectorWidth()
         }
 
         override func splitViewDidResizeSubviews(_ notification: Notification) {
             super.splitViewDidResizeSubviews(notification)
-            guard didApplyInitialWidths, !changingVisibility else { return }
+            guard didApplyInitialWidth else { return }
+            reportInspectorWidth()
+            guard !changingVisibility else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, !changingVisibility else { return }
-                onVisibilityChange?(!sidebarItem.isCollapsed, !inspectorItem.isCollapsed)
+                onVisibilityChange?(!inspectorItem.isCollapsed)
             }
         }
 
-        func updateVisibility(sidebar: Bool, inspector: Bool, animated: Bool) {
-            requestedVisibility = (sidebar, inspector, animated)
+        private func reportInspectorWidth() {
+            let width = inspectorItem.isCollapsed ? 0 : inspectorHost.view.frame.width
+            guard width >= 0 else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.onInspectorWidthChange?(width)
+            }
+        }
+
+        func updateVisibility(_ visible: Bool, animated: Bool) {
+            requestedVisibility = (visible, animated)
             applyRequestedVisibility()
         }
 
         private func applyRequestedVisibility() {
             guard !changingVisibility, let visibility = requestedVisibility else { return }
             requestedVisibility = nil
-            let changes = [(sidebarItem, !visibility.sidebar), (inspectorItem, !visibility.inspector)]
-                .filter { $0.0.isCollapsed != $0.1 }
-            guard !changes.isEmpty else { return }
+            let collapsed = !visibility.visible
+            guard inspectorItem.isCollapsed != collapsed else { return }
             changingVisibility = true
-            if visibility.animated && didApplyInitialWidths {
+            if visibility.animated && didApplyInitialWidth {
                 NSAnimationContext.runAnimationGroup({ context in
                     context.duration = WorkspaceView.panelAnimationDuration
                     context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                     context.allowsImplicitAnimation = true
-                    for (item, collapsed) in changes { item.animator().isCollapsed = collapsed }
+                    inspectorItem.animator().isCollapsed = collapsed
                 }, completionHandler: { [weak self] in
                     Task { @MainActor in
                         guard let self else { return }
@@ -1825,7 +1916,7 @@ private struct WorkspaceSplitContainer<Sidebar: View, Content: View, Inspector: 
                     }
                 })
             } else {
-                for (item, collapsed) in changes { item.isCollapsed = collapsed }
+                inspectorItem.isCollapsed = collapsed
                 changingVisibility = false
             }
         }
