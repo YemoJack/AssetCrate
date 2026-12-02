@@ -4,10 +4,22 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum GridMode: String, CaseIterable, Identifiable {
-    case grid, list
+    case grid, masonry, list
     var id: Self { self }
-    var title: String { self == .grid ? "网格" : "列表" }
-    var symbol: String { self == .grid ? "square.grid.2x2" : "list.bullet" }
+    var title: String {
+        switch self {
+        case .grid: "网格"
+        case .masonry: "瀑布流"
+        case .list: "列表"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .grid: "square.grid.2x2"
+        case .masonry: "rectangle.3.offgrid"
+        case .list: "list.bullet"
+        }
+    }
 }
 
 struct AssetCollection: NSViewRepresentable {
@@ -81,6 +93,7 @@ struct AssetCollection: NSViewRepresentable {
             return item
         }
         private var assetsByID: [String: LibraryAsset] = [:]
+        private var cachedAspectRatios: [CGFloat] = []
         private var pendingSnapshots = 0
         private var applyingSelection = false
         private var loaded = false
@@ -101,7 +114,12 @@ struct AssetCollection: NSViewRepresentable {
             let editedInPlace = positionChanged && !firstLoad && !libraryChanged && previous.scope == next.scope &&
                 previous.snapshot.assets != next.snapshot.assets
             if positionChanged || viewChanged || previous.tileWidth != next.tileWidth { collection.clearHover() }
-            layout.configure(mode: next.mode, tileWidth: next.tileWidth, reduceMotion: next.reduceMotion)
+            if assetsChanged || (next.mode == .masonry && cachedAspectRatios.count != next.assets.count) {
+                cachedAspectRatios = next.mode == .masonry ? next.assets.map(AssetGridLayout.aspectRatio(for:)) : []
+            } else if next.mode != .masonry && !cachedAspectRatios.isEmpty {
+                cachedAspectRatios = []
+            }
+            layout.configure(mode: next.mode, tileWidth: next.tileWidth, aspectRatios: cachedAspectRatios, reduceMotion: next.reduceMotion)
             if positionChanged { layout.finishTransition() }
             if positionChanged && !editedInPlace { scroll.contentView.scroll(to: .zero) }
             input = next
@@ -647,18 +665,19 @@ private final class AssetItem: NSCollectionViewItem {
     private func relayout(_ mode: GridMode) {
         self.mode = mode
         NSLayoutConstraint.deactivate(layoutConstraints)
-        if mode == .grid {
+        if mode == .grid || mode == .masonry {
             listName.isHidden = true
             info.isHidden = true
+            let inset: CGFloat = mode == .masonry ? 0 : 6
             layoutConstraints = [
                 stage.topAnchor.constraint(equalTo: view.topAnchor),
                 stage.leadingAnchor.constraint(equalTo: view.leadingAnchor),
                 stage.trailingAnchor.constraint(equalTo: view.trailingAnchor),
                 stage.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-                picture.topAnchor.constraint(equalTo: stage.topAnchor, constant: 6),
-                picture.bottomAnchor.constraint(equalTo: stage.bottomAnchor, constant: -6),
-                picture.leadingAnchor.constraint(equalTo: stage.leadingAnchor, constant: 6),
-                picture.trailingAnchor.constraint(equalTo: stage.trailingAnchor, constant: -6),
+                picture.topAnchor.constraint(equalTo: stage.topAnchor, constant: inset),
+                picture.bottomAnchor.constraint(equalTo: stage.bottomAnchor, constant: -inset),
+                picture.leadingAnchor.constraint(equalTo: stage.leadingAnchor, constant: inset),
+                picture.trailingAnchor.constraint(equalTo: stage.trailingAnchor, constant: -inset),
             ]
         } else {
             listName.isHidden = false

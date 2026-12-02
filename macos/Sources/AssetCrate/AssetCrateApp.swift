@@ -97,20 +97,22 @@ struct AssetCrateApp: App {
 
                 Button("网格视图") { presentation.mode = .grid }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("列表视图") { presentation.mode = .list }
+                Button("瀑布流视图") { presentation.mode = .masonry }
                     .keyboardShortcut("2", modifiers: .command)
+                Button("列表视图") { presentation.mode = .list }
+                    .keyboardShortcut("3", modifiers: .command)
 
                 Divider()
 
                 Button("放大缩略图") { presentation.stepZoom(by: 30) }
                     .keyboardShortcut("+", modifiers: .command)
-                    .disabled(presentation.mode != .grid || presentation.zoom >= WorkspacePresentation.maxZoom)
+                    .disabled(presentation.mode == .list || presentation.zoom >= WorkspacePresentation.maxZoom)
                 Button("缩小缩略图") { presentation.stepZoom(by: -30) }
                     .keyboardShortcut("-", modifiers: .command)
-                    .disabled(presentation.mode != .grid || presentation.zoom <= WorkspacePresentation.minZoom)
+                    .disabled(presentation.mode == .list || presentation.zoom <= WorkspacePresentation.minZoom)
                 Button("重置缩略图大小") { presentation.zoom = WorkspacePresentation.defaultZoom }
                     .keyboardShortcut("0", modifiers: .command)
-                    .disabled(presentation.mode != .grid || presentation.zoom == WorkspacePresentation.defaultZoom)
+                    .disabled(presentation.mode == .list || presentation.zoom == WorkspacePresentation.defaultZoom)
 
                 Divider()
 

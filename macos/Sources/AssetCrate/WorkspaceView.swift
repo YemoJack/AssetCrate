@@ -205,7 +205,7 @@ struct WorkspaceView: View {
             return
         }
         let target = assets(in: scope)
-        let count = AssetGridLayout.firstViewportItemCount(size: canvasSize, mode: presentation.mode, tileWidth: presentation.zoom, total: target.count)
+        let count = AssetGridLayout.firstViewportItemCount(size: canvasSize, mode: presentation.mode, tileWidth: presentation.zoom, assets: target)
         let firstViewport = target.prefix(count)
         let loader = workspace.loader
         guard firstViewport.contains(where: {
@@ -641,7 +641,7 @@ struct WorkspaceView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        if presentation.mode == .grid {
+                        if presentation.mode != .list {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text("缩略图大小").font(.caption).foregroundStyle(.secondary)
@@ -654,7 +654,7 @@ struct WorkspaceView: View {
                         }
                     }
                     .padding(14)
-                    .frame(width: 210)
+                    .frame(width: 264)
                 }
             }
             .frame(height: 30)
