@@ -1057,19 +1057,20 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(pending.projects.map(\.id), [project])
         XCTAssertTrue(pending.approvalDetails(undo: false).contains("woodland"))
         XCTAssertTrue(try LibraryStore.open(index).memberships.isEmpty)
-        XCTAssertThrowsError(try LibraryStore.executeAgentBatch(pending.id, undo: false, in: index))
+        do { _ = try await LibraryStore.executeAgentBatch(pending.id, undo: false, in: index); XCTFail("Expected approval error") } catch {}
         try LibraryStore.reviewAgentBatch(pending, approve: true, in: index)
         try LibraryStore.changeAssets([.tags(["changed while awaiting apply"])], ids: [ids[1]], in: index)
-        XCTAssertThrowsError(try LibraryStore.executeAgentBatch(pending.id, undo: false, in: index))
+        do { _ = try await LibraryStore.executeAgentBatch(pending.id, undo: false, in: index); XCTFail("Expected conflict error") } catch {}
         let conflicted = try LibraryStore.open(index)
         XCTAssertEqual(conflicted.assets.first { $0.id == ids[0] }?.tags, ["existing"])
         XCTAssertTrue(conflicted.memberships.isEmpty)
 
         let batch = try LibraryStore.proposeAgentChanges(request, in: index)
         try LibraryStore.reviewAgentBatch(batch, approve: true, in: index)
-        let applied = try LibraryStore.executeAgentBatch(batch.id, undo: false, in: index)
+        let applied = try await LibraryStore.executeAgentBatch(batch.id, undo: false, in: index)
         XCTAssertEqual(applied.status, .applied)
-        XCTAssertEqual(try LibraryStore.executeAgentBatch(batch.id, undo: false, in: index).status, .applied)
+        let appliedAgain = try await LibraryStore.executeAgentBatch(batch.id, undo: false, in: index)
+        XCTAssertEqual(appliedAgain.status, .applied)
         let changed = try LibraryStore.open(index)
         XCTAssertTrue(changed.assets.allSatisfy { $0.tags.contains("woodland") && $0.reviewStatus == "approved" })
         XCTAssertEqual(changed.memberships.map(\.categoryID), [category.id, category.id])
@@ -1079,10 +1080,12 @@ final class LibraryTests: XCTestCase {
         }
 
         try LibraryStore.changeAssets([.notes("later native edit")], ids: [ids[0]], in: index)
-        XCTAssertThrowsError(try LibraryStore.executeAgentBatch(batch.id, undo: true, in: index))
+        do { _ = try await LibraryStore.executeAgentBatch(batch.id, undo: true, in: index); XCTFail("Expected undo approval error") } catch {}
         try LibraryStore.reviewAgentBatch(applied, approve: true, in: index)
-        XCTAssertEqual(try LibraryStore.executeAgentBatch(batch.id, undo: true, in: index).status, .undone)
-        XCTAssertEqual(try LibraryStore.executeAgentBatch(batch.id, undo: true, in: index).status, .undone)
+        let undone1 = try await LibraryStore.executeAgentBatch(batch.id, undo: true, in: index)
+        XCTAssertEqual(undone1.status, .undone)
+        let undone2 = try await LibraryStore.executeAgentBatch(batch.id, undo: true, in: index)
+        XCTAssertEqual(undone2.status, .undone)
         let restored = try LibraryStore.open(index)
         XCTAssertTrue(restored.memberships.isEmpty)
         XCTAssertEqual(restored.assets.first { $0.id == ids[0] }?.notes, "later native edit")
@@ -1127,12 +1130,12 @@ final class LibraryTests: XCTestCase {
         }
         let reviewable = try LibraryStore.reviewableAgentBatches(in: index)
         XCTAssertEqual(reviewable.map(\.id), [batch.id])
-        XCTAssertThrowsError(try LibraryStore.executeAgentBatch(retiredID, undo: false, in: index))
+        do { _ = try await LibraryStore.executeAgentBatch(retiredID, undo: false, in: index); XCTFail("Expected retired batch error") } catch {}
         try LibraryStore.reviewAgentBatch(try XCTUnwrap(reviewable.first), approve: true, in: index)
-        let applied = try LibraryStore.executeAgentBatch(batch.id, undo: false, in: index)
+        let applied = try await LibraryStore.executeAgentBatch(batch.id, undo: false, in: index)
         XCTAssertEqual(try LibraryStore.open(index).assets.first?.rating, 4)
         try LibraryStore.reviewAgentBatch(applied, approve: true, in: index)
-        _ = try LibraryStore.executeAgentBatch(batch.id, undo: true, in: index)
+        _ = try await LibraryStore.executeAgentBatch(batch.id, undo: true, in: index)
         XCTAssertEqual(try LibraryStore.open(index).assets.first?.rating, 0)
         let shared = try await writer.read { try Int.fetchOne($0, sql: "SELECT shared FROM assets") }
         XCTAssertEqual(shared, 0)
@@ -1525,5 +1528,206 @@ final class LibraryTests: XCTestCase {
         XCTAssertNotNil(library.thumbnailURL(for: asset))
         let secondPass = try await LibraryStore.backfillModelThumbnails(in: index)
         XCTAssertEqual(secondPass, 0)
+    }
+
+    func testAgentImportProposalApprovalApplyAndSafeUndo() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let project = try XCTUnwrap(LibraryStore.changeProject(.create(name: "游戏", defaults: true), in: index)?.projectID)
+        let category = try XCTUnwrap(try LibraryStore.open(index).categories.first)
+
+        // Pre-seed one existing managed asset to verify SHA-256 deduplication during Agent import.
+        let existingSource = root.appendingPathComponent("existing.png")
+        try Self.png.write(to: existingSource)
+        let seed = try await LibraryStore.importFiles([existingSource], into: index)
+        XCTAssertEqual(seed.imported, 1)
+        let existingAsset = try XCTUnwrap(LibraryStore.open(index).assets.first)
+
+        let newHero = root.appendingPathComponent("new_hero.png")
+        let heroPayload = Self.png + Data([1, 2, 3])
+        try heroPayload.write(to: newHero)
+        let dupCopy = root.appendingPathComponent("dup_copy.png")
+        try Self.png.write(to: dupCopy)
+        let badFile = root.appendingPathComponent("notes.txt")
+        try Data("not an asset".utf8).write(to: badFile)
+        let symlinkFile = root.appendingPathComponent("link_hero.png")
+        try FileManager.default.createSymbolicLink(at: symlinkFile, withDestinationURL: newHero)
+
+        // Reject unsupported format, symlinks, and vault-internal files.
+        do { _ = try await LibraryStore.proposeAgentImport(.init(files: [badFile.path]), in: index); XCTFail("Expected unsupported error") } catch {}
+        do { _ = try await LibraryStore.proposeAgentImport(.init(files: [symlinkFile.path]), in: index); XCTFail("Expected symlink error") } catch {}
+        do { _ = try await LibraryStore.proposeAgentImport(.init(files: [existingAsset.path]), in: index); XCTFail("Expected vault file error") } catch {}
+
+        let request = AgentImportRequest(
+            files: [newHero.path, dupCopy.path],
+            placement: .init(projectId: project, categoryId: category.id),
+            tags: ["AI", "主角"],
+            reviewStatus: .approved,
+            favorite: true,
+            rating: 4,
+            notes: "首版入库"
+        )
+        let staleBatch = try await LibraryStore.proposeAgentImport(request, in: index)
+        XCTAssertEqual(staleBatch.batchKind, .importAssets)
+        XCTAssertEqual(staleBatch.assetCount, 2)
+        XCTAssertEqual(staleBatch.imports?.count, 2)
+        XCTAssertNil(staleBatch.imports?[0].duplicateAssetId)
+        XCTAssertEqual(staleBatch.imports?[1].duplicateAssetId, existingAsset.id)
+        XCTAssertTrue(staleBatch.approvalDetails(undo: false).contains("new_hero.png"))
+        XCTAssertTrue(staleBatch.approvalDetails(undo: false).contains("重复提示"))
+
+        // Unapproved execution must fail.
+        do { _ = try await LibraryStore.executeAgentBatch(staleBatch.id, undo: false, in: index); XCTFail("Expected approval required") } catch {}
+
+        // Tampering with source after approval must abort the whole batch without mutating the library.
+        try LibraryStore.reviewAgentBatch(staleBatch, approve: true, in: index)
+        try (Self.png + Data([9, 9, 9])).write(to: newHero)
+        do { _ = try await LibraryStore.executeAgentBatch(staleBatch.id, undo: false, in: index); XCTFail("Expected source tamper conflict") } catch {}
+        XCTAssertEqual(try LibraryStore.open(index).assets.count, 1)
+        XCTAssertTrue(try LibraryStore.open(index).memberships.isEmpty)
+
+        // Restore source, re-propose, approve, and apply.
+        try heroPayload.write(to: newHero)
+        let batch = try await LibraryStore.proposeAgentImport(request, in: index)
+        try LibraryStore.reviewAgentBatch(batch, approve: true, in: index)
+        let applied = try await LibraryStore.executeAgentBatch(batch.id, undo: false, in: index)
+        XCTAssertEqual(applied.status, .applied)
+        XCTAssertEqual(applied.imports?[0].appliedAction, "imported")
+        XCTAssertEqual(applied.imports?[1].appliedAction, "linked")
+        XCTAssertEqual(applied.imports?[1].appliedAssetId, existingAsset.id)
+        let appliedAssetId = try XCTUnwrap(applied.imports?[0].appliedAssetId)
+
+        // Idempotent apply returns the already-applied batch.
+        let idempotentApply = try await LibraryStore.executeAgentBatch(batch.id, undo: false, in: index)
+        XCTAssertEqual(idempotentApply.status, .applied)
+        XCTAssertEqual(idempotentApply.imports?[0].appliedAssetId, appliedAssetId)
+
+        let afterApply = try LibraryStore.open(index)
+        XCTAssertEqual(afterApply.assets.count, 2)
+        let importedAsset = try XCTUnwrap(afterApply.assets.first { $0.id == appliedAssetId })
+        XCTAssertEqual(importedAsset.currentVersion, 1)
+        XCTAssertEqual(importedAsset.tags, ["AI", "主角"])
+        XCTAssertEqual(importedAsset.reviewStatus, "approved")
+        XCTAssertEqual(importedAsset.rating, 4)
+        XCTAssertTrue(importedAsset.favorite)
+        XCTAssertEqual(importedAsset.notes, "首版入库")
+        XCTAssertNotNil(afterApply.thumbnailURL(for: importedAsset))
+        let sidecar = URL(fileURLWithPath: importedAsset.path).deletingLastPathComponent().appendingPathComponent("metadata.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+        XCTAssertEqual(afterApply.memberships.count, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newHero.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dupCopy.path))
+
+        // Undo requires approval and refuses if the user manually edited the newly imported asset.
+        do { _ = try await LibraryStore.executeAgentBatch(batch.id, undo: true, in: index); XCTFail("Expected undo approval error") } catch {}
+        try LibraryStore.reviewAgentBatch(applied, approve: true, in: index)
+        try LibraryStore.changeAssets([.notes("人工补充备注")], ids: [appliedAssetId], in: index)
+        var trashed: [URL] = []
+        do {
+            _ = try await LibraryStore.executeAgentBatch(batch.id, undo: true, in: index) { trashed.append($0) }
+            XCTFail("Expected undo conflict after manual edit")
+        } catch {}
+        XCTAssertTrue(trashed.isEmpty)
+        XCTAssertEqual(try LibraryStore.open(index).assets.count, 2)
+
+        // Restore initial notes and run safe undo.
+        try LibraryStore.changeAssets([.notes("首版入库")], ids: [appliedAssetId], in: index)
+        let undone = try await LibraryStore.executeAgentBatch(batch.id, undo: true, in: index) { url in
+            trashed.append(url)
+            try FileManager.default.removeItem(at: url)
+        }
+        XCTAssertEqual(undone.status, .undone)
+        XCTAssertEqual(trashed.count, 1)
+        let afterUndo = try LibraryStore.open(index)
+        XCTAssertEqual(afterUndo.assets.map(\.id), [existingAsset.id])
+        XCTAssertTrue(afterUndo.memberships.isEmpty)
+        let idempotentUndo = try await LibraryStore.executeAgentBatch(batch.id, undo: true, in: index) { trashed.append($0) }
+        XCTAssertEqual(idempotentUndo.status, .undone)
+        XCTAssertEqual(trashed.count, 1)
+    }
+
+    func testAgentOriginalUpdateProposalApprovalConflictApplyAndUndo() async throws {
+        let root = try profile()
+        let index = try LibraryStore.create(in: root)
+        let project = try XCTUnwrap(LibraryStore.changeProject(.create(name: "游戏", defaults: true), in: index)?.projectID)
+        let v1Source = root.appendingPathComponent("hero.png")
+        try Self.png.write(to: v1Source)
+        let imported = try await LibraryStore.importFiles([v1Source], into: index, scope: .project(project))
+        XCTAssertEqual(imported.imported, 1)
+        let hero = try XCTUnwrap(LibraryStore.open(index).assets.first)
+        try LibraryStore.changeAssets([.tags(["主角"]), .rating(5)], ids: [hero.id], in: index)
+
+        // Sync v1 into an engineering directory so we can verify sync detects v2 after Agent update.
+        let engDir = root.appendingPathComponent("eng", isDirectory: true)
+        try FileManager.default.createDirectory(at: engDir, withIntermediateDirectories: true)
+        let syncReq = ProjectSyncRequest(projectId: project, categoryId: nil, destination: engDir.path, manifest: .json, mode: .incremental)
+        let initialSync = try LibraryStore.syncProjectIncrementally(syncReq, in: index)
+        XCTAssertEqual(initialSync.added, 1)
+
+        let v2Source = root.appendingPathComponent("hero_v2.png")
+        let v2Data = Self.png + Data([7, 8, 9])
+        try v2Data.write(to: v2Source)
+        let wrongFormat = root.appendingPathComponent("hero.pdf")
+        try Data("%PDF-1.4\n%%EOF\n".utf8).write(to: wrongFormat)
+
+        // Reject format mismatch and identical content.
+        do { _ = try await LibraryStore.proposeAgentOriginalUpdate(.init(assetId: hero.id, sourcePath: wrongFormat.path), in: index); XCTFail("Expected format mismatch") } catch {}
+        do { _ = try await LibraryStore.proposeAgentOriginalUpdate(.init(assetId: hero.id, sourcePath: v1Source.path), in: index); XCTFail("Expected noChanges") } catch {}
+
+        // Propose, approve, tamper source before apply -> must fail cleanly.
+        let tamperedBatch = try await LibraryStore.proposeAgentOriginalUpdate(.init(assetId: hero.id, sourcePath: v2Source.path, note: "初版重绘"), in: index)
+        XCTAssertEqual(tamperedBatch.batchKind, .updateOriginal)
+        XCTAssertTrue(tamperedBatch.approvalDetails(undo: false).contains("v1 → v2"))
+        try LibraryStore.reviewAgentBatch(tamperedBatch, approve: true, in: index)
+        try (Self.png + Data([4, 5, 6])).write(to: v2Source)
+        do { _ = try await LibraryStore.executeAgentBatch(tamperedBatch.id, undo: false, in: index); XCTFail("Expected tamper conflict") } catch {}
+        XCTAssertEqual(try LibraryStore.open(index).assets.first?.currentVersion, 1)
+
+        // Re-propose, approve, apply -> registers v2 and marks engineering target outdated.
+        try v2Data.write(to: v2Source)
+        let batch = try await LibraryStore.proposeAgentOriginalUpdate(.init(assetId: hero.id, sourcePath: v2Source.path, note: "AI 重绘高光"), in: index)
+        try LibraryStore.reviewAgentBatch(batch, approve: true, in: index)
+        var trashed: [URL] = []
+        let applied = try await LibraryStore.executeAgentBatch(batch.id, undo: false, in: index) { url in
+            trashed.append(url)
+            try FileManager.default.removeItem(at: url)
+        }
+        XCTAssertEqual(applied.status, .applied)
+        XCTAssertEqual(applied.originalUpdate?.baselineVersion, 1)
+        XCTAssertEqual(applied.originalUpdate?.appliedVersion, 2)
+        let idempotentApply = try await LibraryStore.executeAgentBatch(batch.id, undo: false, in: index) { trashed.append($0) }
+        XCTAssertEqual(idempotentApply.status, .applied)
+
+        let updatedLibrary = try LibraryStore.open(index)
+        let updatedHero = try XCTUnwrap(updatedLibrary.assets.first)
+        XCTAssertEqual(updatedHero.id, hero.id)
+        XCTAssertEqual(updatedHero.path, hero.path)
+        XCTAssertEqual(updatedHero.currentVersion, 2)
+        XCTAssertEqual(updatedHero.tags, ["主角"])
+        XCTAssertEqual(updatedHero.rating, 5)
+        let history = try XCTUnwrap(LibraryStore.versionHistory(for: hero.id, in: index))
+        XCTAssertEqual(history.versions.map(\.number), [1, 2])
+        XCTAssertEqual(history.versions.last?.note, "AI 重绘高光")
+
+        let preview = try LibraryStore.previewProjectSync(syncReq, in: index)
+        XCTAssertEqual(preview.entries.first?.status, .updated)
+        XCTAssertEqual(preview.entries.first?.sourceVersion, 2)
+        XCTAssertEqual(preview.entries.first?.deliveredVersion, 1)
+
+        // Approve undo -> restores v1 as v3 while keeping v1 and v2 snapshots intact.
+        try LibraryStore.reviewAgentBatch(applied, approve: true, in: index)
+        let undone = try await LibraryStore.executeAgentBatch(batch.id, undo: true, in: index) { url in
+            trashed.append(url)
+            try FileManager.default.removeItem(at: url)
+        }
+        XCTAssertEqual(undone.status, .undone)
+        XCTAssertEqual(undone.originalUpdate?.restoredVersion, 3)
+        let restoredHero = try XCTUnwrap(LibraryStore.open(index).assets.first)
+        XCTAssertEqual(restoredHero.currentVersion, 3)
+        XCTAssertEqual(restoredHero.contentHash, hero.contentHash)
+        let restoredHistory = try XCTUnwrap(LibraryStore.versionHistory(for: hero.id, in: index))
+        XCTAssertEqual(restoredHistory.versions.map(\.number), [1, 2, 3])
+        XCTAssertEqual(restoredHistory.versions.last?.source, .restored)
+        XCTAssertEqual(restoredHistory.versions.last?.restoredFrom, 1)
     }
 }

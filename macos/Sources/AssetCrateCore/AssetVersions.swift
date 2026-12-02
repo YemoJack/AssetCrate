@@ -20,7 +20,7 @@ public struct AssetVersion: Codable, Equatable, Identifiable, Sendable {
     public let note: String?
     public let restoredFrom: Int?
 
-    init(number: Int, original: URL, prepared: PreparedFile, source: Source, restoredFrom: Int? = nil) {
+    init(number: Int, original: URL, prepared: PreparedFile, source: Source, restoredFrom: Int? = nil, note: String? = nil) {
         self.number = number
         sha256 = prepared.hash
         objectPath = "objects/\(prepared.hash).\(original.pathExtension.lowercased())"
@@ -30,7 +30,7 @@ public struct AssetVersion: Codable, Equatable, Identifiable, Sendable {
         durationMS = prepared.media.durationMS
         self.source = source
         createdAt = nowMilliseconds()
-        note = nil
+        self.note = note
         self.restoredFrom = restoredFrom
     }
 

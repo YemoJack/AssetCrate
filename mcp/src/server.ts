@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
-import { batchInput, libraryCommands, proposalInput, syncInput } from './commands.js';
+import { batchInput, importProposalInput, libraryCommands, originalUpdateProposalInput, proposalInput, syncInput } from './commands.js';
 import type { Library } from './library.js';
 import { identifier, pageInput, searchInput } from './queries.js';
 
@@ -189,6 +189,18 @@ export function createMcpServer(library: Library) {
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: proposalInput,
   }, async input => result({ batch: await changes.propose(input), approval }));
+
+  server.registerTool('propose_import_assets', {
+    description: 'Propose importing 1–50 local files into the managed AssetCrate library (copying originals, deduplicating by SHA-256, and optionally placing them into a project/category with initial metadata). ' + approval,
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    inputSchema: importProposalInput,
+  }, async input => result({ batch: await changes.proposeImport(input), approval }));
+
+  server.registerTool('propose_update_original', {
+    description: 'Propose updating a managed asset’s original file to a new compatible local file (registering the next version while preserving asset ID, metadata, project memberships, and full version history). ' + approval,
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    inputSchema: originalUpdateProposalInput,
+  }, async input => result({ batch: await changes.proposeOriginalUpdate(input), approval }));
 
   server.registerTool('apply_changes', {
     description: 'Apply a previously proposed batch after a person approves it in AssetCrate. A conflicting edit aborts the whole batch.',

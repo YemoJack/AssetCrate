@@ -309,7 +309,7 @@ test('runs the executable as a stdio MCP server and calls all six read tools', {
   assert.deepEqual(tools.filter(tool => tool.annotations?.readOnlyHint).map(tool => tool.name).sort(),
     ['find_duplicates', 'get_asset', 'library_info', 'list_asset_versions', 'list_categories', 'list_projects', 'list_smart_views', 'list_sync_targets', 'project_sync_status', 'search_assets']);
   assert.deepEqual(tools.filter(tool => !tool.annotations?.readOnlyHint).map(tool => tool.name).sort(),
-    ['apply_changes', 'propose_changes', 'sync_project_assets', 'undo_changes']);
+    ['apply_changes', 'propose_changes', 'propose_import_assets', 'propose_update_original', 'sync_project_assets', 'undo_changes']);
   for (const [name, key] of [['search_assets', 'shared'], ['propose_changes', 'shared'], ['sync_project_assets', 'includeShared']]) {
     const tool = tools.find(tool => tool.name === name);
     assert.equal(key in tool.inputSchema.properties, false);
@@ -595,4 +595,200 @@ test('MCP and HTTP writes respect the native process lock and require an approve
   assert.equal(patch.headers.get('location'), `/api/changes/${patchResult.batch.id}/apply`);
   assert.equal((await fetch(`${base}${patch.headers.get('location')}`, { method: 'POST', headers })).status, 409);
   assert.equal(openLibrary(index).getAsset('forest').notes, '森林素材');
+});
+
+test('Phase 10.2 end-to-end MCP import and original-update proposals enforce approval, sync awareness, and safe undo', { timeout: 20_000 }, async t => {
+  const helper = process.env.ASSETCRATE_LIBRARY_CLI;
+  if (!helper) return t.skip('Set ASSETCRATE_LIBRARY_CLI to a built macOS library helper.');
+  const { db, index, profile } = createLibrary(t);
+  const client = new Client({ name: 'assetcrate-phase10-test', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL('../dist/index.js', import.meta.url))],
+    env: { ASSETCRATE_INDEX: index, ASSETCRATE_LIBRARY_CLI: helper },
+  });
+  t.after(() => client.close());
+  await client.connect(transport);
+  const call = (name, args) => client.callTool({ name, arguments: args });
+
+  const pngBase = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAADklEQVR4nGNgGAWjAAQAAAEAAAG/0K3MAAAAAElFTkSuQmCC',
+    'base64',
+  );
+  const pngRed = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGP4z8AARwzEcQCukw/x0F8jngAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const heroV1 = join(profile, 'ai_hero.png');
+  const heroV2 = join(profile, 'ai_hero_v2.png');
+  const seedFile = join(profile, 'ai_seed.png');
+  const seedDup = join(profile, 'ai_seed_copy.png');
+  const invalidTxt = join(profile, 'readme.txt');
+  const symlinkPng = join(profile, 'link_hero.png');
+  writeFileSync(seedFile, Buffer.concat([pngBase, Buffer.from([1])]));
+  writeFileSync(seedDup, Buffer.concat([pngBase, Buffer.from([1])]));
+  writeFileSync(heroV1, Buffer.concat([pngBase, Buffer.from([2])]));
+  writeFileSync(heroV2, pngRed);
+  writeFileSync(invalidTxt, 'unsupported');
+  symlinkSync(heroV1, symlinkPng);
+
+  // Write-lock contention is honored by propose_import_assets.
+  const lock = new DatabaseSync(join(profile, '.assetcrate-writer.sqlite'));
+  t.after(() => lock.close());
+  lock.exec('BEGIN EXCLUSIVE');
+  const locked = await call('propose_import_assets', { files: [seedFile] });
+  assert.ok(locked.isError);
+  assert.match(locked.content[0].text, /素材库正在使用/);
+  lock.exec('ROLLBACK');
+
+  // Unsupported format and symlink are rejected.
+  assert.ok((await call('propose_import_assets', { files: [invalidTxt] })).isError);
+  assert.ok((await call('propose_import_assets', { files: [symlinkPng] })).isError);
+
+  // 1. Propose importing seedFile (no project yet), verify approval gate, approve, and apply.
+  const seedProposal = await call('propose_import_assets', { files: [seedFile], tags: ['AI'] });
+  assert.ok(!seedProposal.isError, JSON.stringify(seedProposal.content));
+  const seedBatch = seedProposal.structuredContent.batch;
+  assert.equal(seedBatch.kind, 'importAssets');
+  assert.equal(seedBatch.status, 'proposed');
+  const unapprovedApply = await call('apply_changes', { batchId: seedBatch.id });
+  assert.ok(unapprovedApply.isError);
+  assert.match(unapprovedApply.content[0].text, /approve this batch/);
+
+  db.prepare("UPDATE assetcrate_agent_batches SET status = 'approved' WHERE id = ?").run(seedBatch.id);
+  const seedApplied = await call('apply_changes', { batchId: seedBatch.id });
+  assert.ok(!seedApplied.isError, JSON.stringify(seedApplied.content));
+  const seedAssetId = seedApplied.structuredContent.batch.imports[0].appliedAssetId;
+  assert.ok(seedAssetId);
+
+  // 2. Propose importing heroV1 (new) + seedDup (duplicate of seedFile) into project 'game' / 'scenes'.
+  const batchProposal = await call('propose_import_assets', {
+    files: [heroV1, seedDup],
+    placement: { projectId: 'game', categoryId: 'scenes' },
+    tags: ['AI', '主角'],
+    rating: 4,
+    favorite: true,
+    notes: 'MCP 提案入库',
+  });
+  assert.ok(!batchProposal.isError, JSON.stringify(batchProposal.content));
+  const importBatch = batchProposal.structuredContent.batch;
+  assert.equal(importBatch.imports.length, 2);
+  assert.equal(importBatch.imports[0].duplicateAssetId, undefined);
+  assert.equal(importBatch.imports[1].duplicateAssetId, seedAssetId);
+
+  db.prepare("UPDATE assetcrate_agent_batches SET status = 'approved' WHERE id = ?").run(importBatch.id);
+  const importApplied = await call('apply_changes', { batchId: importBatch.id });
+  assert.ok(!importApplied.isError, JSON.stringify(importApplied.content));
+  const heroAssetId = importApplied.structuredContent.batch.imports[0].appliedAssetId;
+  assert.equal(importApplied.structuredContent.batch.imports[0].appliedAction, 'imported');
+  assert.equal(importApplied.structuredContent.batch.imports[1].appliedAction, 'linked');
+  assert.equal(importApplied.structuredContent.batch.imports[1].appliedAssetId, seedAssetId);
+
+  const heroAsset = await call('get_asset', { id: heroAssetId });
+  assert.ok(!heroAsset.isError, JSON.stringify(heroAsset.content));
+  assert.equal(heroAsset.structuredContent.asset.currentVersion, 1);
+  assert.equal(heroAsset.structuredContent.asset.versionCount, 1);
+  assert.deepEqual(heroAsset.structuredContent.asset.tags, ['AI', '主角']);
+  assert.equal(heroAsset.structuredContent.asset.rating, 4);
+
+  // 3. Deliver 'AI'-tagged assets to an engineering directory with Phase 8 transform preset.
+  const engDir = join(profile, 'phase10-eng');
+  mkdirSync(engDir);
+  const firstSync = await call('sync_project_assets', {
+    projectId: 'game',
+    destination: engDir,
+    manifest: 'json',
+    mode: 'incremental',
+    filters: { includeTags: ['主角'] },
+    layout: 'flat',
+    naming: 'kebabCase',
+    transform: { imageFormat: 'jpeg', quality: 0.85, stripMetadata: true, scaleSet: 'retina2x' },
+  });
+  assert.ok(!firstSync.isError, JSON.stringify(firstSync.content));
+  assert.equal(firstSync.structuredContent.added, 2);
+  const targetId = (await call('list_sync_targets', { projectId: 'game' })).structuredContent.targets[0].id;
+  const beforeUpdateStatus = await call('project_sync_status', { projectId: 'game', targetId });
+  assert.equal(beforeUpdateStatus.structuredContent.summary.upToDate, 1);
+
+  // 4. Propose updating hero original -> tamper source before apply -> must fail cleanly.
+  const tamperedProposal = await call('propose_update_original', {
+    assetId: heroAssetId,
+    sourcePath: heroV2,
+    note: '篡改测试',
+  });
+  assert.ok(!tamperedProposal.isError, JSON.stringify(tamperedProposal.content));
+  const tamperedId = tamperedProposal.structuredContent.batch.id;
+  db.prepare("UPDATE assetcrate_agent_batches SET status = 'approved' WHERE id = ?").run(tamperedId);
+  writeFileSync(heroV2, Buffer.concat([pngBase, Buffer.from([9, 9, 9])]));
+  const tamperedApply = await call('apply_changes', { batchId: tamperedId });
+  assert.ok(tamperedApply.isError);
+  assert.equal((await call('get_asset', { id: heroAssetId })).structuredContent.asset.currentVersion, 1);
+
+  // 5. Re-propose update, approve, apply -> verify v2, list_asset_versions, and project_sync_status drift detection.
+  writeFileSync(heroV2, pngRed);
+  const updateProposal = await call('propose_update_original', {
+    assetId: heroAssetId,
+    sourcePath: heroV2,
+    note: 'AI 迭代高光版',
+  });
+  assert.ok(!updateProposal.isError, JSON.stringify(updateProposal.content));
+  const updateBatchId = updateProposal.structuredContent.batch.id;
+  db.prepare("UPDATE assetcrate_agent_batches SET status = 'approved' WHERE id = ?").run(updateBatchId);
+  const updateApplied = await call('apply_changes', { batchId: updateBatchId });
+  assert.ok(!updateApplied.isError, JSON.stringify(updateApplied.content));
+  assert.equal(updateApplied.structuredContent.batch.originalUpdate.appliedVersion, 2);
+
+  const versions = await call('list_asset_versions', { assetId: heroAssetId });
+  assert.ok(!versions.isError, JSON.stringify(versions.content));
+  assert.equal(versions.structuredContent.currentVersion, 2);
+  assert.equal(versions.structuredContent.versions.length, 2);
+  assert.equal(versions.structuredContent.versions[1].note, 'AI 迭代高光版');
+  assert.ok(versions.structuredContent.versions[0].snapshotPath);
+  assert.ok(versions.structuredContent.versions[1].snapshotPath);
+
+  const driftStatus = await call('project_sync_status', { projectId: 'game', targetId });
+  assert.ok(!driftStatus.isError, JSON.stringify(driftStatus.content));
+  assert.equal(driftStatus.structuredContent.summary.withChanges, 1);
+  assert.equal(driftStatus.structuredContent.targets[0].counts.updated, 2);
+  assert.equal(driftStatus.structuredContent.targets[0].changes[0].sourceVersion, 2);
+  assert.equal(driftStatus.structuredContent.targets[0].changes[0].deliveredVersion, 1);
+
+  // Incremental delivery brings engineering target back up to date.
+  const secondSync = await call('sync_project_assets', { projectId: 'game', targetId, mode: 'incremental' });
+  assert.ok(!secondSync.isError, JSON.stringify(secondSync.content));
+  assert.equal(secondSync.structuredContent.updated, 2);
+  const syncedStatus = await call('project_sync_status', { projectId: 'game', targetId });
+  assert.equal(syncedStatus.structuredContent.summary.upToDate, 1);
+
+  // 6. Approve undo for original update -> restores v1 as v3 preserving audit history.
+  db.prepare("UPDATE assetcrate_agent_batches SET status = 'undoApproved' WHERE id = ?").run(updateBatchId);
+  const updateUndone = await call('undo_changes', { batchId: updateBatchId });
+  assert.ok(!updateUndone.isError, JSON.stringify(updateUndone.content));
+  assert.equal(updateUndone.structuredContent.batch.status, 'undone');
+  assert.equal(updateUndone.structuredContent.batch.originalUpdate.restoredVersion, 3);
+  const afterUndoVersions = await call('list_asset_versions', { assetId: heroAssetId });
+  assert.equal(afterUndoVersions.structuredContent.currentVersion, 3);
+  assert.equal(afterUndoVersions.structuredContent.versions[2].restoredFrom, 1);
+
+  // 7. Import undo refuses when asset was later versioned, and succeeds cleanly on an unedited import.
+  db.prepare("UPDATE assetcrate_agent_batches SET status = 'undoApproved' WHERE id = ?").run(importBatch.id);
+  const blockedImportUndo = await call('undo_changes', { batchId: importBatch.id });
+  assert.ok(blockedImportUndo.isError);
+
+  const tempIcon = join(profile, 'temp_icon.png');
+  writeFileSync(tempIcon, Buffer.concat([pngRed, Buffer.from([7])]));
+  const tempProposal = await call('propose_import_assets', { files: [tempIcon], tags: ['临时'] });
+  assert.ok(!tempProposal.isError, JSON.stringify(tempProposal.content));
+  const tempBatchId = tempProposal.structuredContent.batch.id;
+  db.prepare("UPDATE assetcrate_agent_batches SET status = 'approved' WHERE id = ?").run(tempBatchId);
+  const tempApplied = await call('apply_changes', { batchId: tempBatchId });
+  assert.ok(!tempApplied.isError, JSON.stringify(tempApplied.content));
+  const tempAssetId = tempApplied.structuredContent.batch.imports[0].appliedAssetId;
+  assert.equal((await call('get_asset', { id: tempAssetId })).structuredContent.asset.id, tempAssetId);
+
+  db.prepare("UPDATE assetcrate_agent_batches SET status = 'undoApproved' WHERE id = ?").run(tempBatchId);
+  const tempUndone = await call('undo_changes', { batchId: tempBatchId });
+  assert.ok(!tempUndone.isError, JSON.stringify(tempUndone.content));
+  assert.equal(tempUndone.structuredContent.batch.status, 'undone');
+  assert.equal((await call('get_asset', { id: tempAssetId })).isError, true);
 });

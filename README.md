@@ -77,11 +77,11 @@ ASSETCRATE_INDEX = "/absolute/path/to/dev-asset-vault.sqlite"
 
 写入和同步使用签名 App 包内的 `Contents/Helpers/assetcrate-library`，也可用 `ASSETCRATE_LIBRARY_CLI` 指定它的绝对路径。Agent 写入流程如下。
 
-1. 调用 `propose_changes` 生成批次，返回素材、项目和逐项前后值。
-2. 在原生 App 打开「文件 → Agent 提案与撤销…」，核对变更并批准。
-3. 调用 `apply_changes` 提交整批变更。若要撤销，在同一窗口批准撤销后调用 `undo_changes`。
+1. 调用 `propose_changes`（元数据与归类）、`propose_import_assets`（导入 1–50 个本地文件并按 SHA-256 去重）或 `propose_update_original`（以兼容格式的新文件改版托管原件并登记下一版本）生成提案批次，返回素材、项目和逐项变更/规格对比。
+2. 在原生 App 打开「文件 → Agent 提案与撤销…」，核对变更、文件清单或规格对比并批准。
+3. 调用 `apply_changes` 提交整批变更。若要撤销，在同一窗口批准撤销后调用 `undo_changes`（改版提案通过版本恢复切回旧版并保留历史；导入提案核对未被后续编辑后将新建托管原件移入废纸篓）。
 
-提交和撤销在跨进程写锁内核对变更前提。字段或项目范围发生冲突时，整批写入回滚。
+提交和撤销在跨进程写锁内核对变更前提与源文件指纹。字段、版本、源文件或项目范围发生冲突时，整批写入回滚。
 
 ## 本地 HTTP API
 

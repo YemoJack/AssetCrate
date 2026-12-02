@@ -24,6 +24,20 @@ export const proposalInput = metadataPatch.extend({
   }).optional(),
 });
 
+export const importProposalInput = metadataPatch.extend({
+  files: z.array(z.string().startsWith('/').max(4096)).min(1).max(50),
+  placement: z.strictObject({
+    projectId: identifier,
+    categoryId: identifier.nullable().optional(),
+  }).optional(),
+});
+
+export const originalUpdateProposalInput = z.strictObject({
+  assetId: identifier,
+  sourcePath: z.string().startsWith('/').max(4096),
+  note: z.string().max(2000).optional(),
+});
+
 const formatList = z.array(z.string().regex(/^\.?[a-z\d]+$/i).max(16)).max(50);
 
 export const syncFiltersInput = z.strictObject({
@@ -81,7 +95,12 @@ function executable() {
   throw new Error('Build the AssetCrate macOS app or set ASSETCRATE_LIBRARY_CLI to its assetcrate-library helper.');
 }
 
-function callHelper(index: string, command: 'propose' | 'apply' | 'undo' | 'sync', batchId?: string, input?: unknown) {
+function callHelper(
+  index: string,
+  command: 'propose' | 'propose-import' | 'propose-update-original' | 'apply' | 'undo' | 'sync',
+  batchId?: string,
+  input?: unknown,
+) {
   const args = batchId ? [command, index, batchId] : [command, index];
   return new Promise<Record<string, unknown>>((resolve, reject) => {
     const child = execFile(executable(), args, { timeout: 300_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
@@ -103,6 +122,8 @@ function callHelper(index: string, command: 'propose' | 'apply' | 'undo' | 'sync
 export function libraryCommands(library: Library) {
   return {
     propose: (input: z.infer<typeof proposalInput>) => callHelper(library.info().indexPath, 'propose', undefined, input),
+    proposeImport: (input: z.infer<typeof importProposalInput>) => callHelper(library.info().indexPath, 'propose-import', undefined, input),
+    proposeOriginalUpdate: (input: z.infer<typeof originalUpdateProposalInput>) => callHelper(library.info().indexPath, 'propose-update-original', undefined, input),
     apply: (batchId: string) => callHelper(library.info().indexPath, 'apply', batchId),
     undo: (batchId: string) => callHelper(library.info().indexPath, 'undo', batchId),
     sync: (input: z.infer<typeof syncInput>) => callHelper(library.info().indexPath, 'sync', undefined, input),

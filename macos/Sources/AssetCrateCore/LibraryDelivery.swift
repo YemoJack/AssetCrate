@@ -85,8 +85,8 @@ extension LibraryStore {
         }
     }
 
-    private static func deleteAssets(_ selected: [LibraryAsset], library: LibrarySnapshot, queue: DatabaseQueue,
-                                     trashLegacyOriginals: Bool = false, trash: (URL) throws -> Void) -> DeliveryResult {
+    static func deleteAssets(_ selected: [LibraryAsset], library: LibrarySnapshot, queue: DatabaseQueue,
+                             trashLegacyOriginals: Bool = false, trash: (URL) throws -> Void) -> DeliveryResult {
         guard !selected.isEmpty else { return DeliveryResult() }
         let originals = Dictionary(uniqueKeysWithValues: selected.compactMap { asset -> (String, URL)? in
             guard trashLegacyOriginals || asset.storageMode == "managed", let url = library.originalURL(for: asset)

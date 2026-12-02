@@ -3,7 +3,7 @@ import Foundation
 
 struct CommandError: LocalizedError {
     var errorDescription: String? {
-        "Usage: assetcrate-library <propose|apply|undo|sync|mirror|rebuild> <index-path> [batch-id or vault-path]"
+        "Usage: assetcrate-library <propose|propose-import|propose-update-original|apply|undo|sync|mirror|rebuild> <index-path> [batch-id or vault-path]"
     }
 }
 
@@ -26,8 +26,12 @@ func run() async throws {
     switch (args[1], args.count) {
     case ("propose", 3):
         try output(LibraryStore.proposeAgentChanges(readRequest(AgentChangeRequest.self), in: index))
+    case ("propose-import", 3):
+        try await output(LibraryStore.proposeAgentImport(readRequest(AgentImportRequest.self), in: index))
+    case ("propose-update-original", 3):
+        try await output(LibraryStore.proposeAgentOriginalUpdate(readRequest(AgentOriginalUpdateRequest.self), in: index))
     case ("apply", 4), ("undo", 4):
-        try output(LibraryStore.executeAgentBatch(args[3], undo: args[1] == "undo", in: index))
+        try await output(LibraryStore.executeAgentBatch(args[3], undo: args[1] == "undo", in: index))
     case ("sync", 3):
         let request = try readRequest(ProjectSyncRequest.self)
         switch request.mode {

@@ -173,7 +173,7 @@ extension LibraryStore {
         return result
     }
 
-    private static func withImportWriter<T>(_ location: URL, perform: (URL, ManagedImporter) throws -> T) throws -> T {
+    static func withImportWriter<T>(_ location: URL, perform: (URL, ManagedImporter) throws -> T) throws -> T {
         try withWritableIndex(location) { index, queue in
             let profile = index.deletingLastPathComponent()
             let (vault, assets) = try queue.read { try vaultLocation(db: $0, profile: profile) }
@@ -259,7 +259,7 @@ extension LibraryStore {
     }
 }
 
-private struct ImportTarget {
+struct ImportTarget {
     let project: String
     let category: String?
 
@@ -269,6 +269,16 @@ private struct ImportTarget {
         case .category(let id, let categoryID): (project, category) = (id, categoryID)
         default: return nil
         }
+        try Self.validate(project: project, category: category, db: db)
+    }
+
+    init(project: String, category: String?, db: Database) throws {
+        self.project = project
+        self.category = category
+        try Self.validate(project: project, category: category, db: db)
+    }
+
+    private static func validate(project: String, category: String?, db: Database) throws {
         guard try db.tableExists("projects"),
               try Bool.fetchOne(db, sql: "SELECT archived = 0 FROM projects WHERE id = ?", arguments: [project]) == true else {
             throw ImportError.invalidTarget
@@ -289,7 +299,7 @@ private struct ImportTarget {
     }
 }
 
-private struct ManagedImporter {
+struct ManagedImporter {
     let queue: DatabaseQueue
     let assets: URL
     let thumbnails: URL
@@ -316,7 +326,9 @@ private struct ManagedImporter {
         }
     }
 
-    func importOne(_ source: URL, prepared: PreparedFile, target: ImportTarget?, legacyID: String? = nil) throws {
+    @discardableResult
+    func importOne(_ source: URL, prepared: PreparedFile, target: ImportTarget?, legacyID: String? = nil,
+                   initialFields: AgentBatch.Fields? = nil) throws -> String {
         let hash = prepared.hash
         let mime = prepared.mime
         guard let state = try prepared.state.revalidateSource(source, hash: hash) else { throw ImportError.sourceChanged }
@@ -359,14 +371,23 @@ private struct ManagedImporter {
                                           generation, dimensions.durationMS, FileState(copied).modification, FileState(copied).change, file.id])
                     guard db.changesCount == 1 else { throw MutationError.invalidAssets }
                 } else {
+                    let encodedTags = try initialFields?.tags.map {
+                        String(decoding: try JSONEncoder().encode(normalizedAssetTags($0)), as: UTF8.self)
+                    } ?? "[]"
+                    let reviewStatus = initialFields?.reviewStatus ?? "inbox"
+                    let rating = initialFields?.rating ?? 0
+                    let favorite = initialFields?.favorite ?? false
+                    let notes = initialFields?.notes ?? ""
                     try db.execute(sql: """
                         INSERT INTO assets (
-                            id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status, imported_at,
+                            id, name, file_path, mime_type, size, width, height, thumbnail_path, review_status,
+                            rating, favorite, notes, tags_json, imported_at,
                             file_identity, sha256, storage_mode, original_source_path, file_status, generation_json, duration_ms, file_modified, file_changed
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'managed', ?, 'ok', ?, ?, ?, ?)
                         """, arguments: [
                             file.id, file.filename, destination.path, mime, state.size, dimensions.width, dimensions.height,
-                            thumbnailPath, nowMilliseconds(), FileState(copied).identity, hash, source.path,
+                            thumbnailPath, reviewStatus, rating, favorite, notes, encodedTags, nowMilliseconds(),
+                            FileState(copied).identity, hash, source.path,
                             generation, dimensions.durationMS, FileState(copied).modification, FileState(copied).change,
                         ])
                 }
@@ -374,6 +395,7 @@ private struct ManagedImporter {
                 _ = try target?.attach(file.id, db: db)
                 try db.execute(sql: "DELETE FROM assetcrate_pending_imports WHERE id = ?", arguments: [file.id])
             }
+            return file.id
         } catch {
             do { try recover(file) }
             catch { throw ImportError.recoveryRequired }
@@ -431,7 +453,7 @@ private struct StagedAsset {
 
 private enum ImportOutcome { case imported, linked, skipped }
 
-private func inside(_ file: URL, directory: URL) -> Bool {
+func inside(_ file: URL, directory: URL) -> Bool {
     file.path == directory.path || file.path.hasPrefix(directory.path + "/")
 }
 

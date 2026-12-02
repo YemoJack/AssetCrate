@@ -49,11 +49,15 @@ AssetCrate 0.9.8 已支持桌面端与 MCP 的组合检索、结构化搜索语�
 
 **验收**
 
-- [ ] 通过 MCP 发起 `propose_import_assets`（含新文件、SHA-256 重复文件与无效格式拦截），在原生 App 审批后执行 `apply_changes`，核对托管原件、缩略图、`v1` 快照、旁置元数据与项目归属；批准撤销后执行 `undo_changes` 验证安全回滚。
-- [ ] 通过 MCP 发起 `propose_update_original`，在原生 App 审批前篡改源文件验证 `apply_changes` 冲突中止；重新提案并审批执行后核对新版快照、旧版保留与工程同步联动，再验证撤销恢复至旧版。
-- [ ] 验证跨进程写锁竞争、未审批拒绝执行、重复执行幂等性以及既有元数据/归类提案回归零退化。
+- [x] 通过 MCP 发起 `propose_import_assets`（含新文件、SHA-256 重复文件与无效格式拦截），在原生 App 审批后执行 `apply_changes`，核对托管原件、缩略图、`v1` 快照、旁置元数据与项目归属；批准撤销后执行 `undo_changes` 验证安全回滚。
+- [x] 通过 MCP 发起 `propose_update_original`，在原生 App 审批前篡改源文件验证 `apply_changes` 冲突中止；重新提案并审批执行后核对新版快照、旧版保留与工程同步联动，再验证撤销恢复至旧版。
+- [x] 验证跨进程写锁竞争、未审批拒绝执行、重复执行幂等性以及既有元数据/归类提案回归零退化。
+
+> 10.2 验收记录：已在 `AssetCrateCore`（`AgentChanges.swift`、`ManagedImport.swift`、`OriginalUpdate.swift`、`AssetVersions.swift`、`LibraryDelivery.swift`）、`AssetCrateCLI`（`propose-import`、`propose-update-original`）、原生审批窗口（`AgentReview.swift`）及 `mcp`（`commands.ts`、`server.ts`）完成实现；`LibraryTests.swift` 新增导入提案与原件改版提案全生命周期单元测试，`mcp/test/library.test.mjs` 新增端到端 stdio MCP 闭环测试。
 
 ## 阶段验收
 
-- [ ] Swift 全量回归测试与 MCP/HTTP 回归测试全部通过，Release 签名包构建及严格签名校验通过。
-- [ ] 在 macOS 27.2 arm64 完成端到端 AI 工作流演练：Agent 提案导入与改版素材 → 原生 App 审批 → `apply_changes` 提交 → `project_sync_status` 检出过期目标 → `sync_project_assets` 经第 8 阶段管线增量交付到工程目录。
+- [x] Swift 全量回归测试与 MCP/HTTP 回归测试全部通过，Release 签名包构建及严格签名校验通过。
+- [x] 在 macOS 27.2 arm64 完成端到端 AI 工作流演练：Agent 提案导入与改版素材 → 原生 App 审批 → `apply_changes` 提交 → `project_sync_status` 检出过期目标 → `sync_project_assets` 经第 8 阶段管线增量交付到工程目录。
+
+> 阶段验收结果（macOS 27.2 arm64）：Swift 全量回归 56 项执行（54 通过 / 2 项环境跳过 / 0 失败）；`./macos/build-app.sh` 构建 Release 签名包并通过 `codesign --verify --deep --strict --verbose=2`；调试版与签名 Release 版 `assetcrate-library` 下 `npm --prefix mcp test` 均为 10/10 全通过（含端到端导入、改版、`project_sync_status` 过期检出、第 8 阶段 JPEG `@2x` 转换增量交付及安全撤销回滚）。

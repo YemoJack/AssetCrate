@@ -84,7 +84,10 @@ extension LibraryStore {
 
     static func updateOriginal(_ id: String, input: URL?, in location: URL,
                                sourceKind: AssetVersion.Source? = nil, restoredFrom: Int? = nil,
+                               note: String? = nil,
                                expectedFingerprint: String? = nil, acceptingNewBaseline: Bool = false,
+                               verifyInLock: ((Database, LibraryAsset, FileState, String, String) throws -> Void)? = nil,
+                               onCommit: ((Database, Int?) throws -> Void)? = nil,
                                checkpoint: (OriginalUpdateCheckpoint) throws -> Void = { _ in },
                                trash: (URL) throws -> Void) async throws -> OriginalUpdateResult {
         try Task.checkCancellation()
@@ -148,6 +151,10 @@ extension LibraryStore {
                   let verified = try prepared.state.revalidateSource(source, hash: prepared.hash, verifyHash: true)
             else { throw OriginalUpdateError.changed }
 
+            if let verifyInLock {
+                try queue.read { db in try verifyInLock(db, current, verified, oldHash, prepared.hash) }
+            }
+
             if let restoredFrom {
                 let history = try queue.read { try VersionStorage.history(for: id, db: $0) }
                 guard history?.versions.contains(where: { $0.number == restoredFrom && $0.sha256 == prepared.hash }) == true
@@ -185,7 +192,7 @@ extension LibraryStore {
             guard !appendVersion || !overflow else { throw AssetVersionError.invalidManifest }
             let version = appendVersion
                 ? AssetVersion(number: nextVersion, original: original, prepared: prepared,
-                               source: versionSource, restoredFrom: restoredFrom)
+                               source: versionSource, restoredFrom: restoredFrom, note: note)
                 : nil
             var update = OriginalUpdate(id: token, assetID: id, original: original, oldThumbnail: current.thumbnailPath,
                                         newThumbnail: thumbnail.lastPathComponent, oldIdentity: previous?.identity ?? "",
@@ -221,6 +228,7 @@ extension LibraryStore {
                                           published.identity, prepared.hash, prepared.generation, prepared.media.durationMS,
                                           published.modification, published.change, id])
                     try version?.confirm(for: id, db: db)
+                    try onCommit?(db, version?.number)
                     try update.setPhase(.committed, db: db)
                 }
             } catch {

@@ -18,16 +18,24 @@ struct AgentReviewSheet: View {
             HSplitView {
                 List(batches, selection: $selection) { batch in
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("\(batch.assetCount) 项素材 · \(label(batch.status))")
+                        Text("\(batch.summaryTitle) · \(label(batch.status))")
                         Text(Date(timeIntervalSince1970: Double(batch.createdAt) / 1000).formatted())
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .tag(batch.id)
                 }
-                .frame(minWidth: 185)
+                .frame(minWidth: 210)
                 if let batch {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(batch.id).font(.caption.monospaced()).textSelection(.enabled)
+                        HStack(spacing: 8) {
+                            Text(kindLabel(batch.batchKind))
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(kindTint(batch.batchKind).opacity(0.14), in: Capsule())
+                                .foregroundStyle(kindTint(batch.batchKind))
+                            Text(batch.id).font(.caption.monospaced()).textSelection(.enabled)
+                        }
                         Text(batch.projects.isEmpty ? "仅素材库" : batch.projects.map(\.name).joined(separator: "、"))
                             .font(.headline)
                         ScrollView {
@@ -37,10 +45,10 @@ struct AgentReviewSheet: View {
                         }
                     }
                     .padding(.leading, 10)
-                    .frame(minWidth: 375)
+                    .frame(minWidth: 400)
                 } else {
                     ContentUnavailableView("没有待处理的 Agent 批次", systemImage: "checklist")
-                        .frame(minWidth: 375)
+                        .frame(minWidth: 400)
                 }
             }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
@@ -65,7 +73,40 @@ struct AgentReviewSheet: View {
             Button("批准") { review(batch, approve: true) }
             Button("取消", role: .cancel) {}
         } message: { batch in
-            Text("此批次涉及 \(batch.assetCount) 项素材。批准后，该 Agent 批次可以提交所显示的修改。")
+            Text(confirmMessage(for: batch))
+        }
+    }
+
+    private func kindLabel(_ kind: AgentBatch.Kind) -> String {
+        switch kind {
+        case .metadata: "标注与归类"
+        case .importAssets: "导入新素材"
+        case .updateOriginal: "更新托管原件"
+        }
+    }
+
+    private func kindTint(_ kind: AgentBatch.Kind) -> Color {
+        switch kind {
+        case .metadata: .secondary
+        case .importAssets: .accentColor
+        case .updateOriginal: .orange
+        }
+    }
+
+    private func confirmMessage(for batch: AgentBatch) -> String {
+        let undo = batch.status == .applied
+        switch batch.batchKind {
+        case .metadata:
+            return "此批次涉及 \(batch.assetCount) 项素材。批准后，该 Agent 批次可以提交所显示的修改。"
+        case .importAssets:
+            return undo
+                ? "此批次涉及 \(batch.assetCount) 项导入记录。批准后，新建托管原件将被移入废纸篓并撤销对应归属。"
+                : "此批次将导入 \(batch.assetCount) 项文件（保留源文件，重复内容按 SHA-256 复用）。批准后可由 Agent 提交执行。"
+        case .updateOriginal:
+            let name = batch.originalUpdate?.assetName ?? "1 项素材"
+            return undo
+                ? "批准后，将通过版本恢复将 \(name) 切回改版前版本（保留全部历史快照）。"
+                : "批准后，\(name) 的托管原件将被更新并登记为新版本，旧版会完整保留在版本历史中。"
         }
     }
 
