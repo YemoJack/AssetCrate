@@ -14,7 +14,7 @@ function result(data: Record<string, unknown>) {
 }
 
 export function createMcpServer(library: Library) {
-  const server = new McpServer({ name: 'assetcrate', version: '0.9.6' });
+  const server = new McpServer({ name: 'assetcrate', version: '0.9.7' });
   const changes = libraryCommands(library);
 
   server.registerTool('search_assets', {
