@@ -193,7 +193,7 @@ test('runs the executable as a stdio MCP server and calls all six read tools', {
   await client.connect(transport);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.filter(tool => tool.annotations?.readOnlyHint).map(tool => tool.name).sort(),
-    ['find_duplicates', 'get_asset', 'library_info', 'list_categories', 'list_projects', 'list_sync_targets', 'search_assets']);
+    ['find_duplicates', 'get_asset', 'library_info', 'list_categories', 'list_projects', 'list_smart_views', 'list_sync_targets', 'search_assets']);
   assert.deepEqual(tools.filter(tool => !tool.annotations?.readOnlyHint).map(tool => tool.name).sort(),
     ['apply_changes', 'propose_changes', 'sync_project_assets', 'undo_changes']);
   for (const [name, key] of [['search_assets', 'shared'], ['propose_changes', 'shared'], ['sync_project_assets', 'includeShared']]) {
@@ -217,6 +217,14 @@ test('runs the executable as a stdio MCP server and calls all six read tools', {
   assert.equal((await call('list_projects', {})).projects.length, 2);
   assert.equal((await call('list_categories', { projectId: 'game' })).categories.length, 2);
   assert.deepEqual((await call('list_sync_targets', { projectId: 'game' })).targets, []);
+  assert.deepEqual((await call('list_smart_views', {})).smartViews, []);
+  // Phase 9.2 structured query syntax via MCP search_assets.
+  const structured = await call('search_assets', { query: 'rating:>=4 is:favorite format:png model:青色水墨 -tag:draft' });
+  assert.deepEqual(structured.assets.map(asset => asset.id), ['forest']);
+  const unassigned = await call('search_assets', { query: 'unassigned:true format:jpg' });
+  assert.deepEqual(unassigned.assets.map(asset => asset.id), ['sky']);
+  const excluded = await call('search_assets', { query: 'kind:image -森林 format:png' });
+  assert.deepEqual(excluded.assets.map(asset => asset.id), ['cave']);
   assert.equal((await call('library_info', {})).vaultPath, vault);
   assert.equal((await call('find_duplicates', {})).total, 1);
 });

@@ -4,6 +4,7 @@ import { basename, dirname, extname, isAbsolute, join, normalize, relative, sep 
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import type { PageInput, SearchInput } from './queries.js';
+import { matchesSearchClauses, parseSearchQuery } from './searchQuery.js';
 
 const indexName = 'dev-asset-vault.sqlite';
 const profileNames = ['AssetCrate', 'dev-asset-vault', 'Electron'];
@@ -268,16 +269,39 @@ class LibraryReader {
       parameters.push(filters.mediaKind);
     }
     if (filters.query || filters.tags?.length) {
-      const term = folded(filters.query ?? '');
+      const parsedClauses = parseSearchQuery(filters.query ?? '');
       const requiredTags = (filters.tags ?? []).map(folded);
-      this.db.function('asset_matches', { deterministic: true }, (name, notes, rawTags, generation) => {
-        const labels = tags(String(rawTags));
-        const labelsFolded = labels.map(folded);
-        const parameters = term ? Object.values(imageGeneration(typeof generation === 'string' ? generation : null) ?? {}) : [];
-        return Number(requiredTags.every(tag => labelsFolded.includes(tag))
-          && (!term || folded([name, notes, ...labels, ...parameters].join(' ')).includes(term)));
-      });
-      clauses.push(`asset_matches(a.name, a.notes, a.tags_json, ${this.field('generation_json', 'NULL')})`);
+      const versionExpr = this.tables.has('asset_versions')
+        ? '(SELECT COUNT(*) FROM asset_versions av WHERE av.asset_id = a.id)'
+        : '0';
+      const assignedExpr = this.tables.has('project_assets')
+        ? 'EXISTS (SELECT 1 FROM project_assets pa WHERE pa.asset_id = a.id)'
+        : '0';
+      this.db.function('asset_matches', { deterministic: true },
+        (name, notes, rawTags, generation, mimeType, width, height, size, rating, favorite, versionCount, assigned) => {
+          const labels = tags(String(rawTags));
+          const labelsFolded = labels.map(folded);
+          if (!requiredTags.every(tag => labelsFolded.includes(tag))) return 0;
+          const mime = String(mimeType);
+          const matched = matchesSearchClauses(parsedClauses, {
+            name: String(name),
+            notes: String(notes),
+            tags: labels,
+            generation: imageGeneration(typeof generation === 'string' ? generation : null),
+            mimeType: mime,
+            mediaKind: assetMediaKind(mime),
+            width: Number(width ?? 0),
+            height: Number(height ?? 0),
+            size: Number(size ?? 0),
+            rating: Number(rating ?? 0),
+            favorite: Boolean(favorite),
+            versionCount: Number(versionCount ?? 0),
+            assigned: Boolean(assigned),
+          });
+          return Number(matched);
+        });
+      clauses.push(`asset_matches(a.name, a.notes, a.tags_json, ${this.field('generation_json', 'NULL')},
+        a.mime_type, a.width, a.height, a.size, a.rating, a.favorite, ${versionExpr}, ${assignedExpr})`);
     }
     if (filters.format) {
       const jpegExtension = (value: string) => value === 'jpeg' ? 'jpg' : value;
@@ -434,6 +458,42 @@ class LibraryReader {
     return results;
   }
 
+  smartViews() {
+    if (!this.tables.has('assetcrate_smart_views')) return [];
+    const parseFilter = (raw: unknown) => {
+      if (typeof raw !== 'string' || !raw) {
+        return { mediaKind: null, format: null, tag: null, minRating: 0, favoritesOnly: false };
+      }
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return { mediaKind: null, format: null, tag: null, minRating: 0, favoritesOnly: false };
+        }
+        const obj = parsed as Record<string, unknown>;
+        return {
+          mediaKind: typeof obj.mediaKind === 'string' ? obj.mediaKind : null,
+          format: typeof obj.format === 'string' ? obj.format : null,
+          tag: typeof obj.tag === 'string' ? obj.tag : null,
+          minRating: typeof obj.minRating === 'number' ? Math.max(0, Math.min(5, Math.trunc(obj.minRating))) : 0,
+          favoritesOnly: Boolean(obj.favoritesOnly),
+        };
+      } catch {
+        return { mediaKind: null, format: null, tag: null, minRating: 0, favoritesOnly: false };
+      }
+    };
+    return this.db.prepare(`SELECT id, name, symbol, query, filter_json, sort_order, created_at, updated_at
+      FROM assetcrate_smart_views ORDER BY sort_order ASC, created_at ASC, id ASC`).all().map(row => ({
+      id: String(row.id),
+      name: String(row.name),
+      symbol: String(row.symbol),
+      query: String(row.query ?? ''),
+      filter: parseFilter(row.filter_json),
+      sortOrder: Number(row.sort_order ?? 0),
+      createdAt: Number(row.created_at ?? 0),
+      updatedAt: Number(row.updated_at ?? 0),
+    }));
+  }
+
   info() {
     const assetCount = Number(this.db.prepare('SELECT COUNT(*) AS count FROM assets').get()?.count);
     return { indexPath: this.index, vaultPath: this.vault.root, assetsPath: this.vault.assets, assetCount };
@@ -471,6 +531,7 @@ export function openLibrary(configuredIndex = process.env.ASSETCRATE_INDEX) {
     projects: (includeArchived: boolean) => read(reader => reader.projects(includeArchived)),
     categories: (projectId: string) => read(reader => reader.categories(projectId)),
     syncTargets: (projectId: string, categoryId?: string) => read(reader => reader.syncTargets(projectId, categoryId)),
+    smartViews: () => read(reader => reader.smartViews()),
     info: () => read(reader => reader.info()),
     duplicates: (input: PageInput) => read(reader => reader.duplicates(input)),
   };

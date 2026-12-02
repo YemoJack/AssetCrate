@@ -18,8 +18,9 @@ export function createMcpServer(library: Library) {
   const changes = libraryCommands(library);
 
   server.registerTool('search_assets', {
-    description: 'Search AssetCrate assets by project, category (including descendants by default), keyword, exact tags, '
-      + 'review status, favorite flag, rating, MIME type or file extension. Returns paginated assets and local file paths.',
+    description: 'Search AssetCrate assets by project, category (including descendants by default), keyword or structured query syntax '
+      + '(e.g. rating:>=4 -tag:draft has:versions width:>=1024 size:>2mb format:png kind:image is:favorite unassigned:true prompt:...), '
+      + 'exact tags, review status, favorite flag, rating, MIME type or file extension. Returns paginated assets and local file paths.',
     annotations: readOnly,
     inputSchema: searchInput,
   }, input => result(library.search(input)));
@@ -53,6 +54,12 @@ export function createMcpServer(library: Library) {
     annotations: readOnly,
     inputSchema: z.object({ projectId: identifier, categoryId: identifier.optional() }),
   }, ({ projectId, categoryId }) => result({ targets: library.syncTargets(projectId, categoryId) }));
+
+  server.registerTool('list_smart_views', {
+    description: 'List saved Smart Views in the AssetCrate library, including each view’s structured query and filter rules.',
+    annotations: readOnly,
+    inputSchema: z.object({}),
+  }, () => result({ smartViews: library.smartViews() }));
 
   server.registerTool('library_info', {
     description: 'Return the current AssetCrate index path, vault location and indexed asset count.',

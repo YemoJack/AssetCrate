@@ -22,6 +22,7 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
     public let generation: ImageGenerationMetadata?
     public let durationMS: Int64?
     public let currentVersion: Int?
+    public let versionCount: Int
     public let hasUnconfirmedOriginal: Bool
     let fileIdentity: String?
     let contentHash: String?
@@ -54,6 +55,7 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
         fileModified = row["file_modified"]
         fileChanged = row["file_changed"]
         currentVersion = row["current_version"]
+        versionCount = (row["version_count"] as Int?) ?? (currentVersion == nil ? 0 : 1)
         hasUnconfirmedOriginal = (row["file_status"] as String?) == "pending_version"
         let tagsJSON: String = row["tags_json"]
         tags = (try? JSONDecoder().decode([String].self, from: Data(tagsJSON.utf8))) ?? []
@@ -81,6 +83,7 @@ public struct LibraryMembership: Sendable {
 
 public enum LibraryScope: Hashable, Sendable {
     case all, unassigned, favorites
+    case smartView(String)
     case project(String), uncategorized(String), category(String, String)
 }
 
@@ -92,15 +95,20 @@ public struct LibrarySnapshot: Sendable {
     public let projects: [LibraryProject]
     public let categories: [LibraryCategory]
     public let memberships: [LibraryMembership]
+    public let smartViews: [SmartView]
     public let projectCountByAsset: [String: Int]
     public let hasPendingVaultMove: Bool
     public let originalBackups: [OriginalBackup]
 
     public func matching(_ scope: LibraryScope, query: String) -> [LibraryAsset] {
         let allowedIDs: Set<String>?
+        var activeSmartView: SmartView?
         switch scope {
         case .all, .favorites, .unassigned:
             allowedIDs = nil
+        case .smartView(let id):
+            allowedIDs = nil
+            activeSmartView = smartViews.first { $0.id == id }
         case .project(let projectID):
             allowedIDs = Set(memberships.filter { $0.projectID == projectID }.map(\.assetID))
         case .uncategorized(let projectID):
@@ -118,18 +126,25 @@ public struct LibrarySnapshot: Sendable {
                 member.projectID == projectID && member.categoryID.map(categoryIDs.contains) == true
             }.map(\.assetID))
         }
-        let assigned = scope == .unassigned ? Set(memberships.map(\.assetID)) : []
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if case .smartView = scope, activeSmartView == nil { return [] }
+        let parsedQuery = AssetSearchQuery.parse(query)
+        let smartViewParsed = activeSmartView.map { AssetSearchQuery.parse($0.query) }
+        let needsAssigned = scope == .unassigned || parsedQuery.needsAssignmentSet || (smartViewParsed?.needsAssignmentSet == true)
+        let assigned = needsAssigned ? Set(memberships.map(\.assetID)) : []
         return assets.filter { asset in
             guard allowedIDs?.contains(asset.id) ?? true else { return false }
             switch scope {
             case .unassigned where assigned.contains(asset.id),
                  .favorites where !asset.favorite:
                 return false
+            case .smartView:
+                guard let view = activeSmartView,
+                      view.filter.matches(asset),
+                      smartViewParsed?.matches(asset, assignedAssetIDs: assigned) != false else { return false }
             default:
-                return term.isEmpty || ([asset.name, asset.notes] + asset.tags + [asset.generation?.searchableText ?? ""]).joined(separator: " ")
-                    .localizedCaseInsensitiveContains(term)
+                break
             }
+            return parsedQuery.matches(asset, assignedAssetIDs: assigned)
         }
     }
 
@@ -260,9 +275,12 @@ public enum LibraryStore {
             ("sha256", "NULL"), ("file_modified", "NULL"),
             ("current_version", "NULL"), ("file_status", "NULL"), ("file_changed", "NULL"),
         ].map { name, fallback in columns.contains(name) ? name : "\(fallback) AS \(name)" }.joined(separator: ", ")
+        let versionCountColumn = try db.tableExists("asset_versions")
+            ? "(SELECT COUNT(*) FROM asset_versions av WHERE av.asset_id = assets.id) AS version_count"
+            : "0 AS version_count"
         let assets = try Row.fetchAll(db, sql: """
             SELECT id, name, file_path, thumbnail_path, mime_type, width, height, size,
-                   imported_at, rating, review_status, favorite, notes, tags_json, \(optional)
+                   imported_at, rating, review_status, favorite, notes, tags_json, \(optional), \(versionCountColumn)
             FROM assets ORDER BY imported_at DESC, id DESC
             """).map(LibraryAsset.init)
         let projects: [LibraryProject] = try db.tableExists("projects")
@@ -277,12 +295,14 @@ public enum LibraryStore {
             ? Row.fetchAll(db, sql: "SELECT project_id, category_id, asset_id FROM project_assets")
                 .map { LibraryMembership(projectID: $0["project_id"], categoryID: $0["category_id"], assetID: $0["asset_id"]) }
             : []
+        let smartViews = try SmartViewStore.loadAll(db: db)
         let (vault, managed) = try vaultLocation(db: db, profile: index.deletingLastPathComponent())
         let pendingMove = try db.tableExists("assetcrate_vault_move") &&
             Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM assetcrate_vault_move WHERE id = 1)") == true
         let counts = memberships.reduce(into: [String: Int]()) { $0[$1.assetID, default: 0] += 1 }
         return LibrarySnapshot(indexURL: index, vaultURL: vault, assetsURL: managed, assets: assets,
                                projects: projects, categories: categories, memberships: memberships,
+                               smartViews: smartViews,
                                projectCountByAsset: counts, hasPendingVaultMove: pendingMove,
                                originalBackups: try OriginalUpdate.backups(in: db))
     }

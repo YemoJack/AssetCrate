@@ -8,7 +8,7 @@ AssetCrate 是一款面向开发者的 macOS 素材管理应用。图片、视�
 
 - **布局**。左栏顶部显示 Logo 和当前项目名，全库视图显示 AssetCrate。点击名称可打开素材库操作。两侧栏可独立收放，素材卡片随布局平滑移动和缩放，并按当前排序排列。「添加」、筛选和视图按钮在素材工具栏右侧，空页面的工具栏也固定在顶部。
 - **导入**。工具栏的「添加」、空素材区的「导入素材」和「文件」菜单都提供复制导入、从剪贴板导入和移入托管库。用 `⌘⇧V` 可把图片或已复制的文件和文件夹导入当前位置。支持 PNG、JPEG、WebP、GIF、HEIC/HEIF、TIFF、BMP、ICO、PSD、SVG，WAV、MP3、M4A、AAC、AIFF、FLAC、CAF、Ogg 音频（Vorbis 和 Opus，扩展名为 `.ogg`、`.oga` 或 `.opus`），MP4、MOV、M4V，PDF，TTF、OTF、TTC，以及 GLB、USDZ、OBJ。导入按 SHA-256 去重。移入库时会先校验托管副本并保存索引，再尝试将源文件移到废纸篓。处理期间可在侧栏或「文件 → 取消素材处理」取消，已提交的素材会保留。
-- **整理与筛选**。可按文件名、标签、备注和 PNG 生图参数搜索。搜索框中的筛选菜单支持媒体大类、具体格式、收藏、标签和最低评分，已选条件会列在搜索词下方，可逐项移除。详情栏点标签旁的「＋」可查看最近使用的标签、搜索已有标签或输入新标签，也可用逗号分隔并回车添加多个标签。点标签旁的「×」逐个移除，备注在离开输入框时自动保存有改动的内容。已有 PNG 可用「文件 → 索引已有 PNG 的生图参数」补录。用 `⌘K` 聚焦搜索，`⌘A` 选中当前结果，按 `1`–`5` 评分。
+- **整理与筛选**。可按文件名、标签、备注和 PNG 生图参数搜索，也支持结构化搜索语法（如 `tag:UI`、`-tag:draft`、`format:png`、`kind:image`、`rating:>=4`、`is:favorite`、`has:versions`、`versions:>=2`、`width:>=1024`、`size:>5mb`、`unassigned:true`、`prompt:`、`model:` 和 `-排除词`），搜索框旁提供语法速查弹窗。搜索框中的筛选菜单支持媒体大类、具体格式、收藏、标签和最低评分，已选条件会列在搜索词下方，可逐项移除，也可一键将当前搜索词与筛选条件保存为左侧栏的「智能视图」（实时显示动态匹配数量，并镜像至 `.assetcrate-projects.json` 以支持重建索引恢复）。详情栏点标签旁的「＋」可查看最近使用的标签、搜索已有标签或输入新标签，也可用逗号分隔并回车添加多个标签。点标签旁的「×」逐个移除，备注在离开输入框时自动保存有改动的内容。已有 PNG 可用「文件 → 索引已有 PNG 的生图参数」补录。用 `⌘K` 聚焦搜索，`⌘A` 选中当前结果，按 `1`–`5` 评分。
 - **项目与分类**。可新建项目并建立可移动的多级分类。归档项目从侧栏移入「设置 → 归档项目」，可恢复或删除。删除归档项目时，独有素材移入废纸篓，其他项目仍在使用的素材及其归属会保留。删除活跃项目会将素材留在库中。同一素材可加入多个项目，各项目独立选择分类并共用托管原文件。详情栏可搜索并勾选项目或分类，点击归属卡片可跳到对应位置。也可通过拖拽归类或用底部操作栏批量整理。
 - **预览**。在「设置 → 格式设置」为每个媒体大类配置空格快看和双击打开的默认方式。单独添加的格式例外优先，空格和双击可以各自沿用大类默认。大类选用内置规则时，PDF、PSD、多页 TIFF 和 USDZ 默认用 Quick Look 快看，PDF 默认双击交给 macOS「预览」。点击详情缩略图沿用双击设置，`⌘↩` 直接用系统默认应用打开所选原件。应用内图片预览支持适窗、100% 缩放、放大后拖动平移和方向键切换。棋盘格默认用于带透明像素的图片，图片预览也可手动选背景。音频和视频支持播放、暂停和定位，视频还可静音。字体支持自定义样张与字号。应用内 3D 模型可旋转和缩放，GLB 需内嵌资源，OBJ 支持单文件几何体预览。
 - **使用素材**。右键点击素材卡片或列表行，可重命名、复制文件、复制绝对路径、在 Finder 中显示、导出、用默认应用打开或删除素材。详情栏文件名旁的铅笔也可重命名。托管素材会同步更新文件名和库索引，旧外链的名称保存在索引中。详情栏的按钮栏提供打开、复制、导出、访达定位等操作。「更多」可向下展开，可在「设置 → 详情栏」按住按钮名称拖动排序。复制文件后，可在 Finder 的目标文件夹中按 `⌘V` 粘贴。支持的图片可通过右键菜单「复制为 PNG」复制图像数据。拖到侧栏可以归类。
@@ -71,7 +71,7 @@ args = ["/absolute/path/to/DevAssetVault/mcp/dist/index.js"]
 ASSETCRATE_INDEX = "/absolute/path/to/dev-asset-vault.sqlite"
 ```
 
-先用 `list_projects`、`list_categories` 和 `list_sync_targets` 取得项目、分类或已保存交付目标的 ID，再用 `search_assets` 组合筛选。可叠加媒体大类 `mediaKind`（`image`、`audio`、`model`、`video`、`document`、`font`）、扩展名 `format` 和 `mimeType`。项目分类默认包含子分类，多个标签需要全部匹配。素材结果包含媒体大类及可用的原文件和预览路径，`find_duplicates` 按索引中已有的 SHA-256 分组。用 `sync_project_assets` 将项目或分类范围内的素材交付到指定的本地工程目录。
+先用 `list_projects`、`list_categories`、`list_sync_targets` 和 `list_smart_views` 取得项目、分类、已保存交付目标或智能视图，再用 `search_assets` 组合筛选（`query` 同样支持与桌面端一致的结构化搜索语法）。可叠加媒体大类 `mediaKind`（`image`、`audio`、`model`、`video`、`document`、`font`）、扩展名 `format` 和 `mimeType`。项目分类默认包含子分类，多个标签需要全部匹配。素材结果包含媒体大类及可用的原文件和预览路径，`find_duplicates` 按索引中已有的 SHA-256 分组。用 `sync_project_assets` 将项目或分类范围内的素材交付到指定的本地工程目录。
 
 调用 `sync_project_assets` 时可传 `targetId` 复用已保存目标的目录与规则，或传 `destination` 并按需叠加内联 `filters`、`layout`、`naming` 和 `transform`（图片格式、质量、最大边、多倍图与剥离元数据）。传 `mode: "preview"` 查看差异，传 `mode: "incremental"` 执行增量同步并默认跳过冲突；省略 `mode` 时沿用原有复制和编号避让行为。签名包内的原生助手也接受相同请求，把 JSON 写入 `assetcrate-library sync <索引路径>` 的标准输入即可。
 
@@ -104,4 +104,4 @@ swift build --package-path macos --scratch-path build --product assetcrate-libra
 ASSETCRATE_LIBRARY_CLI="$PWD/build/debug/assetcrate-library" npm --prefix mcp test
 ```
 
-在具有辅助功能权限的图形会话中运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2`，可采样签名包的启动和物理内存。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐测试窗口。显示器支持 HiDPI 时，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 临时切换倍率。历史验收记录见 [阶段性计划（阶段 1–4）](docs/plans/phase-1-to-4-plan.md) 和 [第五阶段计划](docs/plans/phase-5-asset-types-plan.md)。素材更新、工程同步、版本管理及交付管线的验收记录见 [第六阶段：素材更新与工程增量同步](docs/plans/phase-6-asset-updates-and-sync-plan.md)、[第七阶段：托管素材版本管理](docs/plans/phase-7-asset-versioning-plan.md) 和 [第八阶段：工程交付管线升级](docs/plans/phase-8-delivery-pipeline-plan.md)。第九阶段规划与进展见 [第九阶段：版本对比、空间治理与智能视图](docs/plans/phase-9-versions-and-smart-views-plan.md)。
+在具有辅助功能权限的图形会话中运行 `./macos/benchmark.sh 1` 或 `./macos/benchmark.sh 2`，可采样签名包的启动和物理内存。使用 `ASSETCRATE_BENCH_COMPACT=1` 对齐测试窗口。显示器支持 HiDPI 时，可用 `ASSETCRATE_BENCH_TEMPORARY_MODE=1` 临时切换倍率。历史验收记录见 [阶段性计划（阶段 1–4）](docs/plans/phase-1-to-4-plan.md) 和 [第五阶段计划](docs/plans/phase-5-asset-types-plan.md)。素材更新、工程同步、版本管理、交付管线与智能视图的验收记录见 [第六阶段：素材更新与工程增量同步](docs/plans/phase-6-asset-updates-and-sync-plan.md)、[第七阶段：托管素材版本管理](docs/plans/phase-7-asset-versioning-plan.md)、[第八阶段：工程交付管线升级](docs/plans/phase-8-delivery-pipeline-plan.md) 和 [第九阶段：版本对比、空间治理与智能视图](docs/plans/phase-9-versions-and-smart-views-plan.md)。

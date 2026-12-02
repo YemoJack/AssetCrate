@@ -48,10 +48,14 @@ private struct PortableCatalog: Codable {
     var schemaVersion = 1
     let projects: [Project]
     let categories: [Category]
+    let smartViews: [SmartView]?
 
     func restore(db: Database) throws {
         guard schemaVersion == 1, Set(projects.map(\.id)).count == projects.count,
               Set(categories.map(\.id)).count == categories.count else { throw PortableMetadataError.invalid }
+        if let smartViews {
+            guard Set(smartViews.map(\.id)).count == smartViews.count else { throw PortableMetadataError.invalid }
+        }
         let byID = Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0) })
         let projectIDs = Set(projects.map(\.id))
         for category in categories {
@@ -72,6 +76,9 @@ private struct PortableCatalog: Codable {
         for category in categories {
             try db.execute(sql: "INSERT INTO project_categories VALUES (?, ?, ?, ?, ?)",
                            arguments: [category.id, category.projectId, category.parentId, category.name, category.name.lowercased()])
+        }
+        if let smartViews, !smartViews.isEmpty {
+            try SmartViewStore.restore(smartViews, in: db)
         }
     }
 }
@@ -132,6 +139,16 @@ func preparePortableMetadata(_ db: Database) throws {
                 """)
         }
     }
+    if try db.tableExists("assetcrate_smart_views") {
+        for operation in ["INSERT", "UPDATE", "DELETE"] {
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS assetcrate_mirror_smart_views_\(operation)
+                AFTER \(operation) ON assetcrate_smart_views BEGIN
+                    UPDATE assetcrate_mirror_state SET catalog_dirty = 1 WHERE id = 1;
+                END;
+                """)
+        }
+    }
 }
 
 func flushPortableMetadata(in index: URL, queue: DatabaseQueue) throws -> PortableMetadataResult {
@@ -155,7 +172,9 @@ func flushPortableMetadata(in index: URL, queue: DatabaseQueue) throws -> Portab
                 let categories = try Row.fetchAll(db, sql: "SELECT * FROM project_categories ORDER BY id").map {
                     PortableCatalog.Category(id: $0["id"], projectId: $0["project_id"], parentId: $0["parent_id"], name: $0["name"])
                 }
-                return PortableCatalog(projects: projects, categories: categories)
+                let smartViews = try SmartViewStore.loadAll(db: db)
+                return PortableCatalog(projects: projects, categories: categories,
+                                       smartViews: smartViews.isEmpty ? nil : smartViews)
             }
             let url = vault.appendingPathComponent(catalogName)
             if try statIfPresent(url) != nil {

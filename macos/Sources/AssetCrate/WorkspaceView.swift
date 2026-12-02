@@ -16,6 +16,9 @@ struct WorkspaceView: View {
     @State private var canvasSize = CGSize.zero
     @State private var projectDraft: ProjectDraft?
     @State private var projectDeletion: ProjectDeletion?
+    @State private var smartViewDraft: SmartViewDraft?
+    @State private var smartViewToDelete: SmartView?
+    @State private var showsSyntaxHelp = false
     @State private var syncDirectoryRevision = 0
     @State private var assetToLocate: String?
     @State private var assignment: AssignmentDraft?
@@ -170,6 +173,41 @@ struct WorkspaceView: View {
                 }
             }
         }
+        .sheet(item: $smartViewDraft) { draft in
+            if let snapshot = workspace.snapshot {
+                let allTags = Array(Set(snapshot.assets.flatMap(\.tags))).sorted {
+                    $0.localizedStandardCompare($1) == .orderedAscending
+                }
+                let allFormats = Array(Set(snapshot.assets.map(\.mimeType)))
+                    .sorted()
+                    .map { (mime: $0, label: AssetMedia.formatLabels[$0] ?? $0) }
+                SmartViewEditorSheet(draft: draft, snapshot: snapshot,
+                                     availableTags: allTags, availableFormats: allFormats) { input in
+                    workspace.saveSmartView(input)
+                    if case .create = draft {
+                        workspace.query = ""
+                        format = nil
+                        mediaKind = nil
+                        tag = nil
+                        rating = 0
+                        favoritesOnly = false
+                    }
+                }
+            }
+        }
+        .confirmationDialog("删除智能视图「\(smartViewToDelete?.name ?? "")」？",
+                            isPresented: Binding(get: { smartViewToDelete != nil }, set: { if !$0 { smartViewToDelete = nil } }),
+                            titleVisibility: .visible) {
+            if let target = smartViewToDelete {
+                Button("删除", role: .destructive) {
+                    smartViewToDelete = nil
+                    workspace.deleteSmartView(target)
+                }
+            }
+            Button("取消", role: .cancel) { smartViewToDelete = nil }
+        } message: {
+            Text("仅移除智能视图条件，不会影响任何素材文件或项目归属。")
+        }
         .alert(item: $workspace.feedback, content: alert)
     }
 
@@ -277,6 +315,8 @@ struct WorkspaceView: View {
                     sidebarRow(title: "我的收藏", symbol: "star.fill", count: favoriteCount, scope: .favorites)
 
                     if let snapshot {
+                        smartViewsSection(snapshot)
+
                         let active = snapshot.projects.filter { !$0.archived }
                         projectSectionHeader
                         if active.isEmpty {
@@ -485,12 +525,53 @@ struct WorkspaceView: View {
         format != nil || mediaKind != nil || tag != nil || rating > 0 || favoritesOnly
     }
 
+    private func smartViewsSection(_ snapshot: LibrarySnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Text("智能视图")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button {
+                    smartViewDraft = .create(
+                        query: workspace.query,
+                        filter: SmartViewFilter(mediaKind: mediaKind, format: format, tag: tag,
+                                                minRating: rating, favoritesOnly: favoritesOnly)
+                    )
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(HoverButtonStyle(cornerRadius: 5))
+                .help("新建智能视图")
+                .disabled(workspace.loading)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 12)
+            .padding(.bottom, 2)
+
+            ForEach(snapshot.smartViews) { view in
+                let count = snapshot.matching(.smartView(view.id), query: "").count
+                sidebarRow(title: view.name, symbol: view.symbol, count: count, scope: .smartView(view.id))
+                    .contextMenu {
+                        Button("编辑智能视图…") { smartViewDraft = .edit(view) }
+                        Divider()
+                        Button("删除智能视图…", role: .destructive) { smartViewToDelete = view }
+                    }
+            }
+        }
+    }
+
     private var scopeTitle: String {
         guard let snapshot = workspace.snapshot else { return "AssetCrate" }
         switch workspace.scope {
         case .all: return "全部素材"
         case .unassigned: return "未归类"
         case .favorites: return "我的收藏"
+        case .smartView(let id):
+            return snapshot.smartViews.first { $0.id == id }?.name ?? "智能视图"
         case .project(let id):
             return snapshot.projects.first { $0.id == id }?.name ?? "项目"
         case .uncategorized(let id):
@@ -523,7 +604,7 @@ struct WorkspaceView: View {
                 .buttonStyle(HoverButtonStyle())
                 .keyboardShortcut("k")
                 .accessibilityLabel("聚焦素材搜索")
-                TextField("搜索文件名、标签、备注或提示词", text: $workspace.query)
+                TextField("搜索或输入语法（如 rating:>=4 -tag:draft）", text: $workspace.query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .focused($searching)
@@ -539,6 +620,42 @@ struct WorkspaceView: View {
                     }
                     .buttonStyle(HoverButtonStyle())
                     .accessibilityLabel("清除搜索")
+                }
+                Button { showsSyntaxHelp.toggle() } label: {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 28)
+                }
+                .buttonStyle(HoverButtonStyle())
+                .help("搜索语法速查")
+                .accessibilityLabel("搜索语法速查")
+                .popover(isPresented: $showsSyntaxHelp, arrowEdge: .bottom) {
+                    SearchSyntaxHelpPopover { snippet in
+                        let trimmed = workspace.query.trimmingCharacters(in: .whitespacesAndNewlines)
+                        workspace.query = trimmed.isEmpty ? snippet : "\(trimmed) \(snippet)"
+                        showsSyntaxHelp = false
+                        searching = true
+                    }
+                }
+                if (!workspace.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasFilters),
+                   workspace.snapshot != nil {
+                    Button {
+                        smartViewDraft = .create(
+                            query: workspace.query,
+                            filter: SmartViewFilter(mediaKind: mediaKind, format: format, tag: tag,
+                                                    minRating: rating, favoritesOnly: favoritesOnly)
+                        )
+                    } label: {
+                        Image(systemName: "bookmark.badge.plus")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 26, height: 28)
+                    }
+                    .buttonStyle(HoverButtonStyle())
+                    .help("保存当前条件为智能视图")
+                    .accessibilityLabel("保存当前条件为智能视图")
+                    .disabled(workspace.loading)
                 }
                 Rectangle().fill(subtleBorder).frame(width: 1, height: 14)
                 filters
@@ -565,7 +682,7 @@ struct WorkspaceView: View {
                 .padding(.bottom, 8)
             }
         }
-        .frame(maxWidth: 460)
+        .frame(maxWidth: 500)
         .background(pillFill, in: outline)
         .overlay(outline.strokeBorder(searching ? Color.accentColor.opacity(0.65) : subtleBorder,
                                       lineWidth: 1).allowsHitTesting(false))
@@ -810,6 +927,35 @@ struct WorkspaceView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                if case .smartView(let viewID) = workspace.scope,
+                   let view = workspace.snapshot?.smartViews.first(where: { $0.id == viewID }) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("智能视图条件").font(.caption).foregroundStyle(.secondary)
+                        if !view.query.isEmpty {
+                            Text(view.query)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                        let summary = smartViewFilterSummary(view.filter)
+                        if !summary.isEmpty {
+                            Text(summary).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Button {
+                            smartViewDraft = .edit(view)
+                        } label: {
+                            Label("编辑智能视图…", systemImage: "slider.horizontal.3")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .background(pillFill, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(subtleBorder, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(workspace.loading)
+                        .padding(.top, 2)
+                    }
+                }
+
                 if case .project(let projectID) = workspace.scope, let snapshot = workspace.snapshot {
                     let archived = snapshot.projects.first(where: { $0.id == projectID })?.archived == true
                     ProjectSyncTargetsSection(
@@ -850,6 +996,16 @@ struct WorkspaceView: View {
             }
             .padding(16)
         }
+    }
+
+    private func smartViewFilterSummary(_ filter: SmartViewFilter) -> String {
+        var parts: [String] = []
+        if let kind = filter.mediaKind { parts.append("类型 \(kind.label)") }
+        if let format = filter.format { parts.append("格式 \(AssetMedia.formatLabels[format] ?? format)") }
+        if let tag = filter.tag { parts.append("标签 \(tag)") }
+        if filter.minRating > 0 { parts.append("至少 \(filter.minRating) 星") }
+        if filter.favoritesOnly { parts.append("仅收藏") }
+        return parts.joined(separator: " · ")
     }
 
     private func chromeIconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {

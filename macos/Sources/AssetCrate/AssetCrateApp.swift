@@ -341,6 +341,7 @@ final class Workspace: ObservableObject {
 
     private func acceptsImport(into target: LibraryScope) -> Bool {
         guard let snapshot else { return false }
+        if case .smartView = target { return false }
         guard let project = target.projectID else { return true }
         return snapshot.projects.contains { $0.id == project && !$0.archived }
     }
@@ -415,6 +416,26 @@ final class Workspace: ObservableObject {
                 self.scope = .all
             } else if navigate, let destination {
                 self.scope = destination
+            }
+        }
+    }
+
+    func saveSmartView(_ input: SmartViewInput, navigate: Bool = true) {
+        perform("无法保存智能视图") { index in
+            try LibraryStore.saveSmartView(input, in: index)
+        } completed: { [weak self] saved in
+            guard let self, navigate else { return }
+            self.scope = .smartView(saved.id)
+        }
+    }
+
+    func deleteSmartView(_ view: SmartView) {
+        perform("无法删除智能视图") { index in
+            try LibraryStore.deleteSmartView(id: view.id, in: index)
+        } completed: { [weak self] _ in
+            guard let self else { return }
+            if self.scope == .smartView(view.id) {
+                self.scope = .all
             }
         }
     }
