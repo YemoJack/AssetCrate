@@ -26,12 +26,24 @@ export function createMcpServer(library: Library) {
   }, input => result(library.search(input)));
 
   server.registerTool('get_asset', {
-    description: 'Get one AssetCrate asset by ID, including metadata, project memberships, and usable original and preview paths when available.',
+    description: 'Get one AssetCrate asset by ID, including metadata, version summary, project memberships, and usable original and preview paths when available.',
     annotations: readOnly,
     inputSchema: z.object({ id: identifier }),
   }, ({ id }) => {
     const asset = library.getAsset(id);
     return asset ? result({ asset }) : {
+      isError: true,
+      content: [{ type: 'text' as const, text: 'Asset not found.' }],
+    };
+  });
+
+  server.registerTool('list_asset_versions', {
+    description: 'List the full version timeline for a managed AssetCrate asset, including currentVersion, verified read-only snapshot paths, and deduplicated version storage summary.',
+    annotations: readOnly,
+    inputSchema: z.object({ assetId: identifier }),
+  }, ({ assetId }) => {
+    const history = library.assetVersions(assetId);
+    return history ? result(history) : {
       isError: true,
       content: [{ type: 'text' as const, text: 'Asset not found.' }],
     };
@@ -54,6 +66,104 @@ export function createMcpServer(library: Library) {
     annotations: readOnly,
     inputSchema: z.object({ projectId: identifier, categoryId: identifier.optional() }),
   }, ({ projectId, categoryId }) => result({ targets: library.syncTargets(projectId, categoryId) }));
+
+  server.registerTool('project_sync_status', {
+    description: 'Inspect read-only sync status across all saved engineering sync targets for a project (or a specific targetId/categoryId), reporting added, updated, unchanged, conflict, and removed counts without modifying engineering directories.',
+    annotations: readOnly,
+    inputSchema: z.strictObject({
+      projectId: identifier,
+      categoryId: identifier.optional(),
+      targetId: identifier.optional(),
+    }),
+  }, async ({ projectId, categoryId, targetId }) => {
+    const saved = library.syncTargets(projectId, categoryId);
+    const matched = targetId ? saved.filter(item => item.id === targetId) : saved;
+    if (targetId && matched.length === 0) {
+      return {
+        isError: true,
+        content: [{ type: 'text' as const, text: 'Sync target not found.' }],
+      };
+    }
+
+    const targets: Array<Record<string, unknown>> = [];
+    let upToDate = 0;
+    let withChanges = 0;
+    let withConflicts = 0;
+    let withErrors = 0;
+
+    for (const target of matched) {
+      try {
+        const preview = await changes.sync({
+          projectId: target.projectId,
+          categoryId: target.categoryId ?? undefined,
+          targetId: target.id,
+          mode: 'preview',
+        });
+        const entries = Array.isArray(preview.entries) ? preview.entries as Array<Record<string, unknown>> : [];
+        const counts = { added: 0, updated: 0, unchanged: 0, conflict: 0, removed: 0 };
+        const pendingChanges: Array<Record<string, unknown>> = [];
+        for (const entry of entries) {
+          const status = String(entry.status ?? '');
+          if (status in counts) counts[status as keyof typeof counts] += 1;
+          if (status !== 'unchanged') {
+            pendingChanges.push({
+              assetId: entry.assetId,
+              name: entry.name,
+              path: entry.path,
+              status,
+              variant: entry.variant ?? null,
+              deliveryMode: entry.deliveryMode ?? null,
+              sourceVersion: entry.sourceVersion ?? null,
+              targetVersion: entry.targetVersion ?? null,
+              deliveredVersion: entry.deliveredVersion ?? null,
+              canOverwrite: Boolean(entry.canOverwrite),
+              detail: entry.detail ?? null,
+            });
+          }
+        }
+        let status: 'up_to_date' | 'changes_pending' | 'conflicts' = 'up_to_date';
+        if (counts.conflict > 0) {
+          status = 'conflicts';
+          withConflicts += 1;
+        } else if (counts.added > 0 || counts.updated > 0 || counts.removed > 0) {
+          status = 'changes_pending';
+          withChanges += 1;
+        } else {
+          upToDate += 1;
+        }
+        targets.push({
+          target,
+          status,
+          hasDeliveryRecords: Boolean(preview.hasDeliveryRecords),
+          counts,
+          changes: pendingChanges,
+          error: null,
+        });
+      } catch (error) {
+        withErrors += 1;
+        targets.push({
+          target,
+          status: 'error',
+          hasDeliveryRecords: false,
+          counts: { added: 0, updated: 0, unchanged: 0, conflict: 0, removed: 0 },
+          changes: [],
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    return result({
+      projectId,
+      targets,
+      summary: {
+        totalTargets: targets.length,
+        upToDate,
+        withChanges,
+        withConflicts,
+        withErrors,
+      },
+    });
+  });
 
   server.registerTool('list_smart_views', {
     description: 'List saved Smart Views in the AssetCrate library, including each view’s structured query and filter rules.',

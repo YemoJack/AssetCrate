@@ -47,6 +47,8 @@ type AssetRow = {
   original_source_path: string | null;
   generation_json: string | null;
   duration_ms: number | null;
+  current_version: number | null;
+  version_count: number;
 };
 
 type Membership = { projectId: string; categoryId: string | null };
@@ -77,7 +79,7 @@ function fileInfo(filename: string) {
   try {
     const resolved = realpathSync(filename);
     const stats = statSync(resolved, { bigint: true });
-    return stats.isFile() ? { resolved, identity: `${stats.dev}:${stats.ino}:${stats.birthtimeNs}` } : null;
+    return stats.isFile() ? { resolved, identity: `${stats.dev}:${stats.ino}:${stats.birthtimeNs}`, size: Number(stats.size) } : null;
   } catch (error) {
     if (error instanceof Error && 'code' in error && typeof error.code === 'string'
       && ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error.code)) return null;
@@ -166,6 +168,9 @@ class LibraryReader {
   }
 
   private assetColumns() {
+    const versionCountExpr = this.tables.has('asset_versions')
+      ? '(SELECT COUNT(*) FROM asset_versions av WHERE av.asset_id = a.id)'
+      : '0';
     return `a.id, a.name, a.file_path, a.thumbnail_path, a.mime_type, a.width, a.height, a.size, a.imported_at,
       a.rating, a.review_status, a.favorite, a.notes, a.tags_json,
       ${this.field('storage_mode', "'legacy_external'")} AS storage_mode,
@@ -173,7 +178,9 @@ class LibraryReader {
       ${this.field('file_identity', 'NULL')} AS file_identity,
       ${this.field('original_source_path', 'NULL')} AS original_source_path,
       ${this.field('generation_json', 'NULL')} AS generation_json,
-      ${this.field('duration_ms', 'NULL')} AS duration_ms`;
+      ${this.field('duration_ms', 'NULL')} AS duration_ms,
+      ${this.field('current_version', 'NULL')} AS current_version,
+      ${versionCountExpr} AS version_count`;
   }
 
   private asset(row: Record<string, SQLOutputValue>) {
@@ -195,6 +202,9 @@ class LibraryReader {
       ? this.db.prepare(`SELECT project_id AS projectId, category_id AS categoryId FROM project_assets
           WHERE asset_id = ? ORDER BY project_id`).all(asset.id).map(row => ({ ...row }) as Membership)
       : [];
+    const currentVersion = typeof asset.current_version === 'number' ? asset.current_version : null;
+    const rawVersionCount = Number(asset.version_count ?? 0);
+    const versionCount = rawVersionCount > 0 ? rawVersionCount : (currentVersion !== null ? 1 : 0);
     return {
       id: asset.id,
       name: asset.name,
@@ -221,6 +231,8 @@ class LibraryReader {
       generation: imageGeneration(asset.generation_json),
       fileStatus: filePath ? 'ok' : 'missing',
       libraryPath: managed && within(this.vault.assets, asset.file_path) ? relative(this.vault.root, asset.file_path) : null,
+      currentVersion,
+      versionCount,
       memberships,
     };
   }
@@ -322,6 +334,108 @@ class LibraryReader {
   getAsset(id: string) {
     const row = this.db.prepare(`SELECT ${this.assetColumns()} FROM assets a WHERE a.id = ?`).get(id);
     return row ? this.asset(row) : null;
+  }
+
+  assetVersions(assetId: string) {
+    const row = this.db.prepare(`SELECT a.id, a.name, a.file_path,
+      ${this.field('storage_mode', "'legacy_external'")} AS storage_mode,
+      ${this.field('current_version', 'NULL')} AS current_version
+      FROM assets a WHERE a.id = ?`).get(assetId);
+    if (!row) return null;
+
+    const id = String(row.id);
+    const name = String(row.name);
+    const filePath = String(row.file_path);
+    const storageMode = String(row.storage_mode);
+    const currentVersion = typeof row.current_version === 'number' ? row.current_version : null;
+    const managed = storageMode === 'managed';
+
+    const assetDir = join(this.vault.assets, id);
+    const validManagedDir = managed
+      && within(this.vault.assets, assetDir)
+      && dirname(assetDir) === this.vault.assets
+      && dirname(filePath) === assetDir;
+    const objectsDir = join(assetDir, 'versions', 'objects');
+    let resolvedObjectsDir: string | null = null;
+    if (validManagedDir) {
+      try {
+        const real = realpathSync(objectsDir);
+        if (within(this.vault.assets, real) && within(assetDir, real) && real === objectsDir) {
+          resolvedObjectsDir = real;
+        }
+      } catch {
+        resolvedObjectsDir = null;
+      }
+    }
+    const expectedExt = extname(filePath).toLowerCase();
+
+    const rows = this.tables.has('asset_versions')
+      ? this.db.prepare(`SELECT version, object_path, sha256, size, width, height, duration_ms, source,
+          created_at, note, restored_from FROM asset_versions WHERE asset_id = ? ORDER BY version ASC`).all(id)
+      : [];
+
+    const objectSizes = new Map<string, number>();
+    let currentObjectPath: string | null = null;
+
+    const versions = rows.map(item => {
+      const version = Number(item.version);
+      const objectPath = String(item.object_path);
+      const sha256 = String(item.sha256);
+      const size = Number(item.size ?? 0);
+      objectSizes.set(objectPath, Math.max(objectSizes.get(objectPath) ?? 0, size));
+      if (version === currentVersion) currentObjectPath = objectPath;
+
+      let snapshotPath: string | null = null;
+      const expectedObjectPath = expectedExt ? `objects/${sha256}${expectedExt}` : null;
+      if (resolvedObjectsDir && expectedObjectPath && objectPath === expectedObjectPath
+        && /^[0-9a-f]{64}$/.test(sha256)) {
+        const candidate = join(assetDir, 'versions', objectPath);
+        if (within(objectsDir, candidate)) {
+          const info = fileInfo(candidate);
+          if (info && within(resolvedObjectsDir, info.resolved)
+            && dirname(info.resolved) === resolvedObjectsDir
+            && info.size === size) {
+            snapshotPath = info.resolved;
+          }
+        }
+      }
+
+      return {
+        version,
+        objectPath,
+        sha256,
+        size,
+        width: Number(item.width ?? 0),
+        height: Number(item.height ?? 0),
+        durationMs: typeof item.duration_ms === 'number' ? item.duration_ms : null,
+        source: String(item.source),
+        createdAt: Number(item.created_at ?? 0),
+        note: typeof item.note === 'string' ? item.note : null,
+        restoredFrom: typeof item.restored_from === 'number' ? item.restored_from : null,
+        snapshotPath,
+      };
+    });
+
+    let totalBytes = 0;
+    for (const size of objectSizes.values()) totalBytes += size;
+    const currentBytes = currentObjectPath ? (objectSizes.get(currentObjectPath) ?? 0) : 0;
+    const reclaimableBytes = Math.max(0, totalBytes - currentBytes);
+
+    return {
+      assetId: id,
+      name,
+      storageMode,
+      currentVersion,
+      versions,
+      storage: {
+        totalVersions: versions.length,
+        historyVersions: versions.filter(v => v.version !== currentVersion).length,
+        uniqueObjects: objectSizes.size,
+        totalBytes,
+        currentBytes,
+        reclaimableBytes,
+      },
+    };
   }
 
   projects(includeArchived: boolean) {
@@ -528,6 +642,7 @@ export function openLibrary(configuredIndex = process.env.ASSETCRATE_INDEX) {
   return {
     search: (input: SearchInput) => read(reader => reader.search(input)),
     getAsset: (id: string) => read(reader => reader.getAsset(id)),
+    assetVersions: (assetId: string) => read(reader => reader.assetVersions(assetId)),
     projects: (includeArchived: boolean) => read(reader => reader.projects(includeArchived)),
     categories: (projectId: string) => read(reader => reader.categories(projectId)),
     syncTargets: (projectId: string, categoryId?: string) => read(reader => reader.syncTargets(projectId, categoryId)),

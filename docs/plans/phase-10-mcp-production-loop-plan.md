@@ -23,9 +23,11 @@ AssetCrate 0.9.8 已支持桌面端与 MCP 的组合检索、结构化搜索语�
 
 **验收**
 
-- [ ] 验证 `get_asset`、`search_assets` 与 HTTP API 返回准确的 `currentVersion` 和 `versionCount`，兼容不含 `asset_versions` 表的旧索引。
-- [ ] 验证 `list_asset_versions` 对含多版本及恢复记录的素材返回完整时间线、合法只读快照路径与去重空间摘要，并拦截指向托管目录外的非法路径。
-- [ ] 验证 `project_sync_status` 在多交付目标（含转换预设与过滤规则）下准确汇总各目标的过期、冲突与未变化计数，且全程保持工程目录只读。
+- [x] 验证 `get_asset`、`search_assets` 与 HTTP API 返回准确的 `currentVersion` 和 `versionCount`，兼容不含 `asset_versions` 表的旧索引。
+- [x] 验证 `list_asset_versions` 对含多版本及恢复记录的素材返回完整时间线、合法只读快照路径与去重空间摘要，并拦截指向托管目录外的非法路径。
+- [x] 验证 `project_sync_status` 在多交付目标（含转换预设与过滤规则）下准确汇总各目标的过期、冲突与未变化计数，且全程保持工程目录只读。
+
+> 10.1 验收记录：已在 `mcp/src/library.ts`、`mcp/src/server.ts` 与 `mcp/test/library.test.mjs` 完成实现与自动化测试。使用调试版 `build/debug/assetcrate-library` 及签名 Release 版 `build/AssetCrate.app/Contents/Helpers/assetcrate-library` 分别运行 `npm --prefix mcp test`，9/9 项测试全部通过（覆盖旧索引兼容、`currentVersion`/`versionCount`、多版本恢复去重空间统计、符号链接逃逸/路径穿越/大小不匹配拦截，以及多交付目标只读汇总与单目标目录缺失错误隔离）。
 
 ## 10.2 Agent 提案入库与原件改版闭环
 

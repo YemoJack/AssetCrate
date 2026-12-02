@@ -71,7 +71,7 @@ args = ["/absolute/path/to/DevAssetVault/mcp/dist/index.js"]
 ASSETCRATE_INDEX = "/absolute/path/to/dev-asset-vault.sqlite"
 ```
 
-先用 `list_projects`、`list_categories`、`list_sync_targets` 和 `list_smart_views` 取得项目、分类、已保存交付目标或智能视图，再用 `search_assets` 组合筛选（`query` 同样支持与桌面端一致的结构化搜索语法）。可叠加媒体大类 `mediaKind`（`image`、`audio`、`model`、`video`、`document`、`font`）、扩展名 `format` 和 `mimeType`。项目分类默认包含子分类，多个标签需要全部匹配。素材结果包含媒体大类及可用的原文件和预览路径，`find_duplicates` 按索引中已有的 SHA-256 分组。用 `sync_project_assets` 将项目或分类范围内的素材交付到指定的本地工程目录。
+先用 `list_projects`、`list_categories`、`list_sync_targets` 和 `list_smart_views` 取得项目、分类、已保存交付目标或智能视图，再用 `search_assets` 组合筛选（`query` 同样支持与桌面端一致的结构化搜索语法）。可叠加媒体大类 `mediaKind`（`image`、`audio`、`model`、`video`、`document`、`font`）、扩展名 `format` 和 `mimeType`。项目分类默认包含子分类，多个标签需要全部匹配。素材结果包含媒体大类、当前版本号与版本总数（`currentVersion`/`versionCount`）以及可用的原文件和预览路径，`find_duplicates` 按索引中已有的 SHA-256 分组。用 `list_asset_versions` 查询托管素材的完整版本时间线、已校验的只读快照路径与去重空间摘要；用 `project_sync_status` 只读汇总项目下全部或指定交付目标的新增、更新、冲突与移出状态。用 `sync_project_assets` 将项目或分类范围内的素材交付到指定的本地工程目录。
 
 调用 `sync_project_assets` 时可传 `targetId` 复用已保存目标的目录与规则，或传 `destination` 并按需叠加内联 `filters`、`layout`、`naming` 和 `transform`（图片格式、质量、最大边、多倍图与剥离元数据）。传 `mode: "preview"` 查看差异，传 `mode: "incremental"` 执行增量同步并默认跳过冲突；省略 `mode` 时沿用原有复制和编号避让行为。签名包内的原生助手也接受相同请求，把 JSON 写入 `assetcrate-library sync <索引路径>` 的标准输入即可。
 

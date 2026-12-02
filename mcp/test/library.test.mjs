@@ -159,6 +159,23 @@ test('opens a legacy index with no project tables or managed columns', t => {
   const library = openLibrary(index);
   assert.equal(library.getAsset('legacy').filePath, original);
   assert.equal(library.getAsset('legacy').storageMode, 'legacy_external');
+  assert.equal(library.getAsset('legacy').currentVersion, null);
+  assert.equal(library.getAsset('legacy').versionCount, 0);
+  assert.deepEqual(library.assetVersions('legacy'), {
+    assetId: 'legacy',
+    name: 'legacy.png',
+    storageMode: 'legacy_external',
+    currentVersion: null,
+    versions: [],
+    storage: {
+      totalVersions: 0,
+      historyVersions: 0,
+      uniqueObjects: 0,
+      totalBytes: 0,
+      currentBytes: 0,
+      reclaimableBytes: 0,
+    },
+  });
   assert.equal(library.info().vaultPath, original + '-vault');
   assert.equal(library.search(searchInput.parse({})).total, 1);
   assert.equal(library.search(searchInput.parse({ projectId: 'game' })).total, 0);
@@ -181,6 +198,103 @@ test('does not present managed originals or previews redirected outside their di
   assert.equal(asset.previewPath, null);
 });
 
+test('exposes asset version fields, version timelines, deduplicated storage, and blocks escaped snapshot paths', async t => {
+  const { db, index, profile, vault } = createLibrary(t);
+  db.exec(`
+    ALTER TABLE assets ADD COLUMN current_version INTEGER;
+    CREATE TABLE asset_versions (
+      asset_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      object_path TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      width INTEGER NOT NULL,
+      height INTEGER NOT NULL,
+      duration_ms INTEGER,
+      source TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      note TEXT,
+      restored_from INTEGER,
+      PRIMARY KEY (asset_id, version)
+    );
+  `);
+
+  const objectsDir = join(vault, 'assets', 'forest', 'versions', 'objects');
+  mkdirSync(objectsDir, { recursive: true });
+  const v1Body = 'original image';
+  const v2Body = 'updated forest image';
+  const h1 = createHash('sha256').update(v1Body).digest('hex');
+  const h2 = createHash('sha256').update(v2Body).digest('hex');
+  const snap1 = join(objectsDir, `${h1}.png`);
+  const snap2 = join(objectsDir, `${h2}.png`);
+  writeFileSync(snap1, v1Body);
+  writeFileSync(snap2, v2Body);
+
+  const insertVersion = db.prepare(`INSERT INTO asset_versions
+    (asset_id, version, object_path, sha256, size, width, height, duration_ms, source, created_at, note, restored_from)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  insertVersion.run('forest', 1, `objects/${h1}.png`, h1, Buffer.byteLength(v1Body), 20, 30, null, 'imported', 1000, null, null);
+  insertVersion.run('forest', 2, `objects/${h2}.png`, h2, Buffer.byteLength(v2Body), 40, 60, null, 'file', 2000, 'darker palette', null);
+  insertVersion.run('forest', 3, `objects/${h1}.png`, h1, Buffer.byteLength(v1Body), 20, 30, null, 'restored', 3000, 'revert to v1', 1);
+  db.prepare("UPDATE assets SET current_version = 3 WHERE id = 'forest'").run();
+
+  const library = openLibrary(index);
+  const forest = library.getAsset('forest');
+  assert.equal(forest.currentVersion, 3);
+  assert.equal(forest.versionCount, 3);
+  assert.equal(library.search(searchInput.parse({ query: 'forest' })).assets[0].currentVersion, 3);
+  assert.equal(library.search(searchInput.parse({ query: 'forest' })).assets[0].versionCount, 3);
+  assert.equal(library.getAsset('cave').currentVersion, null);
+  assert.equal(library.getAsset('cave').versionCount, 0);
+
+  const history = library.assetVersions('forest');
+  assert.equal(history.currentVersion, 3);
+  assert.equal(history.versions.length, 3);
+  assert.equal(history.versions[0].snapshotPath, snap1);
+  assert.equal(history.versions[1].snapshotPath, snap2);
+  assert.equal(history.versions[1].note, 'darker palette');
+  assert.equal(history.versions[2].restoredFrom, 1);
+  assert.equal(history.versions[2].snapshotPath, snap1);
+  assert.deepEqual(history.storage, {
+    totalVersions: 3,
+    historyVersions: 2,
+    uniqueObjects: 2,
+    totalBytes: Buffer.byteLength(v1Body) + Buffer.byteLength(v2Body),
+    currentBytes: Buffer.byteLength(v1Body),
+    reclaimableBytes: Buffer.byteLength(v2Body),
+  });
+  assert.equal(library.assetVersions('absent'), null);
+
+  // HTTP API exposes currentVersion and versionCount on both list and detail routes.
+  const api = startHttpApi(library, { port: 0, token: 'version-token' });
+  t.after(() => new Promise((resolve, reject) => api.close(error => error ? reject(error) : resolve())));
+  await once(api, 'listening');
+  const base = `http://127.0.0.1:${api.address().port}/api`;
+  const headers = { Authorization: 'Bearer version-token' };
+  const listRes = await (await fetch(`${base}/assets?q=forest`, { headers })).json();
+  assert.equal(listRes.assets[0].currentVersion, 3);
+  assert.equal(listRes.assets[0].versionCount, 3);
+  const detailRes = await (await fetch(`${base}/assets/forest`, { headers })).json();
+  assert.equal(detailRes.currentVersion, 3);
+  assert.equal(detailRes.versionCount, 3);
+
+  // Security: reject symlink escape, path traversal, and size mismatch snapshot objects.
+  const outside = join(profile, 'outside-secret.png');
+  writeFileSync(outside, 'secret payload');
+  const hEscaped = createHash('sha256').update('secret payload').digest('hex');
+  symlinkSync(outside, join(objectsDir, `${hEscaped}.png`));
+  const hMismatch = createHash('sha256').update('size mismatch').digest('hex');
+  writeFileSync(join(objectsDir, `${hMismatch}.png`), 'size mismatch');
+  insertVersion.run('forest', 4, `objects/${hEscaped}.png`, hEscaped, Buffer.byteLength('secret payload'), 20, 30, null, 'file', 4000, null, null);
+  insertVersion.run('forest', 5, '../forest.png', h1, Buffer.byteLength(v1Body), 20, 30, null, 'file', 5000, null, null);
+  insertVersion.run('forest', 6, `objects/${hMismatch}.png`, hMismatch, 9999, 20, 30, null, 'file', 6000, null, null);
+
+  const guarded = library.assetVersions('forest');
+  assert.equal(guarded.versions[3].snapshotPath, null);
+  assert.equal(guarded.versions[4].snapshotPath, null);
+  assert.equal(guarded.versions[5].snapshotPath, null);
+});
+
 test('runs the executable as a stdio MCP server and calls all six read tools', { timeout: 10_000 }, async t => {
   const { index, original, thumbnail, vault } = createLibrary(t);
   const client = new Client({ name: 'assetcrate-integration-test', version: '1.0.0' });
@@ -193,7 +307,7 @@ test('runs the executable as a stdio MCP server and calls all six read tools', {
   await client.connect(transport);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.filter(tool => tool.annotations?.readOnlyHint).map(tool => tool.name).sort(),
-    ['find_duplicates', 'get_asset', 'library_info', 'list_categories', 'list_projects', 'list_smart_views', 'list_sync_targets', 'search_assets']);
+    ['find_duplicates', 'get_asset', 'library_info', 'list_asset_versions', 'list_categories', 'list_projects', 'list_smart_views', 'list_sync_targets', 'project_sync_status', 'search_assets']);
   assert.deepEqual(tools.filter(tool => !tool.annotations?.readOnlyHint).map(tool => tool.name).sort(),
     ['apply_changes', 'propose_changes', 'sync_project_assets', 'undo_changes']);
   for (const [name, key] of [['search_assets', 'shared'], ['propose_changes', 'shared'], ['sync_project_assets', 'includeShared']]) {
@@ -214,9 +328,18 @@ test('runs the executable as a stdio MCP server and calls all six read tools', {
   assert.equal(found.assets[0].mediaKind, 'image');
   assert.equal(found.assets[0].filePath, original);
   assert.equal((await call('get_asset', { id: 'forest' })).asset.previewPath, thumbnail);
+  assert.equal((await call('get_asset', { id: 'forest' })).asset.versionCount, 0);
+  const forestVersions = await call('list_asset_versions', { assetId: 'forest' });
+  assert.equal(forestVersions.assetId, 'forest');
+  assert.deepEqual(forestVersions.versions, []);
+  assert.equal((await client.callTool({ name: 'list_asset_versions', arguments: { assetId: 'absent' } })).isError, true);
   assert.equal((await call('list_projects', {})).projects.length, 2);
   assert.equal((await call('list_categories', { projectId: 'game' })).categories.length, 2);
   assert.deepEqual((await call('list_sync_targets', { projectId: 'game' })).targets, []);
+  const emptySyncStatus = await call('project_sync_status', { projectId: 'game' });
+  assert.deepEqual(emptySyncStatus.targets, []);
+  assert.equal(emptySyncStatus.summary.totalTargets, 0);
+  assert.equal((await client.callTool({ name: 'project_sync_status', arguments: { projectId: 'game', targetId: 'missing' } })).isError, true);
   assert.deepEqual((await call('list_smart_views', {})).smartViews, []);
   // Phase 9.2 structured query syntax via MCP search_assets.
   const structured = await call('search_assets', { query: 'rating:>=4 is:favorite format:png model:青色水墨 -tag:draft' });
@@ -406,6 +529,60 @@ test('MCP and HTTP writes respect the native process lock and require an approve
   });
   assert.ok(!repeatTransformPreview.isError, JSON.stringify(repeatTransformPreview.content));
   assert.deepEqual(repeatTransformPreview.structuredContent.entries.map(entry => entry.status), ['unchanged', 'unchanged']);
+
+  // Phase 10.1: project_sync_status aggregates read-only preview across all saved targets and isolates target errors.
+  const syncStatus = await call('project_sync_status', { projectId: 'game' });
+  assert.ok(!syncStatus.isError, JSON.stringify(syncStatus.content));
+  assert.deepEqual(syncStatus.structuredContent.summary, {
+    totalTargets: 3,
+    upToDate: 1,
+    withChanges: 1,
+    withConflicts: 1,
+    withErrors: 0,
+  });
+  const byDest = Object.fromEntries(syncStatus.structuredContent.targets.map(item => [item.target.destination, item]));
+  assert.equal(byDest[transformDestination].status, 'up_to_date');
+  assert.deepEqual(byDest[transformDestination].counts, { added: 0, updated: 0, unchanged: 2, conflict: 0, removed: 0 });
+  assert.deepEqual(byDest[transformDestination].changes, []);
+  assert.equal(byDest[filteredDestination].status, 'changes_pending');
+  assert.equal(byDest[filteredDestination].counts.updated, 1);
+  assert.equal(byDest[filteredDestination].changes.length, 1);
+  assert.equal(byDest[filteredDestination].changes[0].assetId, 'cave');
+  assert.equal(byDest[filteredDestination].changes[0].status, 'updated');
+  assert.equal(byDest[incrementalDestination].status, 'conflicts');
+  assert.equal(byDest[incrementalDestination].counts.conflict, 1);
+  assert.equal(byDest[incrementalDestination].counts.updated, 1);
+  assert.equal(byDest[incrementalDestination].changes.length, 2);
+  // Engineering directories remain untouched after read-only sync status inspection.
+  assert.equal(readFileSync(paths.forest, 'utf8'), 'engineering edit');
+  assert.equal(readFileSync(join(filteredDestination, 'cave.png'), 'utf8'), 'new source revision');
+
+  const singleTargetStatus = await call('project_sync_status', { projectId: 'game', targetId: transformTarget.id });
+  assert.ok(!singleTargetStatus.isError, JSON.stringify(singleTargetStatus.content));
+  assert.deepEqual(singleTargetStatus.structuredContent.summary, {
+    totalTargets: 1,
+    upToDate: 1,
+    withChanges: 0,
+    withConflicts: 0,
+    withErrors: 0,
+  });
+
+  // Missing target directory is reported as per-target error without aborting other targets.
+  rmSync(filteredDestination, { recursive: true, force: true });
+  const partialErrorStatus = await call('project_sync_status', { projectId: 'game' });
+  assert.ok(!partialErrorStatus.isError, JSON.stringify(partialErrorStatus.content));
+  assert.deepEqual(partialErrorStatus.structuredContent.summary, {
+    totalTargets: 3,
+    upToDate: 1,
+    withChanges: 0,
+    withConflicts: 1,
+    withErrors: 1,
+  });
+  const byDestAfter = Object.fromEntries(partialErrorStatus.structuredContent.targets.map(item => [item.target.destination, item]));
+  assert.equal(byDestAfter[filteredDestination].status, 'error');
+  assert.ok(typeof byDestAfter[filteredDestination].error === 'string' && byDestAfter[filteredDestination].error.length > 0);
+  assert.equal(byDestAfter[transformDestination].status, 'up_to_date');
+  assert.equal(byDestAfter[incrementalDestination].status, 'conflicts');
 
   const api = startHttpApi(openLibrary(index), { port: 0, token: 'integration-test-token' });
   t.after(() => new Promise((resolve, reject) => api.close(error => error ? reject(error) : resolve())));
