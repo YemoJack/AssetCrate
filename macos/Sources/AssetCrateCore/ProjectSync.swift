@@ -11,21 +11,57 @@ public enum ProjectSyncMode: String, Codable, Sendable {
     case preview, incremental
 }
 
-public struct ProjectSyncRequest: Codable, Sendable {
+public struct ProjectSyncRequest: Codable, Equatable, Sendable {
     public let projectId: String
     public let categoryId: String?
     public let destination: String
     public let manifest: ResourceManifestFormat?
     public let mode: ProjectSyncMode?
+    public let targetId: String?
+    public let targetName: String?
+    public let filters: ProjectSyncFilters?
+    public let layout: ProjectSyncLayout?
+    public let naming: ProjectSyncNaming?
 
     public init(projectId: String, categoryId: String? = nil, destination: String,
-                manifest: ResourceManifestFormat? = nil, mode: ProjectSyncMode? = nil) {
+                manifest: ResourceManifestFormat? = nil, mode: ProjectSyncMode? = nil,
+                targetId: String? = nil, targetName: String? = nil,
+                filters: ProjectSyncFilters? = nil, layout: ProjectSyncLayout? = nil,
+                naming: ProjectSyncNaming? = nil) {
         self.projectId = projectId
         self.categoryId = categoryId
         self.destination = destination
         self.manifest = manifest
         self.mode = mode
+        self.targetId = targetId
+        self.targetName = targetName
+        self.filters = filters?.normalized()
+        self.layout = layout
+        self.naming = naming
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case projectId, categoryId, destination, manifest, mode, targetId, targetName, filters, layout, naming
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        projectId = try container.decode(String.self, forKey: .projectId)
+        categoryId = try container.decodeIfPresent(String.self, forKey: .categoryId)
+        targetId = try container.decodeIfPresent(String.self, forKey: .targetId)
+        destination = try container.decodeIfPresent(String.self, forKey: .destination) ?? ""
+        manifest = try container.decodeIfPresent(ResourceManifestFormat.self, forKey: .manifest)
+        mode = try container.decodeIfPresent(ProjectSyncMode.self, forKey: .mode)
+        targetName = try container.decodeIfPresent(String.self, forKey: .targetName)
+        filters = try container.decodeIfPresent(ProjectSyncFilters.self, forKey: .filters)?.normalized()
+        layout = try container.decodeIfPresent(ProjectSyncLayout.self, forKey: .layout)
+        naming = try container.decodeIfPresent(ProjectSyncNaming.self, forKey: .naming)
+    }
+
+    public var effectiveFilters: ProjectSyncFilters { (filters ?? .init()).normalized() }
+    public var effectiveLayout: ProjectSyncLayout { layout ?? .projectTree }
+    public var effectiveNaming: ProjectSyncNaming { naming ?? .preserve }
+    var pathSignature: String { syncPathSignature(layout: effectiveLayout, naming: effectiveNaming) }
 }
 
 public struct ProjectSyncResult: Codable, Sendable {
@@ -47,8 +83,11 @@ public struct ProjectSyncResult: Codable, Sendable {
 
 extension LibraryStore {
     public static func syncProject(_ request: ProjectSyncRequest, in location: URL) throws -> ProjectSyncResult {
-        let library = try open(location)
-        let context = try ProjectSyncContext(request, library: library)
+        let index = try existingIndex(location)
+        let (library, resolved) = try reader(index).read { db in
+            (try snapshot(db: db, index: index), try resolveProjectSyncRequest(request, db: db))
+        }
+        let context = try ProjectSyncContext(resolved, library: library)
         return try withProjectSyncDestination(context.root) { identity in
             guard identity == context.rootIdentity else { throw ProjectSyncError.changed }
             var result = ProjectSyncResult()
@@ -57,7 +96,8 @@ extension LibraryStore {
                 do {
                     let source = try confirmedSyncSource(asset, in: library)
                     let directory = try makeDeliveryDirectory(context.folder(for: asset), in: context.root)
-                    let placement = try syncFile(source, name: filename(asset.name),
+                    let placement = try syncFile(source, name: context.filename(for: asset),
+                                                 naming: context.request.effectiveNaming,
                                                  into: directory, usedPaths: &usedPaths)
                     result.resources.append(.init(assetId: asset.id, name: asset.name,
                                                   path: relativePath(placement.target, to: context.root),
@@ -80,6 +120,7 @@ struct ProjectSyncContext {
     let root: URL
     let rootIdentity: String
     let scopePath: [String]
+    let scopeAssetIDs: Set<String>
     let candidates: [LibraryAsset]
 
     private let project: LibraryProject
@@ -89,41 +130,79 @@ struct ProjectSyncContext {
     init(_ request: ProjectSyncRequest, library: LibrarySnapshot) throws {
         guard let project = library.projects.first(where: { $0.id == request.projectId }),
               request.categoryId != "" else { throw ImportError.invalidTarget }
-        guard let requestedRoot = absoluteFileURL(request.destination), let root = canonicalFileURL(requestedRoot)
+        guard !request.destination.isEmpty,
+              let requestedRoot = absoluteFileURL(request.destination),
+              let root = canonicalFileURL(requestedRoot)
         else { throw ProjectSyncError.destinationUnavailable }
         try requireDirectory(root, create: false)
         guard let info = try statIfPresent(root), isType(info, S_IFDIR) else { throw MutationError.unsafeDirectory }
 
-        self.request = .init(projectId: request.projectId, categoryId: request.categoryId, destination: root.path,
-                             manifest: request.manifest, mode: request.mode)
+        let filters = request.effectiveFilters
+        let layout = request.effectiveLayout
+        let naming = request.effectiveNaming
+        self.request = ProjectSyncRequest(
+            projectId: request.projectId,
+            categoryId: request.categoryId,
+            destination: root.path,
+            manifest: request.manifest,
+            mode: request.mode,
+            targetId: request.targetId,
+            targetName: request.targetName,
+            filters: filters.isEmpty ? nil : filters,
+            layout: layout == .projectTree ? nil : layout,
+            naming: naming == .preserve ? nil : naming
+        )
         self.library = library
         self.root = root
         rootIdentity = directoryIdentity(info)
         self.project = project
         categories = Dictionary(uniqueKeysWithValues: library.categories.map { ($0.id, $0) })
-        scopePath = try deliveryPath(project, categoryID: request.categoryId, categories: categories)
+        let fullScopePath = try deliveryPath(project, categoryID: request.categoryId, categories: categories)
+        switch layout {
+        case .projectTree: scopePath = fullScopePath
+        case .categoryTree: scopePath = Array(fullScopePath.dropFirst())
+        case .flat: scopePath = []
+        }
         let scope: LibraryScope = request.categoryId.map { .category(project.id, $0) } ?? .project(project.id)
-        candidates = library.matching(scope, query: "").sorted { $0.id < $1.id }
+        let scoped = library.matching(scope, query: "").sorted { $0.id < $1.id }
+        scopeAssetIDs = Set(scoped.map(\.id))
+        candidates = filters.isEmpty ? scoped : scoped.filter { filters.matches($0) }
         assignments = Dictionary(uniqueKeysWithValues: library.memberships.filter { $0.projectID == project.id }
             .map { ($0.assetID, $0) })
         try checkPath(scopePath)
     }
 
     func folder(for asset: LibraryAsset) throws -> [String] {
-        try deliveryPath(project, categoryID: assignments[asset.id]?.categoryID, categories: categories)
+        switch request.effectiveLayout {
+        case .projectTree:
+            return try deliveryPath(project, categoryID: assignments[asset.id]?.categoryID, categories: categories)
+        case .categoryTree:
+            return Array(try deliveryPath(project, categoryID: assignments[asset.id]?.categoryID, categories: categories).dropFirst())
+        case .flat:
+            return []
+        }
+    }
+
+    func filename(for asset: LibraryAsset) -> String {
+        formattedSyncFilename(asset.name, naming: request.effectiveNaming)
     }
 
     func checkPath(_ components: [String]) throws {
-        guard let first = components.first, components.allSatisfy(safeChild),
+        guard components.allSatisfy(safeChild),
               !(root.pathComponents + components).contains(where: { $0.lowercased() == ".git" })
         else { throw MutationError.unsafeDirectory }
-        let projectRoot = root.appendingPathComponent(first, isDirectory: true)
         let profile = library.indexURL.deletingLastPathComponent()
         let protected = [library.vaultURL, profile.appendingPathComponent("thumbnails"),
                          profile.appendingPathComponent(LibraryWriteLease.filename),
                          library.indexURL, URL(fileURLWithPath: library.indexURL.path + "-wal"),
                          URL(fileURLWithPath: library.indexURL.path + "-shm")]
-        guard !protected.contains(where: { overlaps(projectRoot, $0) }) else { throw MutationError.unsafeDirectory }
+        let target: URL
+        if let first = components.first {
+            target = root.appendingPathComponent(first, isDirectory: components.count > 1)
+        } else {
+            target = root
+        }
+        guard !protected.contains(where: { overlaps(target, $0) }) else { throw MutationError.unsafeDirectory }
     }
 
     func checkRoot() throws {
@@ -144,13 +223,14 @@ struct ProjectSyncContext {
 }
 
 enum ProjectSyncError: LocalizedError {
-    case busy, changed, destinationUnavailable, libraryRecovery, originalChanged, retained(URL)
+    case busy, changed, destinationUnavailable, duplicateTargetDestination, libraryRecovery, originalChanged, retained(URL)
 
     var errorDescription: String? {
         switch self {
         case .busy: "该目标目录正在同步，请稍后重试。"
         case .changed: "素材、目标文件或交付记录已变化，请刷新预览后重试。"
         case .destinationUnavailable: "目标目录无法访问，请重新选择目标目录。"
+        case .duplicateTargetDestination: "当前范围内已有使用该目标目录的交付目标。"
         case .libraryRecovery: "素材库有待恢复的原件更新，请在 AssetCrate 中重新打开素材库。"
         case .originalChanged: "原件内容与索引不一致，请先在 AssetCrate 中重新读取原件。"
         case .retained(let url): "目标在替换时又发生变化，原工程文件保存在 \(url.path)。"
@@ -184,13 +264,13 @@ private func overlaps(_ a: URL, _ b: URL) -> Bool {
     return lhs == rhs || lhs.hasPrefix(rhs + "/") || rhs.hasPrefix(lhs + "/")
 }
 
-private func syncFile(_ source: SyncFileContents, name: String, into directory: URL,
-                      usedPaths: inout Set<String>) throws -> (target: URL, copied: Bool) {
+private func syncFile(_ source: SyncFileContents, name: String, naming: ProjectSyncNaming,
+                      into directory: URL, usedPaths: inout Set<String>) throws -> (target: URL, copied: Bool) {
     let staged = directory.appendingPathComponent(".assetcrate-sync-\(newIdentifier())")
     var prepared = false
     defer { try? removeStagedFile(staged) }
     for number in 0..<10_000 {
-        let target = directory.appendingPathComponent(numberedSyncFilename(name, number: number))
+        let target = directory.appendingPathComponent(numberedSyncFilename(name, number: number, naming: naming))
         let key = target.path.precomposedStringWithCanonicalMapping.lowercased()
         guard !usedPaths.contains(key) else { continue }
         if let info = try statIfPresent(target) {
@@ -212,15 +292,6 @@ private func syncFile(_ source: SyncFileContents, name: String, into directory: 
         if errno != EEXIST { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
     throw CocoaError(.fileWriteFileExists)
-}
-
-func numberedSyncFilename(_ name: String, number: Int) -> String {
-    var stem = (name as NSString).deletingPathExtension
-    let extensionName = (name as NSString).pathExtension
-    let suffix = number == 0 ? "" : " (\(number))"
-    let ending = suffix + (extensionName.isEmpty ? "" : "." + extensionName)
-    while (stem + ending).utf8.count > 255, !stem.isEmpty { stem.removeLast() }
-    return stem + ending
 }
 
 private struct ResourceManifest: Codable {

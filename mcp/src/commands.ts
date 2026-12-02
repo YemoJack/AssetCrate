@@ -4,7 +4,7 @@ import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import type { Library } from './library.js';
-import { identifier, reviewStatus } from './queries.js';
+import { identifier, mediaKind, reviewStatus } from './queries.js';
 
 const tags = z.array(z.string().trim().min(1).max(100)).max(100);
 export const metadataPatch = z.strictObject({
@@ -24,13 +24,31 @@ export const proposalInput = metadataPatch.extend({
   }).optional(),
 });
 
+const formatList = z.array(z.string().regex(/^\.?[a-z\d]+$/i).max(16)).max(50);
+
+export const syncFiltersInput = z.strictObject({
+  includeTags: tags.optional(),
+  excludeTags: tags.optional(),
+  mediaKinds: z.array(mediaKind).max(10).optional(),
+  includeFormats: formatList.optional(),
+  excludeFormats: formatList.optional(),
+  favoritesOnly: z.boolean().optional(),
+  minRating: z.number().int().min(0).max(5).optional(),
+});
+
 export const batchInput = z.object({ batchId: z.uuid() });
 export const syncInput = z.strictObject({
   projectId: identifier,
   categoryId: identifier.optional(),
-  destination: z.string().startsWith('/').max(4096),
+  targetId: identifier.optional(),
+  destination: z.string().startsWith('/').max(4096).optional(),
   manifest: z.enum(['json', 'typescript', 'swift']).optional(),
   mode: z.enum(['preview', 'incremental']).optional(),
+  filters: syncFiltersInput.optional(),
+  layout: z.enum(['projectTree', 'categoryTree', 'flat']).optional(),
+  naming: z.enum(['preserve', 'kebabCase', 'snakeCase', 'lowerASCII']).optional(),
+}).refine(input => Boolean(input.targetId || input.destination), {
+  message: 'Either destination or targetId is required.',
 });
 
 function executable() {

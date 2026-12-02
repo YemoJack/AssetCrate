@@ -57,15 +57,54 @@ public struct IncrementalProjectSyncResult: Encodable, Sendable {
 
 extension LibraryStore {
     public static func projectSyncPreference(projectId: String, categoryId: String?, in location: URL) throws -> ProjectSyncPreference? {
+        let targets = try projectSyncTargets(projectId: projectId, categoryId: categoryId, in: location)
+        guard let first = targets.first else { return nil }
+        return ProjectSyncPreference(destination: first.destination, manifest: first.manifest)
+    }
+
+    public static func projectSyncTargets(projectId: String, categoryId: String?, in location: URL) throws -> [ProjectSyncTarget] {
         let index = try existingIndex(location)
         return try reader(index).read { db in
-            guard try db.tableExists("assetcrate_sync_preferences"),
-                  let row = try Row.fetchOne(db, sql: """
-                    SELECT destination, manifest FROM assetcrate_sync_preferences WHERE project_id = ? AND category_id = ?
-                    """, arguments: [projectId, categoryId ?? ""])
-            else { return nil }
-            let format: String? = row["manifest"]
-            return ProjectSyncPreference(destination: row["destination"], manifest: format.flatMap(ResourceManifestFormat.init))
+            try SyncHistory.loadTargets(projectId: projectId, categoryId: categoryId, allCategories: false, db: db)
+        }
+    }
+
+    public static func allProjectSyncTargets(projectId: String, in location: URL) throws -> [ProjectSyncTarget] {
+        let index = try existingIndex(location)
+        return try reader(index).read { db in
+            try SyncHistory.loadTargets(projectId: projectId, categoryId: nil, allCategories: true, db: db)
+        }
+    }
+
+    @discardableResult
+    public static func saveProjectSyncTarget(_ input: ProjectSyncTargetInput, in location: URL) throws -> ProjectSyncTarget {
+        try withWritableIndex(location, mirror: false) { index, queue in
+            let library = try queue.read { try snapshot(db: $0, index: index) }
+            let previewRequest = ProjectSyncRequest(
+                projectId: input.projectId,
+                categoryId: input.categoryId,
+                destination: input.destination,
+                manifest: input.manifest,
+                targetId: input.id,
+                targetName: input.name,
+                filters: input.filters,
+                layout: input.layout,
+                naming: input.naming
+            )
+            let context = try ProjectSyncContext(previewRequest, library: library)
+            return try queue.write { db in
+                try SyncHistory.createSchema(in: db)
+                return try SyncHistory.saveTarget(input, canonicalDestination: context.root.path, db: db)
+            }
+        }
+    }
+
+    public static func deleteProjectSyncTarget(id: String, clearDeliveries: Bool = false, in location: URL) throws {
+        try withWritableIndex(location, mirror: false) { _, queue in
+            try queue.write { db in
+                try SyncHistory.createSchema(in: db)
+                try SyncHistory.deleteTarget(id: id, clearDeliveries: clearDeliveries, db: db)
+            }
         }
     }
 
@@ -73,7 +112,8 @@ extension LibraryStore {
         let index = try existingIndex(location)
         let (context, history) = try reader(index).read { db in
             guard try !OriginalUpdate.needsRecovery(in: db), try !VersionStorage.needsRecovery(in: db) else { throw ProjectSyncError.libraryRecovery }
-            let context = try ProjectSyncContext(request, library: snapshot(db: db, index: index))
+            let resolved = try resolveProjectSyncRequest(request, db: db)
+            let context = try ProjectSyncContext(resolved, library: snapshot(db: db, index: index))
             return (context, try SyncHistory.load(for: context.request, db: db))
         }
         let plan = try context.plan(using: history)
@@ -126,16 +166,27 @@ extension LibraryStore {
 
     private static func withIncrementalSync<T>(_ request: ProjectSyncRequest, in location: URL,
                                                 operation: (ProjectSyncContext, DatabaseQueue) throws -> T) throws -> T {
-        guard let requested = absoluteFileURL(request.destination), let root = canonicalFileURL(requested) else {
+        let destinationPath: String
+        if request.destination.isEmpty, request.targetId != nil {
+            let index = try existingIndex(location)
+            let resolved = try reader(index).read { db in try resolveProjectSyncRequest(request, db: db) }
+            destinationPath = resolved.destination
+        } else {
+            destinationPath = request.destination
+        }
+        guard !destinationPath.isEmpty,
+              let requested = absoluteFileURL(destinationPath),
+              let root = canonicalFileURL(requested) else {
             throw ProjectSyncError.destinationUnavailable
         }
         return try withProjectSyncDestination(root) { identity in
             try withWritableIndex(location, mirror: false) { index, queue in
+                try queue.write { try SyncHistory.createSchema(in: $0) }
                 let context = try queue.read { db in
-                    try ProjectSyncContext(request, library: snapshot(db: db, index: index))
+                    let resolved = try resolveProjectSyncRequest(request, db: db)
+                    return try ProjectSyncContext(resolved, library: snapshot(db: db, index: index))
                 }
                 guard context.root.path == root.path, context.rootIdentity == identity else { throw ProjectSyncError.changed }
-                try queue.write { try SyncHistory.createSchema(in: $0) }
                 return try operation(context, queue)
             }
         }
@@ -177,7 +228,11 @@ extension LibraryStore {
                     }
 
                     let delivery = try context.deliver(candidate)
-                    try queue.write { try SyncHistory.record(delivery.resource, for: context.request, db: $0) }
+                    try queue.write {
+                        try SyncHistory.record(delivery.resource, sourceHash: delivery.source.hash,
+                                               transformSignature: context.request.pathSignature,
+                                               for: context.request, db: $0)
+                    }
                     verified.append(delivery)
                     result.resources.append(delivery.resource)
                     switch entry.status {
@@ -229,54 +284,351 @@ extension LibraryStore {
     }
 }
 
+func resolveProjectSyncRequest(_ request: ProjectSyncRequest, db: Database) throws -> ProjectSyncRequest {
+    guard let targetId = request.targetId else { return request }
+    guard let target = try SyncHistory.loadTarget(id: targetId, db: db) else { throw ImportError.invalidTarget }
+    guard target.projectId == request.projectId else { throw ImportError.invalidTarget }
+    if let requestedCategory = request.categoryId, requestedCategory != target.categoryId {
+        throw ImportError.invalidTarget
+    }
+    let resolvedDestination: String
+    if request.destination.isEmpty {
+        resolvedDestination = target.destination
+    } else {
+        let canonicalRequested = absoluteFileURL(request.destination).flatMap(canonicalFileURL)?.path ?? request.destination
+        let canonicalTarget = absoluteFileURL(target.destination).flatMap(canonicalFileURL)?.path ?? target.destination
+        guard canonicalRequested == canonicalTarget else { throw ImportError.invalidTarget }
+        resolvedDestination = canonicalTarget
+    }
+    return ProjectSyncRequest(
+        projectId: target.projectId,
+        categoryId: target.categoryId,
+        destination: resolvedDestination,
+        manifest: request.manifest ?? target.manifest,
+        mode: request.mode,
+        targetId: target.id,
+        targetName: request.targetName ?? target.name,
+        filters: request.filters ?? (target.filters.isEmpty ? nil : target.filters),
+        layout: request.layout ?? (target.layout == .projectTree ? nil : target.layout),
+        naming: request.naming ?? (target.naming == .preserve ? nil : target.naming)
+    )
+}
+
 private enum SyncHistory {
+    private static let legacyPrefix = "legacy:"
+
     static func key(_ request: ProjectSyncRequest) -> StatementArguments {
         [request.projectId, request.categoryId ?? "", request.destination]
     }
 
     static func createSchema(in db: Database) throws {
         try db.execute(sql: """
-            CREATE TABLE IF NOT EXISTS assetcrate_sync_deliveries (
-                project_id TEXT NOT NULL, category_id TEXT NOT NULL, destination TEXT NOT NULL,
-                asset_id TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, version INTEGER,
-                PRIMARY KEY (project_id, category_id, destination, asset_id)
-            );
             CREATE TABLE IF NOT EXISTS assetcrate_sync_preferences (
                 project_id TEXT NOT NULL, category_id TEXT NOT NULL, destination TEXT NOT NULL, manifest TEXT,
                 PRIMARY KEY (project_id, category_id)
             );
+            CREATE TABLE IF NOT EXISTS assetcrate_sync_targets (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                category_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                manifest TEXT,
+                rules_json TEXT NOT NULL DEFAULT '{}',
+                layout_json TEXT NOT NULL DEFAULT '{}',
+                transform_json TEXT NOT NULL DEFAULT '{}',
+                updated_at INTEGER NOT NULL,
+                UNIQUE (project_id, category_id, destination)
+            );
             """)
-        if try !db.columns(in: "assetcrate_sync_deliveries").contains(where: { $0.name == "version" }) {
-            try db.execute(sql: "ALTER TABLE assetcrate_sync_deliveries ADD COLUMN version INTEGER")
+        try migrateLegacyPreferences(in: db)
+
+        if try !db.tableExists("assetcrate_sync_deliveries") {
+            try db.execute(sql: """
+                CREATE TABLE assetcrate_sync_deliveries (
+                    project_id TEXT NOT NULL, category_id TEXT NOT NULL, destination TEXT NOT NULL,
+                    asset_id TEXT NOT NULL, variant_key TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
+                    source_sha256 TEXT NOT NULL, version INTEGER,
+                    transform_signature TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (project_id, category_id, destination, asset_id, variant_key)
+                );
+                """)
+            return
+        }
+
+        let columns = Set(try db.columns(in: "assetcrate_sync_deliveries").map(\.name))
+        if !columns.contains("variant_key") {
+            let versionSelect = columns.contains("version") ? "version" : "NULL"
+            try db.execute(sql: """
+                CREATE TABLE assetcrate_sync_deliveries_v8 (
+                    project_id TEXT NOT NULL, category_id TEXT NOT NULL, destination TEXT NOT NULL,
+                    asset_id TEXT NOT NULL, variant_key TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
+                    source_sha256 TEXT NOT NULL, version INTEGER,
+                    transform_signature TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (project_id, category_id, destination, asset_id, variant_key)
+                );
+                INSERT INTO assetcrate_sync_deliveries_v8 (
+                    project_id, category_id, destination, asset_id, variant_key,
+                    name, path, sha256, source_sha256, version, transform_signature
+                )
+                SELECT project_id, category_id, destination, asset_id, '',
+                       name, path, sha256, sha256, \(versionSelect), ''
+                FROM assetcrate_sync_deliveries;
+                DROP TABLE assetcrate_sync_deliveries;
+                ALTER TABLE assetcrate_sync_deliveries_v8 RENAME TO assetcrate_sync_deliveries;
+                """)
+        }
+    }
+
+    private static func migrateLegacyPreferences(in db: Database) throws {
+        guard try db.tableExists("assetcrate_sync_preferences") else { return }
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT project_id, category_id, destination, manifest FROM assetcrate_sync_preferences
+            """)
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        for row in rows {
+            let projectId: String = row["project_id"]
+            let categoryId: String = row["category_id"]
+            let destination: String = row["destination"]
+            let manifest: String? = row["manifest"]
+            let exists = try Int.fetchOne(db, sql: """
+                SELECT 1 FROM assetcrate_sync_targets WHERE project_id = ? AND category_id = ? AND destination = ?
+                """, arguments: [projectId, categoryId, destination]) != nil
+            guard !exists else { continue }
+            try db.execute(sql: """
+                INSERT INTO assetcrate_sync_targets (
+                    id, project_id, category_id, name, destination, manifest, rules_json, layout_json, transform_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, '{}', '{}', '{}', ?)
+                """, arguments: [newIdentifier(), projectId, categoryId, defaultSyncTargetName(for: destination),
+                                 destination, manifest, timestamp])
+        }
+    }
+
+    static func loadTargets(projectId: String, categoryId: String?, allCategories: Bool, db: Database) throws -> [ProjectSyncTarget] {
+        var targets: [ProjectSyncTarget] = []
+        var seenScopes: Set<String> = []
+        if try db.tableExists("assetcrate_sync_targets") {
+            let rows: [Row]
+            if allCategories {
+                rows = try Row.fetchAll(db, sql: """
+                    SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, updated_at
+                    FROM assetcrate_sync_targets
+                    WHERE project_id = ?
+                    ORDER BY CASE WHEN category_id = '' THEN 0 ELSE 1 END, updated_at DESC, name COLLATE NOCASE ASC, id ASC
+                    """, arguments: [projectId])
+            } else {
+                rows = try Row.fetchAll(db, sql: """
+                    SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, updated_at
+                    FROM assetcrate_sync_targets
+                    WHERE project_id = ? AND category_id = ?
+                    ORDER BY updated_at DESC, name COLLATE NOCASE ASC, id ASC
+                    """, arguments: [projectId, categoryId ?? ""])
+            }
+            for row in rows {
+                let target = decodeTarget(row)
+                targets.append(target)
+                seenScopes.insert("\(target.projectId)\0\(target.categoryId ?? "")\0\(target.destination)")
+            }
+        }
+        if try db.tableExists("assetcrate_sync_preferences") {
+            let rows: [Row]
+            if allCategories {
+                rows = try Row.fetchAll(db, sql: """
+                    SELECT project_id, category_id, destination, manifest FROM assetcrate_sync_preferences
+                    WHERE project_id = ?
+                    """, arguments: [projectId])
+            } else {
+                rows = try Row.fetchAll(db, sql: """
+                    SELECT project_id, category_id, destination, manifest FROM assetcrate_sync_preferences
+                    WHERE project_id = ? AND category_id = ?
+                    """, arguments: [projectId, categoryId ?? ""])
+            }
+            for row in rows {
+                let pId: String = row["project_id"]
+                let rawCategory: String = row["category_id"]
+                let cId = rawCategory.isEmpty ? nil : rawCategory
+                let destination: String = row["destination"]
+                let scopeKey = "\(pId)\0\(rawCategory)\0\(destination)"
+                guard !seenScopes.contains(scopeKey) else { continue }
+                let manifest: String? = row["manifest"]
+                targets.append(ProjectSyncTarget(
+                    id: legacyTargetID(projectId: pId, categoryId: cId),
+                    projectId: pId,
+                    categoryId: cId,
+                    name: defaultSyncTargetName(for: destination),
+                    destination: destination,
+                    manifest: manifest.flatMap(ResourceManifestFormat.init),
+                    updatedAt: 0
+                ))
+            }
+        }
+        return targets
+    }
+
+    static func loadTarget(id: String, db: Database) throws -> ProjectSyncTarget? {
+        if try db.tableExists("assetcrate_sync_targets"),
+           let row = try Row.fetchOne(db, sql: """
+                SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, updated_at
+                FROM assetcrate_sync_targets WHERE id = ?
+                """, arguments: [id]) {
+            return decodeTarget(row)
+        }
+        if let legacy = parseLegacyTargetID(id) {
+            return try loadTargets(projectId: legacy.projectId, categoryId: legacy.categoryId, allCategories: false, db: db).first
+        }
+        return nil
+    }
+
+    static func saveTarget(_ input: ProjectSyncTargetInput, canonicalDestination: String, db: Database) throws -> ProjectSyncTarget {
+        let rawCategory = input.categoryId ?? ""
+        let filters = input.filters.normalized()
+        let layoutConfig = SyncLayoutConfiguration(layout: input.layout, naming: input.naming)
+        let rulesJSON = try encodeJSON(filters)
+        let layoutJSON = try encodeJSON(layoutConfig)
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let name = normalizedSyncTargetName(input.name, fallback: canonicalDestination)
+
+        let resolvedExistingID: String?
+        if let providedID = input.id {
+            if let existing = try loadTarget(id: providedID, db: db) {
+                guard existing.projectId == input.projectId, existing.categoryId == input.categoryId else {
+                    throw ImportError.invalidTarget
+                }
+                resolvedExistingID = existing.id
+            } else {
+                throw ImportError.invalidTarget
+            }
+        } else {
+            resolvedExistingID = nil
+        }
+
+        if let existingID = resolvedExistingID {
+            let duplicate = try String.fetchOne(db, sql: """
+                SELECT id FROM assetcrate_sync_targets
+                WHERE project_id = ? AND category_id = ? AND destination = ? AND id <> ?
+                """, arguments: [input.projectId, rawCategory, canonicalDestination, existingID])
+            guard duplicate == nil else { throw ProjectSyncError.duplicateTargetDestination }
+            try db.execute(sql: """
+                UPDATE assetcrate_sync_targets
+                SET name = ?, destination = ?, manifest = ?, rules_json = ?, layout_json = ?, updated_at = ?
+                WHERE id = ?
+                """, arguments: [name, canonicalDestination, input.manifest?.rawValue, rulesJSON, layoutJSON, timestamp, existingID])
+            try syncPreferenceRow(projectId: input.projectId, categoryId: rawCategory,
+                                  destination: canonicalDestination, manifest: input.manifest, db: db)
+            return ProjectSyncTarget(id: existingID, projectId: input.projectId, categoryId: input.categoryId,
+                                     name: name, destination: canonicalDestination, manifest: input.manifest,
+                                     filters: filters, layout: input.layout, naming: input.naming, updatedAt: timestamp)
+        } else {
+            let duplicate = try String.fetchOne(db, sql: """
+                SELECT id FROM assetcrate_sync_targets
+                WHERE project_id = ? AND category_id = ? AND destination = ?
+                """, arguments: [input.projectId, rawCategory, canonicalDestination])
+            guard duplicate == nil else { throw ProjectSyncError.duplicateTargetDestination }
+            let id = newIdentifier()
+            try db.execute(sql: """
+                INSERT INTO assetcrate_sync_targets (
+                    id, project_id, category_id, name, destination, manifest, rules_json, layout_json, transform_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)
+                """, arguments: [id, input.projectId, rawCategory, name, canonicalDestination,
+                                 input.manifest?.rawValue, rulesJSON, layoutJSON, timestamp])
+            try syncPreferenceRow(projectId: input.projectId, categoryId: rawCategory,
+                                  destination: canonicalDestination, manifest: input.manifest, db: db)
+            return ProjectSyncTarget(id: id, projectId: input.projectId, categoryId: input.categoryId,
+                                     name: name, destination: canonicalDestination, manifest: input.manifest,
+                                     filters: filters, layout: input.layout, naming: input.naming, updatedAt: timestamp)
+        }
+    }
+
+    static func deleteTarget(id: String, clearDeliveries: Bool, db: Database) throws {
+        guard let target = try loadTarget(id: id, db: db) else { throw ImportError.invalidTarget }
+        let rawCategory = target.categoryId ?? ""
+        try db.execute(sql: "DELETE FROM assetcrate_sync_targets WHERE id = ?", arguments: [target.id])
+        if clearDeliveries {
+            try db.execute(sql: """
+                DELETE FROM assetcrate_sync_deliveries WHERE project_id = ? AND category_id = ? AND destination = ?
+                """, arguments: [target.projectId, rawCategory, target.destination])
+        }
+        if let replacement = try Row.fetchOne(db, sql: """
+            SELECT destination, manifest FROM assetcrate_sync_targets
+            WHERE project_id = ? AND category_id = ?
+            ORDER BY updated_at DESC, name COLLATE NOCASE ASC, id ASC LIMIT 1
+            """, arguments: [target.projectId, rawCategory]) {
+            let format: String? = replacement["manifest"]
+            try syncPreferenceRow(projectId: target.projectId, categoryId: rawCategory,
+                                  destination: replacement["destination"],
+                                  manifest: format.flatMap(ResourceManifestFormat.init), db: db)
+        } else {
+            try db.execute(sql: """
+                DELETE FROM assetcrate_sync_preferences WHERE project_id = ? AND category_id = ?
+                """, arguments: [target.projectId, rawCategory])
         }
     }
 
     static func load(for request: ProjectSyncRequest, db: Database) throws -> [String: Delivery] {
         guard try db.tableExists("assetcrate_sync_deliveries") else { return [:] }
-        let version = try db.columns(in: "assetcrate_sync_deliveries").contains { $0.name == "version" }
+        let columns = Set(try db.columns(in: "assetcrate_sync_deliveries").map(\.name))
+        let version = columns.contains("version") ? "version" : "NULL AS version"
+        let sourceHash = columns.contains("source_sha256") ? "source_sha256" : "sha256 AS source_sha256"
+        let signature = columns.contains("transform_signature") ? "transform_signature" : "'' AS transform_signature"
+        let variantFilter = columns.contains("variant_key") ? "AND variant_key = ''" : ""
         let rows = try Row.fetchAll(db, sql: """
-            SELECT asset_id, name, path, sha256, \(version ? "version" : "NULL AS version") FROM assetcrate_sync_deliveries
-            WHERE project_id = ? AND category_id = ? AND destination = ?
+            SELECT asset_id, name, path, sha256, \(sourceHash), \(version), \(signature)
+            FROM assetcrate_sync_deliveries
+            WHERE project_id = ? AND category_id = ? AND destination = ? \(variantFilter)
             """, arguments: key(request))
         return Dictionary(uniqueKeysWithValues: rows.map { row in
-            (row["asset_id"], Delivery(name: row["name"], path: row["path"], hash: row["sha256"], version: row["version"]))
+            (row["asset_id"], Delivery(name: row["name"], path: row["path"], hash: row["sha256"],
+                                       sourceHash: row["source_sha256"], version: row["version"],
+                                       transformSignature: row["transform_signature"]))
         })
     }
 
     static func remember(_ request: ProjectSyncRequest, db: Database) throws {
-        try db.execute(sql: """
-            INSERT INTO assetcrate_sync_preferences (project_id, category_id, destination, manifest) VALUES (?, ?, ?, ?)
-            ON CONFLICT (project_id, category_id) DO UPDATE SET destination = excluded.destination, manifest = excluded.manifest
-            """, arguments: key(request) + [request.manifest?.rawValue])
+        let rawCategory = request.categoryId ?? ""
+        let rulesJSON = try encodeJSON(request.effectiveFilters)
+        let layoutJSON = try encodeJSON(SyncLayoutConfiguration(layout: request.effectiveLayout, naming: request.effectiveNaming))
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+
+        if let existing = try Row.fetchOne(db, sql: """
+            SELECT id, name FROM assetcrate_sync_targets WHERE project_id = ? AND category_id = ? AND destination = ?
+            """, arguments: [request.projectId, rawCategory, request.destination]) {
+            let existingID: String = existing["id"]
+            let existingName: String = existing["name"]
+            let updatedName = request.targetName.map { normalizedSyncTargetName($0, fallback: request.destination) } ?? existingName
+            try db.execute(sql: """
+                UPDATE assetcrate_sync_targets
+                SET name = ?, manifest = ?, rules_json = ?, layout_json = ?, updated_at = ?
+                WHERE id = ?
+                """, arguments: [updatedName, request.manifest?.rawValue, rulesJSON, layoutJSON, timestamp, existingID])
+        } else {
+            let id = request.targetId.flatMap { $0.hasPrefix(legacyPrefix) ? nil : $0 } ?? newIdentifier()
+            let name = normalizedSyncTargetName(request.targetName, fallback: request.destination)
+            try db.execute(sql: """
+                INSERT INTO assetcrate_sync_targets (
+                    id, project_id, category_id, name, destination, manifest, rules_json, layout_json, transform_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)
+                """, arguments: [id, request.projectId, rawCategory, name, request.destination,
+                                 request.manifest?.rawValue, rulesJSON, layoutJSON, timestamp])
+        }
+        try syncPreferenceRow(projectId: request.projectId, categoryId: rawCategory,
+                              destination: request.destination, manifest: request.manifest, db: db)
     }
 
-    static func record(_ resource: ProjectSyncResult.Resource, for request: ProjectSyncRequest, db: Database) throws {
+    static func record(_ resource: ProjectSyncResult.Resource, sourceHash: String, transformSignature: String,
+                       for request: ProjectSyncRequest, db: Database) throws {
         try db.execute(sql: """
-            INSERT INTO assetcrate_sync_deliveries (project_id, category_id, destination, asset_id, name, path, sha256, version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (project_id, category_id, destination, asset_id)
-                DO UPDATE SET name = excluded.name, path = excluded.path, sha256 = excluded.sha256, version = excluded.version
-            """, arguments: key(request) + [resource.assetId, resource.name, resource.path, resource.sha256, resource.version])
+            INSERT INTO assetcrate_sync_deliveries (
+                project_id, category_id, destination, asset_id, variant_key,
+                name, path, sha256, source_sha256, version, transform_signature
+            ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (project_id, category_id, destination, asset_id, variant_key)
+                DO UPDATE SET name = excluded.name, path = excluded.path, sha256 = excluded.sha256,
+                              source_sha256 = excluded.source_sha256, version = excluded.version,
+                              transform_signature = excluded.transform_signature
+            """, arguments: key(request) + [resource.assetId, resource.name, resource.path, resource.sha256,
+                                            sourceHash, resource.version, transformSignature])
     }
 
     @discardableResult
@@ -285,18 +637,71 @@ private enum SyncHistory {
         for entry in entries {
             try db.execute(sql: """
                 DELETE FROM assetcrate_sync_deliveries
-                WHERE project_id = ? AND category_id = ? AND destination = ? AND asset_id = ? AND path = ? AND sha256 = ?
+                WHERE project_id = ? AND category_id = ? AND destination = ? AND asset_id = ? AND variant_key = ''
+                  AND path = ? AND sha256 = ?
                 """, arguments: key(request) + [entry.id, entry.path, entry.deliveredSha256])
             count += db.changesCount
         }
         return count
     }
 
+    private static func syncPreferenceRow(projectId: String, categoryId: String, destination: String,
+                                          manifest: ResourceManifestFormat?, db: Database) throws {
+        try db.execute(sql: """
+            INSERT INTO assetcrate_sync_preferences (project_id, category_id, destination, manifest) VALUES (?, ?, ?, ?)
+            ON CONFLICT (project_id, category_id) DO UPDATE SET destination = excluded.destination, manifest = excluded.manifest
+            """, arguments: [projectId, categoryId, destination, manifest?.rawValue])
+    }
+
+    private static func decodeTarget(_ row: Row) -> ProjectSyncTarget {
+        let rawCategory: String = row["category_id"]
+        let format: String? = row["manifest"]
+        let rulesRaw: String = row["rules_json"]
+        let layoutRaw: String = row["layout_json"]
+        let filters = (try? JSONDecoder().decode(ProjectSyncFilters.self, from: Data(rulesRaw.utf8))) ?? ProjectSyncFilters()
+        let layoutConfig = (try? JSONDecoder().decode(SyncLayoutConfiguration.self, from: Data(layoutRaw.utf8))) ?? SyncLayoutConfiguration()
+        return ProjectSyncTarget(
+            id: row["id"],
+            projectId: row["project_id"],
+            categoryId: rawCategory.isEmpty ? nil : rawCategory,
+            name: row["name"],
+            destination: row["destination"],
+            manifest: format.flatMap(ResourceManifestFormat.init),
+            filters: filters,
+            layout: layoutConfig.layout,
+            naming: layoutConfig.naming,
+            updatedAt: row["updated_at"]
+        )
+    }
+
+    private static func encodeJSON<T: Encodable>(_ value: T) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(value), as: UTF8.self)
+    }
+
+    private static func legacyTargetID(projectId: String, categoryId: String?) -> String {
+        let payload = "\(projectId)\0\(categoryId ?? "")"
+        return legacyPrefix + Data(payload.utf8).base64EncodedString()
+    }
+
+    private static func parseLegacyTargetID(_ id: String) -> (projectId: String, categoryId: String?)? {
+        guard id.hasPrefix(legacyPrefix),
+              let data = Data(base64Encoded: String(id.dropFirst(legacyPrefix.count))),
+              let payload = String(data: data, encoding: .utf8) else { return nil }
+        let parts = payload.split(separator: "\0", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let category = String(parts[1])
+        return (String(parts[0]), category.isEmpty ? nil : category)
+    }
+
     struct Delivery {
         let name: String
         let path: String
         let hash: String
+        let sourceHash: String
         let version: Int?
+        let transformSignature: String
     }
 }
 
@@ -344,50 +749,76 @@ private extension ProjectSyncContext {
     func plan(using history: [String: SyncHistory.Delivery]) throws -> [SyncCandidate] {
         try checkRoot()
         let active = Set(candidates.map(\.id))
+        let currentSignature = request.pathSignature
         var removed: [SyncCandidate] = []
         var usedPaths: Set<String> = []
         for (id, record) in history.sorted(by: { $0.key < $1.key }) {
             try Task.checkCancellation()
             let inScope = active.contains(id)
-            let missing = !inScope && (try? deliveryIsMissing(at: record.path)) == true
-            if !missing { usedPaths.insert(pathKey(record.path)) }
-            if !inScope {
-                removed.append(.init(entry: .init(assetId: id, name: record.name, path: record.path, status: .removed,
-                                                  sourceSha256: nil, targetSha256: nil, deliveredSha256: record.hash,
-                                                  sourceVersion: nil, targetVersion: nil, deliveredVersion: record.version,
-                                                  detail: missing ? "工程文件已不存在，同步时将清理交付记录。" : nil,
-                                                  canOverwrite: false, targetIdentity: nil, canReleasePath: missing)))
+            if inScope {
+                if record.transformSignature == currentSignature {
+                    usedPaths.insert(pathKey(record.path))
+                }
+                continue
             }
+            let excludedByRule = scopeAssetIDs.contains(id)
+            let missing = (try? deliveryIsMissing(at: record.path)) == true
+            if !missing { usedPaths.insert(pathKey(record.path)) }
+            let detail: String?
+            if excludedByRule {
+                detail = missing
+                    ? "已被当前过滤规则排除，且工程文件已不存在，同步时将清理交付记录。"
+                    : "已被当前过滤规则排除，工程文件将保留并从资源清单移出。"
+            } else {
+                detail = missing ? "工程文件已不存在，同步时将清理交付记录。" : nil
+            }
+            removed.append(.init(entry: .init(assetId: id, name: record.name, path: record.path, status: .removed,
+                                              sourceSha256: nil, targetSha256: nil, deliveredSha256: record.hash,
+                                              sourceVersion: nil, targetVersion: nil, deliveredVersion: record.version,
+                                              detail: detail, canOverwrite: false, targetIdentity: nil,
+                                              canReleasePath: missing)))
         }
         var output: [SyncCandidate] = []
 
         for asset in candidates {
             try Task.checkCancellation()
             let prior = history[asset.id]
-            var path = prior?.path ?? ""
+            let layoutChanged = prior != nil && prior?.transformSignature != currentSignature
+            var path = (prior != nil && !layoutChanged) ? (prior?.path ?? "") : ""
             var source: SyncFileContents?
             do {
-                if prior == nil {
+                if prior == nil || layoutChanged {
                     let folder = try folder(for: asset).joined(separator: "/")
-                    path = try nextPath(folder: folder, name: filename(asset.name), usedPaths: &usedPaths)
+                    path = try nextPath(folder: folder, name: filename(for: asset),
+                                        naming: request.effectiveNaming, usedPaths: &usedPaths)
                 }
                 let targetURL = try targetURL(for: path, createParent: false)
                 let contents = try confirmedSyncSource(asset, in: library)
                 source = contents
                 let target = try SyncFileContents.read(targetURL)
+                let samePathAsPrior = prior?.path == path
+                let baselineHash = samePathAsPrior ? prior?.hash : nil
+                let baselineVersion = samePathAsPrior ? prior?.version : nil
                 let targetVersion = target.flatMap { file -> Int? in
-                    if file.hash == prior?.hash, let delivered = prior?.version { return delivered }
+                    if file.hash == baselineHash, let delivered = baselineVersion { return delivered }
                     return file.hash == contents.hash ? asset.currentVersion : nil
                 }
                 let status: ProjectSyncPreview.Status
                 if let target {
                     if target.hash == contents.hash { status = .unchanged }
-                    else if target.hash == prior?.hash { status = .updated }
+                    else if target.hash == baselineHash { status = .updated }
                     else { status = .conflict }
                 } else {
-                    status = prior == nil ? .added : .updated
+                    status = samePathAsPrior ? .updated : .added
                 }
-                let detail = status == .conflict ? (prior == nil ? "目标已有同名文件，且内容不同。" : "工程文件与上次交付内容不同。") : nil
+                let detail: String?
+                if status == .conflict {
+                    detail = samePathAsPrior ? "工程文件与上次交付内容不同。" : "目标已有同名文件，且内容不同。"
+                } else if let prior, layoutChanged, prior.path != path {
+                    detail = "布局或命名规则已变更，将写入新路径；旧文件（\(prior.path)）保留在工程中。"
+                } else {
+                    detail = nil
+                }
                 output.append(.init(entry: .init(assetId: asset.id, name: asset.name, path: path, status: status,
                                                  sourceSha256: contents.hash, targetSha256: target?.hash,
                                                  deliveredSha256: prior?.hash,
@@ -409,10 +840,11 @@ private extension ProjectSyncContext {
 
     func targetURL(for path: String, createParent: Bool) throws -> URL {
         try checkRoot()
-        let components = path.components(separatedBy: "/")
-        guard components.count >= 2, let name = components.last else { throw MutationError.unsafeDirectory }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !path.isEmpty, components.count >= 1, let name = components.last else { throw MutationError.unsafeDirectory }
         try checkPath(components)
         let folders = Array(components.dropLast())
+        if folders.isEmpty { return root.appendingPathComponent(name) }
         if createParent { return try makeDeliveryDirectory(folders, in: root).appendingPathComponent(name) }
         var parent = root
         for component in folders {
@@ -490,9 +922,10 @@ private func matchesTarget(_ expected: SyncFileContents?, at url: URL) throws ->
     return try statIfPresent(url) == nil
 }
 
-private func nextPath(folder: String, name: String, usedPaths: inout Set<String>) throws -> String {
+private func nextPath(folder: String, name: String, naming: ProjectSyncNaming, usedPaths: inout Set<String>) throws -> String {
     for number in 0..<10_000 {
-        let path = folder + "/" + numberedSyncFilename(name, number: number)
+        let numbered = numberedSyncFilename(name, number: number, naming: naming)
+        let path = folder.isEmpty ? numbered : folder + "/" + numbered
         if usedPaths.insert(pathKey(path)).inserted { return path }
     }
     throw CocoaError(.fileWriteFileExists)

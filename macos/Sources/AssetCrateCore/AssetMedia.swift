@@ -4,7 +4,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-public enum AssetMediaKind: String, CaseIterable, Sendable {
+public enum AssetMediaKind: String, CaseIterable, Codable, Sendable {
     case image, audio, model, video, document, font
 
     public init(mimeType: String) {

@@ -193,7 +193,7 @@ test('runs the executable as a stdio MCP server and calls all six read tools', {
   await client.connect(transport);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.filter(tool => tool.annotations?.readOnlyHint).map(tool => tool.name).sort(),
-    ['find_duplicates', 'get_asset', 'library_info', 'list_categories', 'list_projects', 'search_assets']);
+    ['find_duplicates', 'get_asset', 'library_info', 'list_categories', 'list_projects', 'list_sync_targets', 'search_assets']);
   assert.deepEqual(tools.filter(tool => !tool.annotations?.readOnlyHint).map(tool => tool.name).sort(),
     ['apply_changes', 'propose_changes', 'sync_project_assets', 'undo_changes']);
   for (const [name, key] of [['search_assets', 'shared'], ['propose_changes', 'shared'], ['sync_project_assets', 'includeShared']]) {
@@ -216,6 +216,7 @@ test('runs the executable as a stdio MCP server and calls all six read tools', {
   assert.equal((await call('get_asset', { id: 'forest' })).asset.previewPath, thumbnail);
   assert.equal((await call('list_projects', {})).projects.length, 2);
   assert.equal((await call('list_categories', { projectId: 'game' })).categories.length, 2);
+  assert.deepEqual((await call('list_sync_targets', { projectId: 'game' })).targets, []);
   assert.equal((await call('library_info', {})).vaultPath, vault);
   assert.equal((await call('find_duplicates', {})).total, 1);
 });
@@ -322,6 +323,47 @@ test('MCP and HTTP writes respect the native process lock and require an approve
   assert.equal(appliedSync.structuredContent.skipped, 1);
   assert.equal(readFileSync(paths.cave, 'utf8'), 'new source revision');
   assert.equal(readFileSync(paths.forest, 'utf8'), 'engineering edit');
+
+  // Phase 8.1: list_sync_targets, targetId resolution without destination, and inline filter/layout/naming rules.
+  const listedTargets = await call('list_sync_targets', { projectId: 'game' });
+  assert.ok(!listedTargets.isError, JSON.stringify(listedTargets.content));
+  assert.equal(listedTargets.structuredContent.targets.length, 1);
+  const savedTarget = listedTargets.structuredContent.targets[0];
+  assert.equal(savedTarget.destination, incrementalDestination);
+  assert.equal(savedTarget.manifest, 'json');
+
+  const targetPreview = await call('sync_project_assets', { projectId: 'game', targetId: savedTarget.id, mode: 'preview' });
+  assert.ok(!targetPreview.isError, JSON.stringify(targetPreview.content));
+  assert.deepEqual(Object.fromEntries(targetPreview.structuredContent.entries.map(asset => [asset.assetId, asset.status])), {
+    cave: 'unchanged', forest: 'conflict',
+  });
+
+  const filteredDestination = join(profile, 'filtered assets');
+  mkdirSync(filteredDestination);
+  const filteredSync = await call('sync_project_assets', {
+    projectId: 'game',
+    destination: filteredDestination,
+    manifest: 'json',
+    mode: 'incremental',
+    filters: { excludeTags: ['Écorce'] },
+    layout: 'flat',
+    naming: 'kebabCase',
+  });
+  assert.ok(!filteredSync.isError, JSON.stringify(filteredSync.content));
+  assert.equal(filteredSync.structuredContent.added, 1);
+  assert.equal(filteredSync.structuredContent.resources[0].assetId, 'cave');
+  assert.equal(filteredSync.structuredContent.resources[0].path, 'cave.png');
+  assert.equal(filteredSync.structuredContent.manifestPath, 'assetcrate-assets.json');
+
+  const updatedTargets = await call('list_sync_targets', { projectId: 'game' });
+  assert.equal(updatedTargets.structuredContent.targets.length, 2);
+  const flatTarget = updatedTargets.structuredContent.targets.find(item => item.destination === filteredDestination);
+  assert.equal(flatTarget.layout, 'flat');
+  assert.equal(flatTarget.naming, 'kebabCase');
+  assert.deepEqual(flatTarget.filters.excludeTags, ['Écorce']);
+
+  const invalidSync = await call('sync_project_assets', { projectId: 'game', mode: 'preview' });
+  assert.ok(invalidSync.isError);
 
   const api = startHttpApi(openLibrary(index), { port: 0, token: 'integration-test-token' });
   t.after(() => new Promise((resolve, reject) => api.close(error => error ? reject(error) : resolve())));

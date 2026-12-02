@@ -48,6 +48,12 @@ export function createMcpServer(library: Library) {
     inputSchema: z.object({ projectId: identifier }),
   }, ({ projectId }) => result({ categories: library.categories(projectId) }));
 
+  server.registerTool('list_sync_targets', {
+    description: 'List saved engineering sync targets for a project (or a specific category), including destination paths, manifest formats, filter rules, layout, and filename naming conventions.',
+    annotations: readOnly,
+    inputSchema: z.object({ projectId: identifier, categoryId: identifier.optional() }),
+  }, ({ projectId, categoryId }) => result({ targets: library.syncTargets(projectId, categoryId) }));
+
   server.registerTool('library_info', {
     description: 'Return the current AssetCrate index path, vault location and indexed asset count.',
     annotations: readOnly,
@@ -80,8 +86,10 @@ export function createMcpServer(library: Library) {
   }, async ({ batchId }) => result({ batch: await changes.undo(batchId) }));
 
   server.registerTool('sync_project_assets', {
-    description: 'Copy all assets in a project or category (including subcategories) into an existing local engineering directory, '
+    description: 'Copy assets in a project or category (including subcategories) into an existing local engineering directory, '
       + 'optionally generating a JSON, TypeScript, or Swift manifest. '
+      + 'Pass targetId (from list_sync_targets) to reuse a saved target directory and its filter/layout/naming rules, '
+      + 'or pass destination with optional inline filters, layout, and naming rules. '
       + 'Set mode to preview for a read-only change list, or incremental to update files that still match their last '
       + 'delivery and skip conflicts. Omitting mode preserves the original copy behavior.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },

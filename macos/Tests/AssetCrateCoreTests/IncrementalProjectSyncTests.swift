@@ -282,6 +282,281 @@ final class IncrementalProjectSyncTests: XCTestCase {
         XCTAssertNil(try LibraryStore.projectSyncPreference(projectId: fixture.project, categoryId: fixture.parent, in: fixture.index)?.manifest)
     }
 
+    func testMultipleTargetsIsolateDeliveriesAndRuleExclusionUpdatesManifests() async throws {
+        let fixture = try await makeFixture()
+        let draftFile = try png("draft.png", width: 20, in: fixture.root)
+        let bannerFile = try jpeg("banner.jpeg", width: 36, in: fixture.root)
+        let audioFile = try wav("click.wav", in: fixture.root)
+        let extra = try await LibraryStore.importFiles([draftFile, bannerFile, audioFile], into: fixture.index,
+                                                       scope: .category(fixture.project, fixture.child))
+        XCTAssertEqual(extra.imported, 3)
+
+        let assets = try LibraryStore.open(fixture.index).assets
+        let draft = try XCTUnwrap(assets.first { $0.name == "draft.png" })
+        let banner = try XCTUnwrap(assets.first { $0.name == "banner.jpeg" })
+        let audio = try XCTUnwrap(assets.first { $0.name == "click.wav" })
+
+        try LibraryStore.changeAssets([.tags(["ui"]), .favorite(true), .rating(5)], ids: [fixture.first.id], in: fixture.index)
+        try LibraryStore.changeAssets([.tags(["wip", "ui"])], ids: [draft.id], in: fixture.index)
+        try LibraryStore.changeAssets([.tags(["ui"]), .rating(4)], ids: [banner.id], in: fixture.index)
+        try LibraryStore.changeAssets([.tags(["sfx"])], ids: [audio.id], in: fixture.index)
+
+        let dirA = try makeDirectory("target-web", in: fixture.root)
+        let dirB = try makeDirectory("target-favs", in: fixture.root)
+
+        let targetA = try LibraryStore.saveProjectSyncTarget(
+            ProjectSyncTargetInput(
+                projectId: fixture.project,
+                name: "Web 交付",
+                destination: dirA.path,
+                manifest: .json,
+                filters: ProjectSyncFilters(excludeTags: ["WIP"], excludeFormats: ["wav"])
+            ),
+            in: fixture.index
+        )
+        let targetB = try LibraryStore.saveProjectSyncTarget(
+            ProjectSyncTargetInput(
+                projectId: fixture.project,
+                name: "精选图片",
+                destination: dirB.path,
+                manifest: .swift,
+                filters: ProjectSyncFilters(mediaKinds: [.image], favoritesOnly: true, minRating: 4)
+            ),
+            in: fixture.index
+        )
+
+        XCTAssertThrowsError(try LibraryStore.saveProjectSyncTarget(
+            ProjectSyncTargetInput(projectId: fixture.project, name: "Duplicate", destination: dirA.path),
+            in: fixture.index
+        )) { error in
+            guard case ProjectSyncError.duplicateTargetDestination = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+
+        let listed = try LibraryStore.projectSyncTargets(projectId: fixture.project, categoryId: nil, in: fixture.index)
+        XCTAssertEqual(Set(listed.map(\.id)), [targetA.id, targetB.id])
+
+        let syncA = try LibraryStore.syncProjectIncrementally(
+            ProjectSyncRequest(projectId: fixture.project, destination: "", targetId: targetA.id),
+            in: fixture.index
+        )
+        XCTAssertEqual(syncA.added, 3, syncA.problems.joined(separator: "\n"))
+        XCTAssertEqual(Set(syncA.resources.map(\.assetId)), [fixture.first.id, fixture.second.id, banner.id])
+
+        let syncB = try LibraryStore.syncProjectIncrementally(
+            ProjectSyncRequest(projectId: fixture.project, destination: "", targetId: targetB.id),
+            in: fixture.index
+        )
+        XCTAssertEqual(syncB.added, 1, syncB.problems.joined(separator: "\n"))
+        XCTAssertEqual(syncB.resources.map(\.assetId), [fixture.first.id])
+
+        // Tighten Target A filters to exclude jpg (matching banner.jpeg via alias) and icon.png via includeTags.
+        let narrowedA = try LibraryStore.saveProjectSyncTarget(
+            ProjectSyncTargetInput(
+                id: targetA.id,
+                projectId: fixture.project,
+                name: "Web 交付",
+                destination: dirA.path,
+                manifest: .json,
+                filters: ProjectSyncFilters(includeTags: ["ui"], excludeTags: ["wip"], excludeFormats: ["wav", ".jpg"])
+            ),
+            in: fixture.index
+        )
+        let excludedPreview = try LibraryStore.previewProjectSync(narrowedA.request(), in: fixture.index)
+        let bannerRemoved = try XCTUnwrap(excludedPreview.entries.first { $0.id == banner.id })
+        XCTAssertEqual(bannerRemoved.status, .removed)
+        XCTAssertTrue(bannerRemoved.detail?.contains("已被当前过滤规则排除") == true)
+
+        for format in ResourceManifestFormat.allCases {
+            let result = try LibraryStore.syncProjectIncrementally(
+                ProjectSyncRequest(projectId: fixture.project, destination: "", manifest: format, targetId: narrowedA.id),
+                in: fixture.index
+            )
+            XCTAssertEqual(result.removed, 2)
+            XCTAssertEqual(result.resources.map(\.assetId), [fixture.first.id])
+            let manifestPath = try XCTUnwrap(result.manifestPath)
+            let content = try String(contentsOf: dirA.appendingPathComponent(manifestPath), encoding: .utf8)
+            XCTAssertTrue(content.contains(fixture.first.id))
+            XCTAssertFalse(content.contains(banner.id))
+        }
+        let bannerDeliveredFile = dirA.appendingPathComponent("Game/Art/UI/banner.jpeg")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bannerDeliveredFile.path))
+
+        // Target B remains untouched and unchanged.
+        XCTAssertEqual(try LibraryStore.syncProjectIncrementally(targetB.request(), in: fixture.index).unchanged, 1)
+
+        // Restoring Target A filter reuses the existing engineering banner file cleanly.
+        let restoredA = try LibraryStore.saveProjectSyncTarget(
+            ProjectSyncTargetInput(
+                id: targetA.id,
+                projectId: fixture.project,
+                name: "Web 交付",
+                destination: dirA.path,
+                manifest: .json,
+                filters: ProjectSyncFilters(excludeTags: ["wip"], excludeFormats: ["wav"])
+            ),
+            in: fixture.index
+        )
+        let reused = try LibraryStore.syncProjectIncrementally(restoredA.request(), in: fixture.index)
+        XCTAssertEqual(reused.unchanged, 3)
+        XCTAssertEqual(reused.added, 0)
+
+        // Deleting targets preserves engineering files while honoring clearDeliveries.
+        try LibraryStore.deleteProjectSyncTarget(id: targetB.id, clearDeliveries: false, in: fixture.index)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dirB.appendingPathComponent("Game/Art/UI/hero.png").path))
+        XCTAssertTrue(try LibraryStore.previewProjectSync(
+            ProjectSyncRequest(projectId: fixture.project, destination: dirB.path),
+            in: fixture.index
+        ).hasDeliveryRecords)
+
+        try LibraryStore.deleteProjectSyncTarget(id: targetA.id, clearDeliveries: true, in: fixture.index)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bannerDeliveredFile.path))
+        XCTAssertFalse(try LibraryStore.previewProjectSync(
+            ProjectSyncRequest(projectId: fixture.project, destination: dirA.path),
+            in: fixture.index
+        ).hasDeliveryRecords)
+        XCTAssertTrue(try LibraryStore.projectSyncTargets(projectId: fixture.project, categoryId: nil, in: fixture.index).isEmpty)
+    }
+
+    func testLayoutsNamingNormalizationCollisionAndUnsafeDestinationProtection() async throws {
+        let fixture = try await makeFixture()
+        let cjkFile = try png("英雄 头像.png", width: 28, in: fixture.root)
+        let camelFile = try png("HeroIcon (2).png", width: 30, in: fixture.root)
+        let duplicateFile = try png("hero_icon_2.png", width: 34, in: fixture.root)
+        _ = try await LibraryStore.importFiles([cjkFile, camelFile, duplicateFile], into: fixture.index,
+                                               scope: .category(fixture.project, fixture.child))
+        let assets = try LibraryStore.open(fixture.index).assets
+        let cjk = try XCTUnwrap(assets.first { $0.name == "英雄 头像.png" })
+        let camel = try XCTUnwrap(assets.first { $0.name == "HeroIcon (2).png" })
+        let duplicate = try XCTUnwrap(assets.first { $0.name == "hero_icon_2.png" })
+
+        let dirCategory = try makeDirectory("layout-category", in: fixture.root)
+        let catSync = try LibraryStore.syncProjectIncrementally(
+            ProjectSyncRequest(projectId: fixture.project, destination: dirCategory.path, manifest: .json,
+                               layout: .categoryTree, naming: .snakeCase),
+            in: fixture.index
+        )
+        XCTAssertEqual(catSync.added, 5, catSync.problems.joined(separator: "\n"))
+        XCTAssertEqual(catSync.manifestPath, "assetcrate-assets.json")
+        let catPaths = Dictionary(uniqueKeysWithValues: catSync.resources.map { ($0.assetId, $0.path) })
+        XCTAssertEqual(catPaths[cjk.id], "Art/UI/英雄_头像.png")
+        let snakeCollisions = Set([catPaths[camel.id], catPaths[duplicate.id]].compactMap { $0 })
+        XCTAssertEqual(snakeCollisions, ["Art/UI/hero_icon_2.png", "Art/UI/hero_icon_2_1.png"])
+
+        let dirFlat = try makeDirectory("layout-flat", in: fixture.root)
+        let flatSync = try LibraryStore.syncProjectIncrementally(
+            ProjectSyncRequest(projectId: fixture.project, destination: dirFlat.path, manifest: .typescript,
+                               layout: .flat, naming: .lowerASCII),
+            in: fixture.index
+        )
+        XCTAssertEqual(flatSync.added, 5, flatSync.problems.joined(separator: "\n"))
+        XCTAssertEqual(flatSync.manifestPath, "assetcrate-assets.ts")
+        let flatPaths = Dictionary(uniqueKeysWithValues: flatSync.resources.map { ($0.assetId, $0.path) })
+        let cjkASCII = try XCTUnwrap(flatPaths[cjk.id])
+        XCTAssertFalse(cjkASCII.contains("/"))
+        XCTAssertTrue(cjkASCII.range(of: #"^[a-z0-9-]+\.png$"#, options: .regularExpression) != nil, cjkASCII)
+        let asciiCollisions = Set([flatPaths[camel.id], flatPaths[duplicate.id]].compactMap { $0 })
+        XCTAssertEqual(asciiCollisions, ["hero-icon-2.png", "hero-icon-2-1.png"])
+
+        // Switching an already-delivered target from projectTree+preserve to flat+kebabCase plans new paths and keeps old files.
+        let dirSwitch = try makeDirectory("layout-switch", in: fixture.root)
+        let initial = try LibraryStore.syncProjectIncrementally(
+            ProjectSyncRequest(projectId: fixture.project, destination: dirSwitch.path, manifest: .json),
+            in: fixture.index
+        )
+        XCTAssertEqual(initial.added, 5)
+        let oldHero = dirSwitch.appendingPathComponent("Game/Art/UI/HeroIcon (2).png")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldHero.path))
+
+        let switchedPreview = try LibraryStore.previewProjectSync(
+            ProjectSyncRequest(projectId: fixture.project, destination: dirSwitch.path, manifest: .json,
+                               layout: .flat, naming: .kebabCase),
+            in: fixture.index
+        )
+        let camelSwitched = try XCTUnwrap(switchedPreview.entries.first { $0.id == camel.id })
+        XCTAssertTrue(camelSwitched.path == "hero-icon-2.png" || camelSwitched.path == "hero-icon-2-1.png")
+        XCTAssertTrue(camelSwitched.detail?.contains("保留在工程中") == true)
+        let switchedResult = try LibraryStore.applyProjectSync(switchedPreview, overwriting: [], in: fixture.index)
+        XCTAssertEqual(switchedResult.added, 5, switchedResult.problems.joined(separator: "\n"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldHero.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dirSwitch.appendingPathComponent(camelSwitched.path).path))
+
+        // Unsafe destinations: flat into profile root (overlaps vault/index) and .git directory must be rejected.
+        XCTAssertThrowsError(try LibraryStore.previewProjectSync(
+            ProjectSyncRequest(projectId: fixture.project, destination: fixture.root.path, layout: .flat),
+            in: fixture.index
+        )) { error in
+            guard case MutationError.unsafeDirectory = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        let gitDir = try makeDirectory(".git", in: fixture.root)
+        XCTAssertThrowsError(try LibraryStore.previewProjectSync(
+            ProjectSyncRequest(projectId: fixture.project, destination: gitDir.path, layout: .flat),
+            in: fixture.index
+        )) { error in
+            guard case MutationError.unsafeDirectory = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
+    func testLegacyPreferencesAndDeliveriesMigrateSeamlessly() async throws {
+        let fixture = try await makeFixture()
+        let firstPath = "Game/Art/UI/hero.png"
+        let firstTarget = fixture.destination.appendingPathComponent(firstPath)
+        try FileManager.default.createDirectory(at: firstTarget.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let live = try LibraryStore.open(fixture.index)
+        try FileManager.default.copyItem(at: try XCTUnwrap(live.originalURL(for: fixture.first)), to: firstTarget)
+
+        let queue = try DatabaseQueue(path: fixture.index.path)
+        try await queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE assetcrate_sync_preferences (
+                    project_id TEXT NOT NULL, category_id TEXT NOT NULL, destination TEXT NOT NULL, manifest TEXT,
+                    PRIMARY KEY (project_id, category_id)
+                );
+                CREATE TABLE assetcrate_sync_deliveries (
+                    project_id TEXT NOT NULL, category_id TEXT NOT NULL, destination TEXT NOT NULL,
+                    asset_id TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, version INTEGER,
+                    PRIMARY KEY (project_id, category_id, destination, asset_id)
+                );
+                INSERT INTO assetcrate_sync_preferences (project_id, category_id, destination, manifest)
+                VALUES (?, '', ?, 'json');
+                INSERT INTO assetcrate_sync_deliveries (project_id, category_id, destination, asset_id, name, path, sha256, version)
+                VALUES (?, '', ?, ?, 'hero.png', ?, ?, 1);
+                """, arguments: [fixture.project, fixture.destination.path,
+                                 fixture.project, fixture.destination.path,
+                                 fixture.first.id, firstPath, fixture.first.contentHash])
+        }
+        try queue.close()
+
+        let legacyTargets = try LibraryStore.projectSyncTargets(projectId: fixture.project, categoryId: nil, in: fixture.index)
+        XCTAssertEqual(legacyTargets.count, 1)
+        let legacyTarget = try XCTUnwrap(legacyTargets.first)
+        XCTAssertEqual(legacyTarget.destination, fixture.destination.path)
+        XCTAssertEqual(legacyTarget.manifest, .json)
+
+        // Preview via legacy targetId without repeating destination.
+        let preview = try LibraryStore.previewProjectSync(
+            ProjectSyncRequest(projectId: fixture.project, destination: "", targetId: legacyTarget.id),
+            in: fixture.index
+        )
+        XCTAssertTrue(preview.hasDeliveryRecords)
+        XCTAssertEqual(preview.entries.first { $0.id == fixture.first.id }?.status, .unchanged)
+        XCTAssertEqual(preview.entries.first { $0.id == fixture.second.id }?.status, .added)
+
+        // Incremental sync migrates tables cleanly.
+        let synced = try LibraryStore.syncProjectIncrementally(
+            ProjectSyncRequest(projectId: fixture.project, destination: "", targetId: legacyTarget.id),
+            in: fixture.index
+        )
+        XCTAssertEqual(synced.unchanged, 1)
+        XCTAssertEqual(synced.added, 1)
+
+        let migratedTargets = try LibraryStore.projectSyncTargets(projectId: fixture.project, categoryId: nil, in: fixture.index)
+        XCTAssertEqual(migratedTargets.count, 1)
+        XCTAssertFalse(migratedTargets[0].id.hasPrefix("legacy:"))
+        XCTAssertEqual(migratedTargets[0].destination, fixture.destination.path)
+    }
+
     private struct Fixture {
         let root: URL
         let index: URL
@@ -330,6 +605,49 @@ final class IncrementalProjectSyncTests: XCTestCase {
         let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return url
+    }
+
+    private func jpeg(_ name: String, width: Int, in root: URL) throws -> URL {
+        let url = root.appendingPathComponent(name)
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: 8))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return url
+    }
+
+    private func wav(_ name: String, in root: URL) throws -> URL {
+        let url = root.appendingPathComponent(name)
+        let sampleRate: UInt32 = 8000
+        let sampleCount: UInt32 = 400
+        let dataSize = sampleCount * 2
+        var data = Data()
+        data.append(contentsOf: "RIFF".utf8)
+        var chunkSize = (36 + dataSize).littleEndian
+        data.append(Data(bytes: &chunkSize, count: 4))
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        var subchunk1 = UInt32(16).littleEndian
+        data.append(Data(bytes: &subchunk1, count: 4))
+        var audioFormat = UInt16(1).littleEndian
+        var channels = UInt16(1).littleEndian
+        var rate = sampleRate.littleEndian
+        var byteRate = (sampleRate * 2).littleEndian
+        var blockAlign = UInt16(2).littleEndian
+        var bitsPerSample = UInt16(16).littleEndian
+        data.append(Data(bytes: &audioFormat, count: 2))
+        data.append(Data(bytes: &channels, count: 2))
+        data.append(Data(bytes: &rate, count: 4))
+        data.append(Data(bytes: &byteRate, count: 4))
+        data.append(Data(bytes: &blockAlign, count: 2))
+        data.append(Data(bytes: &bitsPerSample, count: 2))
+        data.append(contentsOf: "data".utf8)
+        var subchunk2 = dataSize.littleEndian
+        data.append(Data(bytes: &subchunk2, count: 4))
+        data.append(Data(count: Int(dataSize)))
+        try data.write(to: url)
         return url
     }
 

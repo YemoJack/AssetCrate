@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, extname, isAbsolute, join, normalize, relative, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import type { PageInput, SearchInput } from './queries.js';
@@ -314,6 +314,111 @@ class LibraryReader {
       WHERE project_id = ? ORDER BY name_key, id`).all(projectId).map(row => ({ ...row }));
   }
 
+  syncTargets(projectId: string, categoryId?: string) {
+    const parseJson = (raw: unknown) => {
+      if (typeof raw !== 'string' || !raw) return {};
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+      } catch {
+        return {};
+      }
+    };
+    const normalizeStringArray = (value: unknown) => (
+      Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : []
+    );
+    const parseFilters = (raw: unknown) => {
+      const obj = parseJson(raw);
+      return {
+        includeTags: normalizeStringArray(obj.includeTags),
+        excludeTags: normalizeStringArray(obj.excludeTags),
+        mediaKinds: normalizeStringArray(obj.mediaKinds),
+        includeFormats: normalizeStringArray(obj.includeFormats),
+        excludeFormats: normalizeStringArray(obj.excludeFormats),
+        favoritesOnly: Boolean(obj.favoritesOnly),
+        minRating: typeof obj.minRating === 'number' ? Math.max(0, Math.min(5, Math.trunc(obj.minRating))) : 0,
+      };
+    };
+    const parseLayout = (raw: unknown) => {
+      const obj = parseJson(raw);
+      return {
+        layout: typeof obj.layout === 'string' ? obj.layout : 'projectTree',
+        naming: typeof obj.naming === 'string' ? obj.naming : 'preserve',
+      };
+    };
+
+    const results: Array<{
+      id: string;
+      projectId: string;
+      categoryId: string | null;
+      name: string;
+      destination: string;
+      manifest: string | null;
+      filters: ReturnType<typeof parseFilters>;
+      layout: string;
+      naming: string;
+      updatedAt: number;
+    }> = [];
+    const seen = new Set<string>();
+
+    if (this.tables.has('assetcrate_sync_targets')) {
+      const rows = categoryId !== undefined
+        ? this.db.prepare(`SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, updated_at
+            FROM assetcrate_sync_targets WHERE project_id = ? AND category_id = ?
+            ORDER BY updated_at DESC, name COLLATE NOCASE ASC, id ASC`).all(projectId, categoryId)
+        : this.db.prepare(`SELECT id, project_id, category_id, name, destination, manifest, rules_json, layout_json, updated_at
+            FROM assetcrate_sync_targets WHERE project_id = ?
+            ORDER BY CASE WHEN category_id = '' THEN 0 ELSE 1 END, updated_at DESC, name COLLATE NOCASE ASC, id ASC`).all(projectId);
+      for (const row of rows) {
+        const rawCategory = String(row.category_id ?? '');
+        const destination = String(row.destination);
+        seen.add(`${row.project_id}\0${rawCategory}\0${destination}`);
+        const layout = parseLayout(row.layout_json);
+        results.push({
+          id: String(row.id),
+          projectId: String(row.project_id),
+          categoryId: rawCategory || null,
+          name: String(row.name),
+          destination,
+          manifest: typeof row.manifest === 'string' ? row.manifest : null,
+          filters: parseFilters(row.rules_json),
+          layout: layout.layout,
+          naming: layout.naming,
+          updatedAt: Number(row.updated_at ?? 0),
+        });
+      }
+    }
+
+    if (this.tables.has('assetcrate_sync_preferences')) {
+      const rows = categoryId !== undefined
+        ? this.db.prepare(`SELECT project_id, category_id, destination, manifest
+            FROM assetcrate_sync_preferences WHERE project_id = ? AND category_id = ?`).all(projectId, categoryId)
+        : this.db.prepare(`SELECT project_id, category_id, destination, manifest
+            FROM assetcrate_sync_preferences WHERE project_id = ?`).all(projectId);
+      for (const row of rows) {
+        const pId = String(row.project_id);
+        const rawCategory = String(row.category_id ?? '');
+        const destination = String(row.destination);
+        if (seen.has(`${pId}\0${rawCategory}\0${destination}`)) continue;
+        const legacyId = 'legacy:' + Buffer.from(`${pId}\0${rawCategory}`, 'utf8').toString('base64');
+        results.push({
+          id: legacyId,
+          projectId: pId,
+          categoryId: rawCategory || null,
+          name: basename(destination) || '默认目标',
+          destination,
+          manifest: typeof row.manifest === 'string' ? row.manifest : null,
+          filters: parseFilters('{}'),
+          layout: 'projectTree',
+          naming: 'preserve',
+          updatedAt: 0,
+        });
+      }
+    }
+
+    return results;
+  }
+
   info() {
     const assetCount = Number(this.db.prepare('SELECT COUNT(*) AS count FROM assets').get()?.count);
     return { indexPath: this.index, vaultPath: this.vault.root, assetsPath: this.vault.assets, assetCount };
@@ -350,6 +455,7 @@ export function openLibrary(configuredIndex = process.env.ASSETCRATE_INDEX) {
     getAsset: (id: string) => read(reader => reader.getAsset(id)),
     projects: (includeArchived: boolean) => read(reader => reader.projects(includeArchived)),
     categories: (projectId: string) => read(reader => reader.categories(projectId)),
+    syncTargets: (projectId: string, categoryId?: string) => read(reader => reader.syncTargets(projectId, categoryId)),
     info: () => read(reader => reader.info()),
     duplicates: (input: PageInput) => read(reader => reader.duplicates(input)),
   };

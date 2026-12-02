@@ -810,8 +810,20 @@ struct WorkspaceView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if case .project(let projectID) = workspace.scope, let index = workspace.snapshot?.indexURL {
-                    ProjectSyncDirectory(index: index, projectID: projectID, revision: syncDirectoryRevision)
+                if case .project(let projectID) = workspace.scope, let snapshot = workspace.snapshot {
+                    let archived = snapshot.projects.first(where: { $0.id == projectID })?.archived == true
+                    ProjectSyncTargetsSection(
+                        index: snapshot.indexURL,
+                        projectID: projectID,
+                        categories: snapshot.categories.filter { $0.projectID == projectID },
+                        revision: syncDirectoryRevision,
+                        canOpen: !archived && !workspace.loading,
+                        pillFill: pillFill,
+                        subtleBorder: subtleBorder
+                    ) { target in
+                        let scope: LibraryScope = target.categoryId.map { .category(projectID, $0) } ?? .project(projectID)
+                        workspace.syncProjectAssets(scope, initialTargetID: target.id)
+                    }
                 }
 
                 if let projectID = workspace.scope.projectID,
@@ -1017,11 +1029,17 @@ struct WorkspaceView: View {
     }
 }
 
-private struct ProjectSyncDirectory: View {
+private struct ProjectSyncTargetsSection: View {
     let index: URL
     let projectID: String
+    let categories: [LibraryCategory]
     let revision: Int
-    @State private var path: String?
+    let canOpen: Bool
+    let pillFill: Color
+    let subtleBorder: Color
+    let onOpen: (ProjectSyncTarget) -> Void
+
+    @State private var targets: [ProjectSyncTarget] = []
     @State private var status = "正在读取…"
 
     private struct Request: Hashable {
@@ -1031,33 +1049,95 @@ private struct ProjectSyncDirectory: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("工程同步目录").font(.caption).foregroundStyle(.secondary)
-            if let path {
-                Text(path)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .help(path)
-            } else {
+        let categoryNames = Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0.name) })
+        VStack(alignment: .leading, spacing: 6) {
+            Text(targets.count > 1 ? "工程交付目标（\(targets.count)）" : "工程交付目标")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if targets.isEmpty {
                 Text(status).font(.caption).foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(targets) { target in
+                        Button {
+                            onOpen(target)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(target.name)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                    if let categoryID = target.categoryId, let name = categoryNames[categoryID] {
+                                        Text(name)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    if let manifest = target.manifest {
+                                        Text(manifest.rawValue.uppercased())
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Text(target.destination)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                                    .help(target.destination)
+                                let summary = targetSummary(target)
+                                if !summary.isEmpty {
+                                    Text(summary)
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(pillFill, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(subtleBorder, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canOpen)
+                    }
+                }
             }
         }
         .task(id: Request(index: index, projectID: projectID, revision: revision)) {
-            path = nil
+            targets = []
             status = "正在读取…"
             do {
-                let preference = try await Task.detached {
-                    try LibraryStore.projectSyncPreference(projectId: projectID, categoryId: nil, in: index)
+                let loaded = try await Task.detached {
+                    try LibraryStore.allProjectSyncTargets(projectId: projectID, in: index)
                 }.value
                 guard !Task.isCancelled else { return }
-                path = preference?.destination
+                targets = loaded
                 status = "尚未设置"
             } catch {
                 guard !Task.isCancelled else { return }
                 status = "暂时无法读取"
             }
         }
+    }
+
+    private func targetSummary(_ target: ProjectSyncTarget) -> String {
+        var parts: [String] = []
+        if target.layout != .projectTree {
+            parts.append(target.layout == .categoryTree ? "仅分类目录" : "扁平输出")
+        }
+        if target.naming != .preserve {
+            switch target.naming {
+            case .preserve: break
+            case .kebabCase: parts.append("kebab-case")
+            case .snakeCase: parts.append("snake_case")
+            case .lowerASCII: parts.append("lower-ascii")
+            }
+        }
+        if !target.filters.isEmpty { parts.append("已设过滤规则") }
+        return parts.joined(separator: " · ")
     }
 }
 
