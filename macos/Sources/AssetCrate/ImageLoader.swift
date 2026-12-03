@@ -119,8 +119,13 @@ final class ImageLoader: @unchecked Sendable {
 
     private let thumbnails = ThumbnailCache()
     private let inFlight = OSAllocatedUnfairLock<[ThumbnailSource: InFlight]>(initialState: [:])
-    private let thumbnailSemaphore = AsyncSemaphore(limit: min(8, max(2, ProcessInfo.processInfo.activeProcessorCount)))
-    private let previewSemaphore = AsyncSemaphore(limit: 2)
+    private let thumbnailSemaphore = AsyncSemaphore(limit: min(6, max(2, ProcessInfo.processInfo.activeProcessorCount)))
+    private let largeDecodeSemaphore = AsyncSemaphore(limit: 2)
+    private let previewSemaphore = AsyncSemaphore(limit: 1)
+
+    func evictThumbnails() {
+        thumbnails.entries.removeAllObjects()
+    }
 
     func cachedThumbnail(for source: ThumbnailSource) -> RenderedImage? {
         guard let entry = thumbnails.entries.object(forKey: source.id as NSString), entry.source == source else { return nil }
@@ -156,32 +161,44 @@ final class ImageLoader: @unchecked Sendable {
                 return existing
             }
             let semaphore = thumbnailSemaphore
+            let largeSemaphore = largeDecodeSemaphore
             let cache = thumbnails
             let mapLock = inFlight
             let task = Task<RenderedImage?, Never>(priority: .userInitiated) {
-                guard await semaphore.acquire() else { return nil }
-                defer { semaphore.release() }
-                guard !Task.isCancelled else { return nil }
-                var image = snapshot.thumbnailURL(for: asset).flatMap { AssetImageIO.thumbnail($0, maxPixels: 400) }
-                let usedOriginalFallback: Bool
+                var image: CGImage?
+                var usedOriginalFallback = false
+
+                let thumbURL = snapshot.thumbnailURL(for: asset)
+                if let thumbURL {
+                    guard await semaphore.acquire() else { return nil }
+                    defer { semaphore.release() }
+                    guard !Task.isCancelled else { return nil }
+                    image = autoreleasepool { AssetImageIO.thumbnail(thumbURL, maxPixels: 400) }
+                }
+
                 if image == nil, asset.mediaKind == .image, asset.mimeType != "image/svg+xml" {
-                    image = snapshot.originalURL(for: asset).flatMap { AssetImageIO.thumbnail($0, maxPixels: 400) }
+                    guard await largeSemaphore.acquire() else { return nil }
+                    defer { largeSemaphore.release() }
+                    guard !Task.isCancelled else { return nil }
+                    image = autoreleasepool {
+                        snapshot.originalURL(for: asset).flatMap { AssetImageIO.thumbnail($0, maxPixels: 400) }
+                    }
                     usedOriginalFallback = true
-                } else {
-                    usedOriginalFallback = false
                 }
-                guard let image, !Task.isCancelled else { return nil }
-                let hasTransparency: Bool
-                if asset.mediaKind != .image {
-                    hasTransparency = false
-                } else if !usedOriginalFallback, let cachedAlpha = asset.hasAlpha {
-                    hasTransparency = cachedAlpha
-                } else {
-                    hasTransparency = AssetImageIO.containsTransparency(image)
+
+                guard let decodedImage = image, !Task.isCancelled else { return nil }
+                let hasTransparency: Bool = autoreleasepool {
+                    if asset.mediaKind != .image {
+                        return false
+                    } else if !usedOriginalFallback, let cachedAlpha = asset.hasAlpha {
+                        return cachedAlpha
+                    } else {
+                        return AssetImageIO.containsTransparency(decodedImage)
+                    }
                 }
-                let result = RenderedImage(image: image, hasTransparency: hasTransparency)
+                let result = RenderedImage(image: decodedImage, hasTransparency: hasTransparency)
                 cache.entries.setObject(.init(source: source, result: result), forKey: source.id as NSString,
-                                        cost: image.bytesPerRow * image.height)
+                                        cost: decodedImage.bytesPerRow * decodedImage.height)
                 return result
             }
             let created = InFlight(task: task)
@@ -229,10 +246,12 @@ final class ImageLoader: @unchecked Sendable {
         guard await previewSemaphore.acquire() else { return nil }
         defer { previewSemaphore.release() }
         guard !Task.isCancelled else { return nil }
-        let image = mime == "image/svg+xml" ? AssetMedia.svgPreview(url, maxPixels: maxPixels)
-            : AssetImageIO.thumbnail(url, maxPixels: maxPixels)
-        guard let image, !Task.isCancelled else { return nil }
-        let hasTransparency = knownHasAlpha ?? AssetImageIO.containsTransparency(image)
-        return RenderedImage(image: image, hasTransparency: hasTransparency)
+        return autoreleasepool {
+            let image = mime == "image/svg+xml" ? AssetMedia.svgPreview(url, maxPixels: maxPixels)
+                : AssetImageIO.thumbnail(url, maxPixels: maxPixels)
+            guard let image, !Task.isCancelled else { return nil }
+            let hasTransparency = knownHasAlpha ?? AssetImageIO.containsTransparency(image)
+            return RenderedImage(image: image, hasTransparency: hasTransparency)
+        }
     }
 }

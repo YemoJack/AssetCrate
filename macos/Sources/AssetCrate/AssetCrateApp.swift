@@ -32,7 +32,13 @@ struct AssetCrateApp: App {
                 }
                 .task { await workspace.openDefault() }
                 .task(id: workspace.snapshot.map { [$0.indexURL, $0.vaultURL] }) {
-                    if let library = workspace.snapshot { await workspace.monitorManagedOriginals(in: library) }
+                    if let library = workspace.snapshot {
+                        await workspace.monitorManagedOriginals(
+                            indexURL: library.indexURL,
+                            vaultURL: library.vaultURL,
+                            assetsURL: library.assetsURL
+                        )
+                    }
                 }
                 .sheet(isPresented: $showingAgentReview) {
                     if let index = workspace.snapshot?.indexURL { AgentReviewSheet(index: index) }
@@ -277,8 +283,52 @@ final class Workspace: ObservableObject {
     private var request: UUID?
     private var pendingEdits: Task<Void, Never>?
     private var modelThumbnailBackfill: Task<Void, Never>?
+    private var idleMemoryTrimTask: Task<Void, Never>?
+    private var memoryLifecycleMonitor: MemoryLifecycleMonitor?
     @Published private var cancelMediaOperation: (() -> Void)?
     var canCancelMediaOperation: Bool { cancelMediaOperation != nil }
+
+    init() {
+        memoryLifecycleMonitor = MemoryLifecycleMonitor(
+            onMemoryPressure: { [weak self] in
+                Task { @MainActor [weak self] in self?.trimTransientCaches() }
+            },
+            onDidResignActive: { [weak self] in
+                Task { @MainActor [weak self] in self?.scheduleIdleMemoryTrim(delay: .seconds(60)) }
+            },
+            onDidBecomeActive: { [weak self] in
+                Task { @MainActor [weak self] in self?.cancelIdleMemoryTrim() }
+            },
+            onImmediateBackground: { [weak self] in
+                Task { @MainActor [weak self] in self?.trimTransientCaches() }
+            }
+        )
+    }
+
+    func trimTransientCaches() {
+        idleMemoryTrimTask?.cancel()
+        idleMemoryTrimTask = nil
+        loader.evictThumbnails()
+        snapshot?.evictTransientCaches()
+    }
+
+    private func scheduleIdleMemoryTrim(delay: Duration) {
+        idleMemoryTrimTask?.cancel()
+        idleMemoryTrimTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self, !NSApp.isActive else { return }
+            self.trimTransientCaches()
+        }
+    }
+
+    private func cancelIdleMemoryTrim() {
+        idleMemoryTrimTask?.cancel()
+        idleMemoryTrimTask = nil
+    }
 
     func cancelMediaWork() {
         cancelMediaOperation?()
@@ -1158,7 +1208,7 @@ extension Workspace {
         var finished = false
     }
 
-    func monitorManagedOriginals(in library: LibrarySnapshot) async {
+    func monitorManagedOriginals(indexURL: URL, vaultURL: URL, assetsURL: URL) async {
         let clock = ContinuousClock()
         var pending: [String: PendingOriginal] = [:]
         var shouldRefresh = false
@@ -1168,7 +1218,7 @@ extension Workspace {
             case debounceWakeup
         }
 
-        let monitor = VaultDirectoryMonitor(assetsURL: library.assetsURL)
+        let monitor = VaultDirectoryMonitor(assetsURL: assetsURL)
         defer { monitor.stop() }
 
         var signalContinuation: AsyncStream<MonitorSignal>.Continuation!
@@ -1218,7 +1268,7 @@ extension Workspace {
 
         func processScan(targetIDs: Set<String>?) async -> Bool {
             guard !Task.isCancelled,
-                  let current = snapshot, current.indexURL == library.indexURL, current.vaultURL == library.vaultURL else {
+                  let current = snapshot, current.indexURL == indexURL, current.vaultURL == vaultURL else {
                 return false
             }
             if loading { return true }
@@ -1347,7 +1397,7 @@ extension Workspace {
         // Event-driven loop: 0% CPU when idle; wakes immediately on FSEvents or pending debounce timers.
         for await signal in signals {
             guard !Task.isCancelled,
-                  let current = snapshot, current.indexURL == library.indexURL, current.vaultURL == library.vaultURL else {
+                  let current = snapshot, current.indexURL == indexURL, current.vaultURL == vaultURL else {
                 return
             }
             switch signal {
@@ -1381,5 +1431,44 @@ extension Workspace {
     private func publishOriginalStatuses(_ pending: [String: PendingOriginal]) {
         let statuses = pending.compactMapValues(\.status)
         if originalStatuses != statuses { originalStatuses = statuses }
+    }
+}
+
+private final class MemoryLifecycleMonitor {
+    private let pressureSource: DispatchSourceMemoryPressure
+    private var observers: [NSObjectProtocol] = []
+
+    init(
+        onMemoryPressure: @escaping @Sendable () -> Void,
+        onDidResignActive: @escaping @Sendable () -> Void,
+        onDidBecomeActive: @escaping @Sendable () -> Void,
+        onImmediateBackground: @escaping @Sendable () -> Void
+    ) {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler(handler: onMemoryPressure)
+        source.resume()
+        self.pressureSource = source
+
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
+            onDidResignActive()
+        })
+        observers.append(center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            onDidBecomeActive()
+        })
+        observers.append(center.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main) { _ in
+            onImmediateBackground()
+        })
+        observers.append(center.addObserver(forName: NSWindow.didMiniaturizeNotification, object: nil, queue: .main) { _ in
+            onImmediateBackground()
+        })
+    }
+
+    deinit {
+        pressureSource.cancel()
+        let center = NotificationCenter.default
+        for token in observers {
+            center.removeObserver(token)
+        }
     }
 }

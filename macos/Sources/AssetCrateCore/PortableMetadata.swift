@@ -308,7 +308,7 @@ func flushPortableAssets(_ ids: [String], in assets: URL, queue: DatabaseQueue,
         let idx = writeIndices[0]
         outcomes[idx] = performWrite(index: idx, encoder: encoder)
     } else if writeIndices.count > 1 {
-        let workerCount = min(8, writeIndices.count)
+        let workerCount = min(4, writeIndices.count)
         let nextJob = OSAllocatedUnfairLock<Int>(initialState: 0)
         let resultsLock = OSAllocatedUnfairLock<[ItemOutcome?]>(initialState: outcomes)
         DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
@@ -320,8 +320,10 @@ func flushPortableAssets(_ ids: [String], in assets: URL, queue: DatabaseQueue,
                 }
                 guard jobIdx < writeIndices.count else { return }
                 let itemIdx = writeIndices[jobIdx]
-                let outcome = performWrite(index: itemIdx, encoder: encoder)
-                resultsLock.withLock { $0[itemIdx] = outcome }
+                autoreleasepool {
+                    let outcome = performWrite(index: itemIdx, encoder: encoder)
+                    resultsLock.withLock { $0[itemIdx] = outcome }
+                }
             }
         }
         outcomes = resultsLock.withLock { $0 }
@@ -503,7 +505,10 @@ extension LibraryStore {
             }
         }
 
-        let concurrencyLimit = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        let concurrencyLimit = AssetImageIO.recommendedDecodeConcurrency(
+            itemCount: sortedDirectories.count,
+            hasLargeMedia: false
+        )
         let rebuiltEntries: [RebuiltDirectoryOutcome] = try await withThrowingTaskGroup(of: RebuiltDirectoryOutcome.self) { group in
             var collected: [RebuiltDirectoryOutcome] = []
             collected.reserveCapacity(sortedDirectories.count)
@@ -728,7 +733,7 @@ extension LibraryStore {
                     }
                 }
             } else {
-                let workerCount = min(8, sources.count)
+                let workerCount = min(4, sources.count)
                 let nextIdx = OSAllocatedUnfairLock<Int>(initialState: 0)
                 let verifyError = OSAllocatedUnfairLock<Error?>(initialState: nil)
                 let parentTaskCancelled = Task.isCancelled
@@ -741,15 +746,17 @@ extension LibraryStore {
                         }
                         guard idx < sources.count else { return }
                         let (original, state, hash) = sources[idx]
-                        do {
-                            guard try state.matches(original), try sha256(original) == hash, try state.matches(original) else {
-                                verifyError.withLock { if $0 == nil { $0 = ImportError.sourceChanged } }
-                                return
+                        autoreleasepool {
+                            do {
+                                guard try state.matches(original), try sha256(original) == hash, try state.matches(original) else {
+                                    verifyError.withLock { if $0 == nil { $0 = ImportError.sourceChanged } }
+                                    return
+                                }
+                            } catch {
+                                verifyError.withLock { if $0 == nil { $0 = error } }
                             }
-                        } catch {
-                            verifyError.withLock { if $0 == nil { $0 = error } }
-                            return
                         }
+                        if verifyError.withLock({ $0 != nil }) { return }
                     }
                 }
                 if let err = verifyError.withLock({ $0 }) { throw err }

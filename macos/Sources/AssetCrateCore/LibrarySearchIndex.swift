@@ -46,12 +46,28 @@ final class LibraryIndexCache: @unchecked Sendable {
         let foldedModels: [Int: (utf8: [UInt8], multiScalar: Bool)]
     }
 
+    private static let maxCachedCategories = 64
+
     private let lock = OSAllocatedUnfairLock()
     private var _structural: StructuralIndex?
     private var _searchText: SearchTextIndex?
     private var _nameSort: (order: [Int], rank: [Int])?
     private var _smartViewCounts: [String: Int]?
     private var _categoryAssetIDs: [String: Set<String>] = [:]
+
+    func evictTransientCaches() {
+        lock.lock()
+        _searchText = nil
+        _nameSort = nil
+        _categoryAssetIDs.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    var hasTransientCachesLoaded: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _searchText != nil || _nameSort != nil || !_categoryAssetIDs.isEmpty
+    }
 
     func structural(for snapshot: LibrarySnapshot) -> StructuralIndex {
         lock.lock()
@@ -151,6 +167,9 @@ final class LibraryIndexCache: @unchecked Sendable {
         }
 
         lock.lock()
+        if _categoryAssetIDs.count >= Self.maxCachedCategories {
+            _categoryAssetIDs.removeAll(keepingCapacity: false)
+        }
         _categoryAssetIDs[key] = ids
         lock.unlock()
         return ids

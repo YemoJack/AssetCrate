@@ -138,6 +138,63 @@ final class PerformancePhase2Tests: XCTestCase {
         XCTAssertEqual(patched.matching(.all, query: "tag:hero rating:>=4").map(\.id), [opaqueAsset.id])
     }
 
+    func testRecommendedDecodeConcurrencyBoundsLargeMedia() {
+        XCTAssertEqual(AssetImageIO.recommendedDecodeConcurrency(itemCount: 1, hasLargeMedia: false, processorCount: 16), 1)
+        XCTAssertEqual(AssetImageIO.recommendedDecodeConcurrency(itemCount: 32, hasLargeMedia: false, processorCount: 16), 4)
+        XCTAssertEqual(AssetImageIO.recommendedDecodeConcurrency(itemCount: 32, hasLargeMedia: true, processorCount: 16), 2)
+        XCTAssertEqual(AssetImageIO.recommendedDecodeConcurrency(itemCount: 3, hasLargeMedia: false, processorCount: 16), 3)
+        XCTAssertEqual(AssetImageIO.recommendedDecodeConcurrency(itemCount: 32, hasLargeMedia: false, processorCount: 2), 2)
+
+        XCTAssertFalse(AssetImageIO.isHeavyMedia(mime: "image/png", fileSize: 500_000, maxDimension: 1024))
+        XCTAssertTrue(AssetImageIO.isHeavyMedia(mime: "image/png", fileSize: 500_000, maxDimension: 4000))
+        XCTAssertTrue(AssetImageIO.isHeavyMedia(mime: "image/jpeg", fileSize: 5_000_000, maxDimension: 1200))
+        XCTAssertTrue(AssetImageIO.isHeavyMedia(mime: "image/vnd.adobe.photoshop", fileSize: 100_000, maxDimension: 512))
+        XCTAssertTrue(AssetImageIO.isHeavyMedia(mime: "video/mp4", fileSize: 100_000))
+    }
+
+    func testPixelDimensionsHeaderProbe() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("assetcrate-dims-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+        let url = root.appendingPathComponent("sample.png")
+        try makePNG(width: 32, height: 20, alpha: 1.0).write(to: url)
+        let dims = try XCTUnwrap(AssetImageIO.pixelDimensions(url))
+        XCTAssertEqual(dims.width, 32)
+        XCTAssertEqual(dims.height, 20)
+    }
+
+    func testSnapshotEvictTransientCachesPreservesResults() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("assetcrate-evict-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+        let index = try LibraryStore.create(in: root)
+        let aURL = root.appendingPathComponent("beta.png")
+        let bURL = root.appendingPathComponent("alpha.png")
+        try makePNG(width: 16, height: 16, alpha: 1.0).write(to: aURL)
+        try makePNG(width: 16, height: 16, alpha: 0.5).write(to: bURL)
+        _ = try await LibraryStore.importFiles([aURL, bURL], into: index)
+
+        let snapshot = try LibraryStore.open(index)
+        XCTAssertFalse(snapshot.indexCache.hasTransientCachesLoaded)
+
+        let beforeSearch = snapshot.matching(.all, query: "alpha").map(\.id)
+        let beforeSorted = snapshot.sortedByName(snapshot.assets, ascending: true).map(\.name)
+        XCTAssertTrue(snapshot.indexCache.hasTransientCachesLoaded)
+
+        snapshot.evictTransientCaches()
+        XCTAssertFalse(snapshot.indexCache.hasTransientCachesLoaded)
+
+        // Structural lookup remains intact and transient caches rebuild identically on demand.
+        XCTAssertEqual(snapshot.assets.count, 2)
+        XCTAssertEqual(snapshot.matching(.all, query: "alpha").map(\.id), beforeSearch)
+        XCTAssertEqual(snapshot.sortedByName(snapshot.assets, ascending: true).map(\.name), beforeSorted)
+        XCTAssertTrue(snapshot.indexCache.hasTransientCachesLoaded)
+    }
+
     private func makePNG(width: Int, height: Int, alpha: CGFloat) throws -> Data {
         let ctx = try XCTUnwrap(CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,

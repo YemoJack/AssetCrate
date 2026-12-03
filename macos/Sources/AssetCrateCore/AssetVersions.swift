@@ -248,7 +248,7 @@ struct VersionStorage {
             try item.storage.write(item.history)
             try item.storage.prune(keeping: Set(item.history.versions.map(\.objectPath)))
         } else {
-            let workerCount = min(8, work.count)
+            let workerCount = min(4, work.count)
             let nextIdx = OSAllocatedUnfairLock<Int>(initialState: 0)
             let firstError = OSAllocatedUnfairLock<Error?>(initialState: nil)
             DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
@@ -261,13 +261,15 @@ struct VersionStorage {
                     }
                     guard idx < work.count else { return }
                     let item = work[idx]
-                    do {
-                        try item.storage.write(item.history, encoder: encoder)
-                        try item.storage.prune(keeping: Set(item.history.versions.map(\.objectPath)))
-                    } catch {
-                        firstError.withLock { if $0 == nil { $0 = error } }
-                        return
+                    autoreleasepool {
+                        do {
+                            try item.storage.write(item.history, encoder: encoder)
+                            try item.storage.prune(keeping: Set(item.history.versions.map(\.objectPath)))
+                        } catch {
+                            firstError.withLock { if $0 == nil { $0 = error } }
+                        }
                     }
+                    if firstError.withLock({ $0 != nil }) { return }
                 }
             }
             if let error = firstError.withLock({ $0 }) { throw error }

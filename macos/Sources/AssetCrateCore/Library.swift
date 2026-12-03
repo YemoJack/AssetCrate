@@ -306,6 +306,11 @@ public struct LibrarySnapshot: Sendable {
         indexCache.smartViewCounts(for: self)
     }
 
+    /// Releases rebuildable search/sort/category caches while keeping lightweight structural counts intact.
+    public func evictTransientCaches() {
+        indexCache.evictTransientCaches()
+    }
+
     public func sortedByName(_ subset: [LibraryAsset], ascending: Bool) -> [LibraryAsset] {
         guard subset.count > 1 else { return subset }
         let sortData = indexCache.nameSortData(for: self)
@@ -596,10 +601,11 @@ public enum LibraryStore {
 
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    private static func fetchAssetRows(db: Database, sql: String, stringArgs: [String] = []) throws -> [LibraryAsset] {
+    private static func fetchAssetRows(db: Database, sql: String, stringArgs: [String] = [], expectedCount: Int? = nil) throws -> [LibraryAsset] {
         guard let conn = db.sqliteConnection else {
             let cursor = try Row.fetchCursor(db, sql: sql, arguments: StatementArguments(stringArgs))
             var rows: [LibraryAsset] = []
+            if let expectedCount, expectedCount > 0 { rows.reserveCapacity(expectedCount) }
             while let row = try cursor.next() { rows.append(.fromIndexedRow(row)) }
             return rows
         }
@@ -646,7 +652,8 @@ public enum LibraryStore {
         }
 
         var assets: [LibraryAsset] = []
-        assets.reserveCapacity(stringArgs.isEmpty ? 256 : stringArgs.count)
+        let initialCapacity = expectedCount ?? (stringArgs.isEmpty ? 256 : stringArgs.count)
+        if initialCapacity > 0 { assets.reserveCapacity(initialCapacity) }
         while true {
             let step = sqlite3_step(stmt)
             if step == SQLITE_ROW {
@@ -704,10 +711,11 @@ public enum LibraryStore {
         let columns = Set(try db.columns(in: "assets").map(\.name))
         let selectList = assetSelectColumns(columns: columns, hasVersions: tables.contains("asset_versions"))
 
+        let assetCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM assets") ?? 0
         let assets = try fetchAssetRows(db: db, sql: """
             SELECT \(selectList)
             FROM assets ORDER BY imported_at DESC, id DESC
-            """)
+            """, expectedCount: assetCount)
 
         var projects: [LibraryProject] = []
         if tables.contains("projects") {
@@ -728,6 +736,11 @@ public enum LibraryStore {
         var memberships: [LibraryMembership] = []
         var counts: [String: Int] = [:]
         if tables.contains("project_assets") {
+            let memberCount = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM project_assets") ?? 0
+            if memberCount > 0 {
+                memberships.reserveCapacity(memberCount)
+                counts.reserveCapacity(min(assetCount, memberCount))
+            }
             let cursor = try Row.fetchCursor(db, sql: "SELECT project_id, category_id, asset_id FROM project_assets")
             while let row = try cursor.next() {
                 let assetID: String = row[2]

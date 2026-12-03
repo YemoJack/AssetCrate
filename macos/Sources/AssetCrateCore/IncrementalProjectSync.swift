@@ -424,7 +424,7 @@ extension LibraryStore {
                     }
                 }
             } else if deliverIndices.count > 1 {
-                let workerCount = min(8, deliverIndices.count)
+                let workerCount = min(4, deliverIndices.count)
                 let nextJob = OSAllocatedUnfairLock<Int>(initialState: 0)
                 let outcomesLock = OSAllocatedUnfairLock<[Result<DeliveredSyncFile, Error>?]>(initialState: deliveryOutcomes)
                 let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -440,15 +440,17 @@ extension LibraryStore {
                         guard job < deliverIndices.count else { return }
                         let idx = deliverIndices[job]
                         guard case .deliver(let candidate) = dispositions[idx] else { continue }
-                        do {
-                            let delivered = try context.deliver(candidate, stagingPool: stagingPool)
-                            outcomesLock.withLock { $0[idx] = .success(delivered) }
-                        } catch is CancellationError {
-                            cancelledFlag.withLock { $0 = true }
-                            return
-                        } catch {
-                            outcomesLock.withLock { $0[idx] = .failure(error) }
+                        autoreleasepool {
+                            do {
+                                let delivered = try context.deliver(candidate, stagingPool: stagingPool)
+                                outcomesLock.withLock { $0[idx] = .success(delivered) }
+                            } catch is CancellationError {
+                                cancelledFlag.withLock { $0 = true }
+                            } catch {
+                                outcomesLock.withLock { $0[idx] = .failure(error) }
+                            }
                         }
+                        if cancelledFlag.withLock({ $0 }) { return }
                     }
                 }
                 if cancelledFlag.withLock({ $0 }) || Task.isCancelled { throw CancellationError() }
@@ -560,7 +562,7 @@ extension LibraryStore {
                     }
                 } else {
                     var checkResults: [Result<ProjectSyncResult.Resource, Error>?] = Array(repeating: nil, count: verified.count)
-                    let workerCount = min(8, verified.count)
+                    let workerCount = min(4, verified.count)
                     let nextJob = OSAllocatedUnfairLock<Int>(initialState: 0)
                     let resultsLock = OSAllocatedUnfairLock<[Result<ProjectSyncResult.Resource, Error>?]>(initialState: checkResults)
                     let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -575,18 +577,20 @@ extension LibraryStore {
                             }
                             guard idx < verified.count else { return }
                             let delivery = verified[idx]
-                            do {
-                                guard try delivery.source.state.revalidateSource(delivery.source.url, hash: delivery.source.hash) != nil,
-                                      try context.targetURL(for: delivery.resource.path, createParent: false).path == delivery.url.path,
-                                      try delivery.state.revalidateSource(delivery.url, hash: delivery.resource.sha256) != nil
-                                else { throw ProjectSyncError.changed }
-                                resultsLock.withLock { $0[idx] = .success(delivery.resource) }
-                            } catch is CancellationError {
-                                cancelledFlag.withLock { $0 = true }
-                                return
-                            } catch {
-                                resultsLock.withLock { $0[idx] = .failure(error) }
+                            autoreleasepool {
+                                do {
+                                    guard try delivery.source.state.revalidateSource(delivery.source.url, hash: delivery.source.hash) != nil,
+                                          try context.targetURL(for: delivery.resource.path, createParent: false).path == delivery.url.path,
+                                          try delivery.state.revalidateSource(delivery.url, hash: delivery.resource.sha256) != nil
+                                    else { throw ProjectSyncError.changed }
+                                    resultsLock.withLock { $0[idx] = .success(delivery.resource) }
+                                } catch is CancellationError {
+                                    cancelledFlag.withLock { $0 = true }
+                                } catch {
+                                    resultsLock.withLock { $0[idx] = .failure(error) }
+                                }
                             }
+                            if cancelledFlag.withLock({ $0 }) { return }
                         }
                     }
                     if cancelledFlag.withLock({ $0 }) || Task.isCancelled { throw CancellationError() }
@@ -1157,7 +1161,7 @@ private extension ProjectSyncContext {
                 }
             }
         } else {
-            let workerCount = min(8, candidates.count)
+            let workerCount = min(4, candidates.count)
             let nextIdx = OSAllocatedUnfairLock<Int>(initialState: 0)
             let prepResults = OSAllocatedUnfairLock<[AssetPlanPrep?]>(initialState: Array(repeating: nil, count: candidates.count))
             let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -1172,21 +1176,23 @@ private extension ProjectSyncContext {
                     }
                     guard idx < candidates.count else { return }
                     let asset = candidates[idx]
-                    do {
-                        let source = try confirmedSyncSource(asset, in: library)
-                        let variants = SyncImageTransformer.planVariants(for: asset, sourceURL: source.url, transform: transform)
-                        let prep = AssetPlanPrep(asset: asset, source: source, sourceError: nil, variants: variants)
-                        prepResults.withLock { $0[idx] = prep }
-                    } catch is CancellationError {
-                        cancelledFlag.withLock { $0 = true }
-                        return
-                    } catch {
-                        let prep = AssetPlanPrep(asset: asset, source: nil, sourceError: error, variants: [
-                            .init(variantKey: "", filenameSuffix: "", factor: 1.0, mode: .original,
-                                  outputExtension: nil, outputMimeType: asset.mimeType, passthroughReason: nil)
-                        ])
-                        prepResults.withLock { $0[idx] = prep }
+                    autoreleasepool {
+                        do {
+                            let source = try confirmedSyncSource(asset, in: library)
+                            let variants = SyncImageTransformer.planVariants(for: asset, sourceURL: source.url, transform: transform)
+                            let prep = AssetPlanPrep(asset: asset, source: source, sourceError: nil, variants: variants)
+                            prepResults.withLock { $0[idx] = prep }
+                        } catch is CancellationError {
+                            cancelledFlag.withLock { $0 = true }
+                        } catch {
+                            let prep = AssetPlanPrep(asset: asset, source: nil, sourceError: error, variants: [
+                                .init(variantKey: "", filenameSuffix: "", factor: 1.0, mode: .original,
+                                      outputExtension: nil, outputMimeType: asset.mimeType, passthroughReason: nil)
+                            ])
+                            prepResults.withLock { $0[idx] = prep }
+                        }
                     }
+                    if cancelledFlag.withLock({ $0 }) { return }
                 }
             }
             if cancelledFlag.withLock({ $0 }) || Task.isCancelled { throw CancellationError() }
@@ -1524,14 +1530,18 @@ private extension ProjectSyncContext {
                 output.append(contentsOf: try evaluateAssetJob(job))
             }
         } else {
-            let cores = max(2, ProcessInfo.processInfo.activeProcessorCount)
             let isHeavyHardwareCodec = transform.imageFormat == .avif || transform.imageFormat == .heic
-            let workerCount: Int
-            if keepPayload && isHeavyHardwareCodec {
-                workerCount = min(assetJobs.count, min(3, max(2, cores / 3)))
-            } else {
-                workerCount = min(assetJobs.count, min(8, cores))
+            let hasHeavyTransform = assetJobs.contains { job in
+                guard job.variants.contains(where: { $0.variant.mode == .transformed }) else { return false }
+                if isHeavyHardwareCodec { return true }
+                let asset = job.prep.asset
+                return AssetImageIO.isHeavyMedia(mime: asset.mimeType, fileSize: asset.size,
+                                                 maxDimension: max(asset.width, asset.height))
             }
+            let workerCount = AssetImageIO.recommendedDecodeConcurrency(
+                itemCount: assetJobs.count,
+                hasLargeMedia: keepPayload && hasHeavyTransform
+            )
             let nextIdx = OSAllocatedUnfairLock<Int>(initialState: 0)
             let assetResults = OSAllocatedUnfairLock<[[SyncCandidate]?]>(initialState: Array(repeating: nil, count: assetJobs.count))
             let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -1545,15 +1555,17 @@ private extension ProjectSyncContext {
                         let cur = i; i += 1; return cur
                     }
                     guard idx < assetJobs.count else { return }
-                    do {
-                        let evaluated = try evaluateAssetJob(assetJobs[idx])
-                        assetResults.withLock { $0[idx] = evaluated }
-                    } catch is CancellationError {
-                        cancelledFlag.withLock { $0 = true }
-                        return
-                    } catch {
-                        // evaluateAssetJob catches all per-variant non-cancellation errors internally.
+                    autoreleasepool {
+                        do {
+                            let evaluated = try evaluateAssetJob(assetJobs[idx])
+                            assetResults.withLock { $0[idx] = evaluated }
+                        } catch is CancellationError {
+                            cancelledFlag.withLock { $0 = true }
+                        } catch {
+                            // evaluateAssetJob catches all per-variant non-cancellation errors internally.
+                        }
                     }
+                    if cancelledFlag.withLock({ $0 }) { return }
                 }
             }
             if cancelledFlag.withLock({ $0 }) || Task.isCancelled { throw CancellationError() }

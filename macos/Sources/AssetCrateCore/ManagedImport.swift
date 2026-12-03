@@ -109,7 +109,6 @@ extension LibraryStore {
         guard !candidates.isEmpty else { return result }
 
         let chunkSize = mode == .copy ? 64 : 16
-        let concurrencyLimit = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
         var offset = 0
         while offset < candidates.count {
             if Task.isCancelled {
@@ -119,6 +118,20 @@ extension LibraryStore {
             let end = min(offset + chunkSize, candidates.count)
             let chunk = Array(candidates[offset..<end])
             offset = end
+
+            let hasLargeMedia = chunk.contains { item in
+                if AssetImageIO.isHeavyMedia(mime: item.mime, fileSize: item.state.size) { return true }
+                if AssetMedia.canCopyPNG(mimeType: item.mime),
+                   let dims = AssetImageIO.pixelDimensions(item.source),
+                   max(dims.width, dims.height) > 3_000 {
+                    return true
+                }
+                return false
+            }
+            let concurrencyLimit = AssetImageIO.recommendedDecodeConcurrency(
+                itemCount: chunk.count,
+                hasLargeMedia: hasLargeMedia
+            )
 
             // Stage 1: Prepare media (SHA-256 + ImageIO/AVFoundation/PNGGeneration) outside write lease.
             let preparedItems: [PreparedItem]
@@ -755,7 +768,7 @@ struct ManagedImporter {
         }
 
         var stageOutcomes: [StageOutcome?] = Array(repeating: nil, count: workList.count)
-        let workerCount = min(8, workList.count)
+        let workerCount = min(4, workList.count)
         let nextJob = OSAllocatedUnfairLock<Int>(initialState: 0)
         let resultsLock = OSAllocatedUnfairLock<[StageOutcome?]>(initialState: stageOutcomes)
         DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
@@ -765,22 +778,24 @@ struct ManagedImporter {
                 }
                 guard jobIdx < workList.count else { return }
                 let work = workList[jobIdx]
-                do {
-                    try FileManager.default.createDirectory(at: work.directory, withIntermediateDirectories: false)
-                    _ = try cloneOrCopyWithHashCheck(work.source, to: work.destination, expectedHash: work.prepared.hash, ensureWritable: true)
-                    guard let copied = try statIfPresent(work.destination), isType(copied, S_IFREG),
-                          copied.st_size == work.state.size,
-                          try work.state.revalidateSource(work.source, hash: work.prepared.hash) != nil else {
-                        throw ImportError.sourceChanged
+                autoreleasepool {
+                    do {
+                        try FileManager.default.createDirectory(at: work.directory, withIntermediateDirectories: false)
+                        _ = try cloneOrCopyWithHashCheck(work.source, to: work.destination, expectedHash: work.prepared.hash, ensureWritable: true)
+                        guard let copied = try statIfPresent(work.destination), isType(copied, S_IFREG),
+                              copied.st_size == work.state.size,
+                              try work.state.revalidateSource(work.source, hash: work.prepared.hash) != nil else {
+                            throw ImportError.sourceChanged
+                        }
+                        let copiedState = FileState(copied)
+                        let thumbnailPath = try AssetMedia.writeThumbnail(work.prepared.media, to: work.thumbnail)
+                        let version = AssetVersion(number: 1, original: work.destination, prepared: work.prepared, source: .imported)
+                        try VersionStorage(original: work.destination).save(version, from: work.destination, state: copiedState)
+                        let staged = StagedResult(work: work, copiedState: copiedState, thumbnailPath: thumbnailPath, version: version)
+                        resultsLock.withLock { $0[jobIdx] = .ready(staged) }
+                    } catch {
+                        resultsLock.withLock { $0[jobIdx] = .failed(work, error) }
                     }
-                    let copiedState = FileState(copied)
-                    let thumbnailPath = try AssetMedia.writeThumbnail(work.prepared.media, to: work.thumbnail)
-                    let version = AssetVersion(number: 1, original: work.destination, prepared: work.prepared, source: .imported)
-                    try VersionStorage(original: work.destination).save(version, from: work.destination, state: copiedState)
-                    let staged = StagedResult(work: work, copiedState: copiedState, thumbnailPath: thumbnailPath, version: version)
-                    resultsLock.withLock { $0[jobIdx] = .ready(staged) }
-                } catch {
-                    resultsLock.withLock { $0[jobIdx] = .failed(work, error) }
                 }
             }
         }

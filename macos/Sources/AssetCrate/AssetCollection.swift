@@ -88,12 +88,12 @@ struct AssetCollection: NSViewRepresentable {
         let layout = AssetGridLayout()
         lazy var dataSource = NSCollectionViewDiffableDataSource<Int, String>(collectionView: collection) {
             [weak self] collection, path, id in
-            guard let self, let asset = self.assetsByID[id] else { return nil }
+            guard let self, let asset = self.resolvedAsset(withID: id) else { return nil }
             let item = collection.makeItem(withIdentifier: Self.identifier, for: path) as! AssetItem
             item.configure(asset, mode: self.input.mode, snapshot: self.input.snapshot, loader: self.input.loader)
             return item
         }
-        private var assetsByID: [String: LibraryAsset] = [:]
+        private var transitioningSnapshots: [LibrarySnapshot] = []
         private var cachedAspectRatios: [CGFloat] = []
         private var pendingSnapshots = 0
         private var applyingSelection = false
@@ -101,6 +101,14 @@ struct AssetCollection: NSViewRepresentable {
 
         init(_ input: AssetCollection) {
             self.input = input
+        }
+
+        private func resolvedAsset(withID id: String) -> LibraryAsset? {
+            if let current = input.snapshot.asset(withID: id) { return current }
+            for historical in transitioningSnapshots.reversed() {
+                if let found = historical.asset(withID: id) { return found }
+            }
+            return nil
         }
 
         func update(_ next: AssetCollection, scroll: NSScrollView) {
@@ -123,16 +131,11 @@ struct AssetCollection: NSViewRepresentable {
             if positionChanged { layout.finishTransition() }
             if positionChanged && !editedInPlace { scroll.contentView.scroll(to: .zero) }
             input = next
-            if assetsChanged {
-                let updated = Dictionary(uniqueKeysWithValues: next.assets.map { ($0.id, $0) })
-                if positionChanged || pendingSnapshots > 0 {
-                    assetsByID.merge(updated, uniquingKeysWith: { _, newer in newer })
-                } else {
-                    assetsByID = updated
-                }
-            }
             if positionChanged {
                 loaded = true
+                if !firstLoad && previous.snapshot.revision != next.snapshot.revision {
+                    transitioningSnapshots.append(previous.snapshot)
+                }
                 var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
                 snapshot.appendSections([0])
                 snapshot.appendItems(next.assets.map(\.id))
@@ -142,7 +145,7 @@ struct AssetCollection: NSViewRepresentable {
                     guard let self else { return }
                     self.pendingSnapshots -= 1
                     if self.pendingSnapshots == 0 {
-                        self.assetsByID = Dictionary(uniqueKeysWithValues: self.input.assets.map { ($0.id, $0) })
+                        self.transitioningSnapshots.removeAll(keepingCapacity: false)
                         self.refreshVisibleItems()
                         self.syncSelection()
                     }
@@ -171,7 +174,7 @@ struct AssetCollection: NSViewRepresentable {
         }
 
         func asset(at path: IndexPath) -> LibraryAsset? {
-            dataSource.itemIdentifier(for: path).flatMap { assetsByID[$0] }
+            dataSource.itemIdentifier(for: path).flatMap { resolvedAsset(withID: $0) }
         }
 
         func fileMenu(at path: IndexPath) -> NSMenu? {
@@ -230,6 +233,7 @@ struct AssetCollection: NSViewRepresentable {
         func collectionView(_ collectionView: NSCollectionView, didEndDisplaying item: NSCollectionViewItem,
                             forRepresentedObjectAt indexPath: IndexPath) {
             collection.clearHover(of: item)
+            (item as? AssetItem)?.cancelPendingLoad()
         }
 
         func collectionView(_ collectionView: NSCollectionView, canDragItemsAt indexPaths: Set<IndexPath>,
@@ -537,11 +541,20 @@ private final class AssetItem: NSCollectionViewItem {
     override func prepareForReuse() {
         super.prepareForReuse()
         loading?.cancel()
+        loading = nil
         imageSource = nil
         configuration = nil
         picture.image = nil
         stage.checkered = false
         setHovered(false)
+    }
+
+    func cancelPendingLoad() {
+        guard loading != nil else { return }
+        loading?.cancel()
+        loading = nil
+        imageSource = nil
+        configuration = nil
     }
 
     func setHovered(_ hovered: Bool) {
@@ -594,6 +607,7 @@ private final class AssetItem: NSCollectionViewItem {
         guard source != imageSource else { return }
         imageSource = source
         loading?.cancel()
+        loading = nil
         if let image = loader.cachedThumbnail(for: source.thumbnail) {
             showThumbnail(image)
             return
@@ -607,6 +621,7 @@ private final class AssetItem: NSCollectionViewItem {
         loading = Task { [weak self] in
             let image = await loader.thumbnail(for: asset, in: snapshot)
             guard !Task.isCancelled, let self, self.imageSource == source else { return }
+            self.loading = nil
             if let image {
                 self.showThumbnail(image)
             } else {
