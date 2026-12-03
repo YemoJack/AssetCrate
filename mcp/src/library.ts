@@ -1,10 +1,10 @@
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, normalize, relative, sep } from 'node:path';
-import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import type { PageInput, SearchInput } from './queries.js';
-import { matchesSearchClauses, parseSearchQuery } from './searchQuery.js';
+import { matchesSearchClauses, parseSearchQuery, type SearchClause } from './searchQuery.js';
 
 const indexName = 'dev-asset-vault.sqlite';
 const profileNames = ['AssetCrate', 'dev-asset-vault', 'Electron'];
@@ -17,6 +17,11 @@ const assetOrder = {
   'name-desc': 'name COLLATE NOCASE DESC',
 };
 
+const safeFtsTermPattern = /^[a-z0-9_.\-\u4e00-\u9fff]{3,}$/;
+const safeAsciiTermPattern = /^[a-z0-9_.-]+$/;
+const safeAsciiTagPattern = /^[a-z0-9 _.-]+$/;
+const safeFormatPattern = /^[a-z0-9]+$/;
+
 function assetMediaKind(mimeType: string) {
   const value = mimeType.toLowerCase();
   if (value === 'application/pdf') return 'document';
@@ -24,6 +29,47 @@ function assetMediaKind(mimeType: string) {
     if (value.startsWith(kind + '/')) return kind;
   }
   return 'image';
+}
+
+function sqlMediaKindCondition(kind: string): string | null {
+  switch (kind) {
+    case 'document':
+      return "LOWER(a.mime_type) = 'application/pdf'";
+    case 'audio':
+      return "LOWER(a.mime_type) LIKE 'audio/%'";
+    case 'model':
+      return "LOWER(a.mime_type) LIKE 'model/%'";
+    case 'video':
+      return "LOWER(a.mime_type) LIKE 'video/%'";
+    case 'font':
+      return "LOWER(a.mime_type) LIKE 'font/%'";
+    case 'image':
+      return "(LOWER(a.mime_type) <> 'application/pdf' AND LOWER(a.mime_type) NOT LIKE 'audio/%' AND LOWER(a.mime_type) NOT LIKE 'model/%' AND LOWER(a.mime_type) NOT LIKE 'video/%' AND LOWER(a.mime_type) NOT LIKE 'font/%')";
+    default:
+      return null;
+  }
+}
+
+function sqlFormatCondition(canonicalExt: string, includeTiffAiffAliases: boolean): { sql: string; params: string[] } | null {
+  if (!safeFormatPattern.test(canonicalExt)) return null;
+  let suffixes: string[];
+  if (canonicalExt === 'jpg') {
+    suffixes = ['.jpg', '.jpeg'];
+  } else if (includeTiffAiffAliases && canonicalExt === 'tiff') {
+    suffixes = ['.tiff', '.tif'];
+  } else if (includeTiffAiffAliases && canonicalExt === 'aiff') {
+    suffixes = ['.aiff', '.aif'];
+  } else {
+    suffixes = ['.' + canonicalExt];
+  }
+  const parts = suffixes.map(suf => {
+    const n = suf.length;
+    return `(LENGTH(a.name) > ${n} AND LOWER(SUBSTR(a.name, -${n})) = ? AND SUBSTR(a.name, LENGTH(a.name) - ${n}, 1) <> '/')`;
+  });
+  return {
+    sql: parts.length === 1 ? parts[0] : `(${parts.join(' OR ')})`,
+    params: suffixes,
+  };
 }
 
 type AssetRow = {
@@ -52,6 +98,7 @@ type AssetRow = {
 };
 
 type Membership = { projectId: string; categoryId: string | null };
+type DirValidationCache = { vaultAssetsOK?: boolean; thumbnailsOK?: boolean };
 
 export function discoverIndex(supportDirectory = join(homedir(), 'Library', 'Application Support')) {
   for (const profile of profileNames) {
@@ -74,6 +121,18 @@ function within(directory: string, filename: string) {
   return name !== '' && name !== '..' && !name.startsWith(`..${sep}`) && !isAbsolute(name);
 }
 
+function isCanonicalDir(path: string): boolean {
+  try {
+    return realpathSync(path) === path;
+  } catch {
+    return false;
+  }
+}
+
+function isSafeSegment(segment: string): boolean {
+  return segment.length > 0 && segment !== '.' && segment !== '..' && !segment.includes('/') && !segment.includes('\0');
+}
+
 function fileInfo(filename: string) {
   if (!isAbsolute(filename) || filename.includes('\0')) return null;
   try {
@@ -87,7 +146,18 @@ function fileInfo(filename: string) {
   }
 }
 
+function lstatIsDir(path: string): boolean {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  return Boolean(st && st.isDirectory());
+}
+
+function lstatIsRegFile(path: string): boolean {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  return Boolean(st && st.isFile());
+}
+
 function tags(value: string) {
+  if (!value || value === '[]') return [];
   try {
     const parsed: unknown = JSON.parse(value);
     if (Array.isArray(parsed)) {
@@ -99,8 +169,10 @@ function tags(value: string) {
   return [];
 }
 
+const nonAsciiPattern = /[^\x00-\x7f]/;
+
 function folded(value: string) {
-  return value.normalize('NFC').toLowerCase();
+  return nonAsciiPattern.test(value) ? value.normalize('NFC').toLowerCase() : value.toLowerCase();
 }
 
 function imageGeneration(json: string | null) {
@@ -149,25 +221,57 @@ function vaultLocation(db: DatabaseSync, profile: string, tables: Set<string>) {
   return { root, assets: join(root, 'assets') };
 }
 
+type TextMatcherFn = (name: SQLOutputValue, notes: SQLOutputValue, rawTags: SQLOutputValue, generation: SQLOutputValue) => number;
+
 class LibraryReader {
   private readonly tables: Set<string>;
   private readonly columns: Set<string>;
   private readonly profile: string;
-  private readonly vault: ReturnType<typeof vaultLocation>;
+  private readonly thumbnailsDir: string;
+  private readonly thumbnailsCanonical: boolean;
+  private vault: ReturnType<typeof vaultLocation>;
+  private vaultAssetsCanonical: boolean;
+  private readonly assetSelectColumns: string;
+  private readonly getAssetStmt: StatementSync;
+  private readonly countAssetsStmt: StatementSync;
+  private readonly membershipsSingleStmt: StatementSync | null;
+  private readonly hasProjectsCreatedAt: boolean;
+  private activeTextMatcher: TextMatcherFn | null = null;
 
   constructor(private readonly db: DatabaseSync, private readonly index: string) {
     this.profile = dirname(index);
+    this.thumbnailsDir = join(this.profile, 'thumbnails');
+    this.thumbnailsCanonical = isCanonicalDir(this.thumbnailsDir);
     this.tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(row => String(row.name)));
     if (!this.tables.has('assets')) throw new Error('The selected file is not an AssetCrate index.');
     this.columns = new Set(db.prepare('PRAGMA table_info(assets)').all().map(row => String(row.name)));
     this.vault = vaultLocation(db, this.profile, this.tables);
+    this.vaultAssetsCanonical = isCanonicalDir(this.vault.assets);
+    this.assetSelectColumns = this.buildAssetColumns();
+    this.getAssetStmt = db.prepare(`SELECT ${this.assetSelectColumns} FROM assets a WHERE a.id = ?`);
+    this.countAssetsStmt = db.prepare('SELECT COUNT(*) AS count FROM assets');
+    this.membershipsSingleStmt = this.tables.has('project_assets')
+      ? db.prepare('SELECT project_id AS projectId, category_id AS categoryId FROM project_assets WHERE asset_id = ? ORDER BY project_id')
+      : null;
+    this.hasProjectsCreatedAt = this.tables.has('projects')
+      ? db.prepare('PRAGMA table_info(projects)').all().some(row => row.name === 'created_at')
+      : false;
+
+    db.function('asset_text_matches', { deterministic: false }, (name, notes, rawTags, generation) => (
+      this.activeTextMatcher ? this.activeTextMatcher(name, notes, rawTags, generation) : 1
+    ));
+  }
+
+  refreshVault() {
+    this.vault = vaultLocation(this.db, this.profile, this.tables);
+    this.vaultAssetsCanonical = isCanonicalDir(this.vault.assets);
   }
 
   private field(name: string, fallback: string) {
     return this.columns.has(name) ? `a.${name}` : fallback;
   }
 
-  private assetColumns() {
+  private buildAssetColumns() {
     const versionCountExpr = this.tables.has('asset_versions')
       ? '(SELECT COUNT(*) FROM asset_versions av WHERE av.asset_id = a.id)'
       : '0';
@@ -183,25 +287,96 @@ class LibraryReader {
       ${versionCountExpr} AS version_count`;
   }
 
-  private asset(row: Record<string, SQLOutputValue>) {
-    const asset = row as AssetRow;
-    const managed = asset.storage_mode === 'managed';
-    const original = fileInfo(asset.file_path);
-    let filePath: string | null = null;
-    if (original && (managed
-      ? dirname(asset.file_path) === join(this.vault.assets, asset.id)
-        && dirname(dirname(asset.file_path)) === this.vault.assets && original.resolved === asset.file_path
-      : !asset.file_identity || original.identity === asset.file_identity)) {
-      filePath = original.resolved;
+  private resolveManagedOriginalFast(id: string, filePath: string, dirCache: DirValidationCache): string | null {
+    if (!isSafeSegment(id) || !filePath.startsWith('/') || filePath.includes('\0')) return null;
+    const assetsRoot = this.vault.assets;
+    const assetDir = `${assetsRoot}/${id}`;
+    if (!filePath.startsWith(`${assetDir}/`)) return null;
+    const filename = filePath.slice(assetDir.length + 1);
+    if (!isSafeSegment(filename)) return null;
+
+    if (this.vaultAssetsCanonical) {
+      if (dirCache.vaultAssetsOK === undefined) {
+        dirCache.vaultAssetsOK = lstatIsDir(assetsRoot);
+      }
+      if (!dirCache.vaultAssetsOK) return null;
+      if (!lstatIsDir(assetDir)) return null;
+      return lstatIsRegFile(filePath) ? filePath : null;
     }
 
-    const thumbnails = join(this.profile, 'thumbnails');
-    const thumbnail = within(thumbnails, asset.thumbnail_path) ? fileInfo(asset.thumbnail_path) : null;
-    const previewPath = thumbnail && within(thumbnails, thumbnail.resolved) ? thumbnail.resolved : null;
-    const memberships = this.tables.has('project_assets')
-      ? this.db.prepare(`SELECT project_id AS projectId, category_id AS categoryId FROM project_assets
-          WHERE asset_id = ? ORDER BY project_id`).all(asset.id).map(row => ({ ...row }) as Membership)
-      : [];
+    const original = fileInfo(filePath);
+    if (original && dirname(filePath) === assetDir && dirname(assetDir) === assetsRoot && original.resolved === filePath) {
+      return original.resolved;
+    }
+    return null;
+  }
+
+  private resolveThumbnailFast(thumbPath: string, dirCache: DirValidationCache): string | null {
+    if (!thumbPath || !thumbPath.startsWith('/') || thumbPath.includes('\0')) return null;
+    const thumbsRoot = this.thumbnailsDir;
+    if (this.thumbnailsCanonical && thumbPath.startsWith(`${thumbsRoot}/`)) {
+      const child = thumbPath.slice(thumbsRoot.length + 1);
+      if (isSafeSegment(child)) {
+        if (dirCache.thumbnailsOK === undefined) {
+          dirCache.thumbnailsOK = lstatIsDir(thumbsRoot);
+        }
+        if (!dirCache.thumbnailsOK) return null;
+        return lstatIsRegFile(thumbPath) ? thumbPath : null;
+      }
+    }
+    const thumbnail = within(thumbsRoot, thumbPath) ? fileInfo(thumbPath) : null;
+    return thumbnail && within(thumbsRoot, thumbnail.resolved) ? thumbnail.resolved : null;
+  }
+
+  private batchMemberships(assetIds: string[]): Map<string, Membership[]> {
+    const map = new Map<string, Membership[]>();
+    if (!this.tables.has('project_assets') || assetIds.length === 0) return map;
+    const chunkSize = 500;
+    for (let offset = 0; offset < assetIds.length; offset += chunkSize) {
+      const slice = assetIds.slice(offset, offset + chunkSize);
+      const placeholders = slice.map(() => '?').join(', ');
+      const rows = this.db.prepare(
+        `SELECT asset_id, project_id AS projectId, category_id AS categoryId
+         FROM project_assets WHERE asset_id IN (${placeholders}) ORDER BY asset_id, project_id`,
+      ).all(...slice);
+      for (const row of rows) {
+        const aid = String(row.asset_id);
+        let list = map.get(aid);
+        if (!list) {
+          list = [];
+          map.set(aid, list);
+        }
+        list.push({
+          projectId: String(row.projectId),
+          categoryId: row.categoryId == null ? null : String(row.categoryId),
+        });
+      }
+    }
+    return map;
+  }
+
+  private asset(row: Record<string, SQLOutputValue>, preloadedMemberships?: Membership[], dirCache: DirValidationCache = {}) {
+    const asset = row as AssetRow;
+    const managed = asset.storage_mode === 'managed';
+    let filePath: string | null = null;
+    if (managed) {
+      filePath = this.resolveManagedOriginalFast(asset.id, asset.file_path, dirCache);
+    } else {
+      const original = fileInfo(asset.file_path);
+      if (original && (!asset.file_identity || original.identity === asset.file_identity)) {
+        filePath = original.resolved;
+      }
+    }
+
+    const previewPath = this.resolveThumbnailFast(asset.thumbnail_path, dirCache);
+    const memberships = preloadedMemberships !== undefined
+      ? preloadedMemberships
+      : (this.membershipsSingleStmt
+        ? this.membershipsSingleStmt.all(asset.id).map(r => ({
+          projectId: String(r.projectId),
+          categoryId: r.categoryId == null ? null : String(r.categoryId),
+        }))
+        : []);
     const currentVersion = typeof asset.current_version === 'number' ? asset.current_version : null;
     const rawVersionCount = Number(asset.version_count ?? 0);
     const versionCount = rawVersionCount > 0 ? rawVersionCount : (currentVersion !== null ? 1 : 0);
@@ -238,32 +413,57 @@ class LibraryReader {
   }
 
   search(filters: SearchInput) {
-    const clauses = ['a.rating >= ?'];
-    const parameters: SQLInputValue[] = [filters.minRating];
+    const clauses: string[] = [];
+    const parameters: SQLInputValue[] = [];
     let prefix = '';
+    const cteParams: SQLInputValue[] = [];
+
+    if (filters.minRating > 0) {
+      clauses.push('a.rating >= ?');
+      parameters.push(filters.minRating);
+    }
+
+    let fromClause = 'FROM assets a';
     if (filters.projectId || filters.categoryId) {
       if (!this.tables.has('project_assets') || (filters.categoryId && !this.tables.has('project_categories'))) {
         return { assets: [], total: 0, limit: filters.limit, offset: filters.offset };
       }
-      const scope: string[] = ['p.asset_id = a.id'];
       if (filters.projectId) {
-        scope.push('p.project_id = ?');
+        // (project_id, asset_id) is PRIMARY KEY on project_assets, so JOIN produces at most 1 row per asset
+        // and drives execution from the project_assets B-tree index in O(project_size).
+        fromClause = 'FROM project_assets p JOIN assets a ON a.id = p.asset_id';
+        clauses.push('p.project_id = ?');
         parameters.push(filters.projectId);
+        if (filters.categoryId && filters.includeSubcategories) {
+          prefix = `WITH RECURSIVE descendants(id, project_id) AS (
+            SELECT id, project_id FROM project_categories WHERE id = ?
+            UNION
+            SELECT child.id, child.project_id FROM project_categories child
+            JOIN descendants parent ON child.parent_id = parent.id AND child.project_id = parent.project_id
+          )`;
+          cteParams.push(filters.categoryId);
+          clauses.push('EXISTS (SELECT 1 FROM descendants d WHERE d.id = p.category_id AND d.project_id = p.project_id)');
+        } else if (filters.categoryId) {
+          clauses.push('p.category_id = ?');
+          parameters.push(filters.categoryId);
+        }
+      } else {
+        const scope: string[] = ['p.asset_id = a.id'];
+        if (filters.categoryId && filters.includeSubcategories) {
+          prefix = `WITH RECURSIVE descendants(id, project_id) AS (
+            SELECT id, project_id FROM project_categories WHERE id = ?
+            UNION
+            SELECT child.id, child.project_id FROM project_categories child
+            JOIN descendants parent ON child.parent_id = parent.id AND child.project_id = parent.project_id
+          )`;
+          cteParams.push(filters.categoryId);
+          scope.push('EXISTS (SELECT 1 FROM descendants d WHERE d.id = p.category_id AND d.project_id = p.project_id)');
+        } else if (filters.categoryId) {
+          scope.push('p.category_id = ?');
+          parameters.push(filters.categoryId);
+        }
+        clauses.push(`EXISTS (SELECT 1 FROM project_assets p WHERE ${scope.join(' AND ')})`);
       }
-      if (filters.categoryId && filters.includeSubcategories) {
-        prefix = `WITH RECURSIVE descendants(id, project_id) AS (
-          SELECT id, project_id FROM project_categories WHERE id = ?
-          UNION
-          SELECT child.id, child.project_id FROM project_categories child
-          JOIN descendants parent ON child.parent_id = parent.id AND child.project_id = parent.project_id
-        )`;
-        parameters.unshift(filters.categoryId);
-        scope.push('EXISTS (SELECT 1 FROM descendants d WHERE d.id = p.category_id AND d.project_id = p.project_id)');
-      } else if (filters.categoryId) {
-        scope.push('p.category_id = ?');
-        parameters.push(filters.categoryId);
-      }
-      clauses.push(`EXISTS (SELECT 1 FROM project_assets p WHERE ${scope.join(' AND ')})`);
     }
 
     for (const [column, value] of [
@@ -275,64 +475,246 @@ class LibraryReader {
       clauses.push(`${column} = ?`);
       parameters.push(typeof value === 'boolean' ? Number(value) : value);
     }
+
     if (filters.mediaKind) {
-      this.db.function('asset_media_kind', { deterministic: true }, mime => assetMediaKind(String(mime)));
-      clauses.push('asset_media_kind(a.mime_type) = ?');
-      parameters.push(filters.mediaKind);
+      const cond = sqlMediaKindCondition(filters.mediaKind);
+      if (cond) {
+        clauses.push(cond);
+      } else {
+        return { assets: [], total: 0, limit: filters.limit, offset: filters.offset };
+      }
     }
-    if (filters.query || filters.tags?.length) {
-      const parsedClauses = parseSearchQuery(filters.query ?? '');
-      const requiredTags = (filters.tags ?? []).map(folded);
-      const versionExpr = this.tables.has('asset_versions')
-        ? '(SELECT COUNT(*) FROM asset_versions av WHERE av.asset_id = a.id)'
-        : '0';
-      const assignedExpr = this.tables.has('project_assets')
-        ? 'EXISTS (SELECT 1 FROM project_assets pa WHERE pa.asset_id = a.id)'
-        : '0';
-      this.db.function('asset_matches', { deterministic: true },
-        (name, notes, rawTags, generation, mimeType, width, height, size, rating, favorite, versionCount, assigned) => {
-          const labels = tags(String(rawTags));
+
+    if (filters.format) {
+      const cleaned = filters.format.toLowerCase().replace(/^\./, '');
+      const canonical = cleaned === 'jpeg' ? 'jpg' : cleaned;
+      const cond = sqlFormatCondition(canonical, false);
+      if (cond) {
+        clauses.push(cond.sql);
+        parameters.push(...cond.params);
+      } else {
+        this.db.function('asset_format_matches', { deterministic: false }, name => {
+          const assetExtension = extname(String(name)).slice(1).toLowerCase();
+          return Number((assetExtension === 'jpeg' ? 'jpg' : assetExtension) === canonical);
+        });
+        clauses.push('asset_format_matches(a.name)');
+      }
+    }
+
+    const residualClauses: SearchClause[] = [];
+    const requiredTags = (filters.tags ?? []).map(folded);
+    const hasFTS = this.tables.has('assets_fts');
+    const ftsTerms: string[] = [];
+    const genCol = this.field('generation_json', 'NULL');
+    const versionExpr = this.tables.has('asset_versions')
+      ? '(SELECT COUNT(*) FROM asset_versions av WHERE av.asset_id = a.id)'
+      : '0';
+
+    if (filters.query) {
+      const parsedClauses = parseSearchQuery(filters.query);
+      for (const clause of parsedClauses) {
+        const { negated, predicate } = clause;
+        switch (predicate.type) {
+          case 'rating':
+            clauses.push(negated ? `NOT (a.rating ${predicate.op} ?)` : `a.rating ${predicate.op} ?`);
+            parameters.push(predicate.value);
+            break;
+          case 'favorite': {
+            const want = negated ? !predicate.value : predicate.value;
+            clauses.push(want ? 'a.favorite <> 0' : 'a.favorite = 0');
+            break;
+          }
+          case 'width':
+            clauses.push(negated ? `NOT (a.width ${predicate.op} ?)` : `a.width ${predicate.op} ?`);
+            parameters.push(predicate.value);
+            break;
+          case 'height':
+            clauses.push(negated ? `NOT (a.height ${predicate.op} ?)` : `a.height ${predicate.op} ?`);
+            parameters.push(predicate.value);
+            break;
+          case 'size':
+            clauses.push(negated ? `NOT (a.size ${predicate.op} ?)` : `a.size ${predicate.op} ?`);
+            parameters.push(predicate.value);
+            break;
+          case 'mediaKind': {
+            const cond = sqlMediaKindCondition(predicate.value);
+            if (cond) {
+              clauses.push(negated ? `NOT (${cond})` : cond);
+            } else {
+              residualClauses.push(clause);
+            }
+            break;
+          }
+          case 'format': {
+            const cond = sqlFormatCondition(predicate.value, true);
+            if (cond) {
+              clauses.push(negated ? `NOT (${cond.sql})` : cond.sql);
+              parameters.push(...cond.params);
+            } else {
+              residualClauses.push(clause);
+            }
+            break;
+          }
+          case 'unassigned': {
+            const wantUnassigned = negated ? !predicate.value : predicate.value;
+            if (this.tables.has('project_assets')) {
+              clauses.push(`${wantUnassigned ? 'NOT ' : ''}EXISTS (SELECT 1 FROM project_assets pa WHERE pa.asset_id = a.id)`);
+            } else {
+              clauses.push(wantUnassigned ? '1 = 1' : '1 = 0');
+            }
+            break;
+          }
+          case 'versions':
+            clauses.push(negated ? `NOT (${versionExpr} ${predicate.op} ?)` : `${versionExpr} ${predicate.op} ?`);
+            parameters.push(predicate.value);
+            break;
+          case 'tag':
+            residualClauses.push(clause);
+            if (!negated) {
+              if (hasFTS && safeFtsTermPattern.test(predicate.value)) {
+                ftsTerms.push(predicate.value);
+              } else if (safeAsciiTagPattern.test(predicate.value)) {
+                clauses.push('INSTR(LOWER(a.tags_json), ?) > 0');
+                parameters.push(predicate.value);
+              }
+            }
+            break;
+          case 'prompt':
+          case 'model':
+            residualClauses.push(clause);
+            if (!negated) {
+              if (!this.columns.has('generation_json')) {
+                clauses.push('1 = 0');
+              } else if (hasFTS && safeFtsTermPattern.test(predicate.value)) {
+                ftsTerms.push(predicate.value);
+              } else if (safeAsciiTermPattern.test(predicate.value)) {
+                clauses.push('a.generation_json IS NOT NULL AND INSTR(LOWER(a.generation_json), ?) > 0');
+                parameters.push(predicate.value);
+              }
+            }
+            break;
+          case 'text':
+            residualClauses.push(clause);
+            if (!negated) {
+              if (hasFTS && safeFtsTermPattern.test(predicate.value)) {
+                ftsTerms.push(predicate.value);
+              } else if (safeAsciiTermPattern.test(predicate.value)) {
+                if (this.columns.has('generation_json')) {
+                  clauses.push('(INSTR(LOWER(a.name), ?) > 0 OR INSTR(LOWER(a.notes), ?) > 0 OR INSTR(LOWER(a.tags_json), ?) > 0 OR (a.generation_json IS NOT NULL AND INSTR(LOWER(a.generation_json), ?) > 0))');
+                  parameters.push(predicate.value, predicate.value, predicate.value, predicate.value);
+                } else {
+                  clauses.push('(INSTR(LOWER(a.name), ?) > 0 OR INSTR(LOWER(a.notes), ?) > 0 OR INSTR(LOWER(a.tags_json), ?) > 0)');
+                  parameters.push(predicate.value, predicate.value, predicate.value);
+                }
+              }
+            }
+            break;
+        }
+      }
+    }
+
+    for (const tag of requiredTags) {
+      if (hasFTS && safeFtsTermPattern.test(tag)) {
+        ftsTerms.push(tag);
+      } else if (safeAsciiTagPattern.test(tag)) {
+        clauses.push('INSTR(LOWER(a.tags_json), ?) > 0');
+        parameters.push(tag);
+      }
+    }
+
+    if (ftsTerms.length > 0) {
+      const uniqueTerms = [...new Set(ftsTerms)];
+      clauses.push('a.rowid IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)');
+      parameters.push(uniqueTerms.map(t => `"${t}"`).join(' '));
+    }
+
+    const needsTextUDF = residualClauses.length > 0 || requiredTags.length > 0;
+    if (needsTextUDF) {
+      clauses.push(`asset_text_matches(a.name, a.notes, a.tags_json, ${genCol})`);
+      this.activeTextMatcher = (name, notes, rawTags, generation) => {
+        const labels = tags(String(rawTags));
+        if (requiredTags.length > 0) {
           const labelsFolded = labels.map(folded);
           if (!requiredTags.every(tag => labelsFolded.includes(tag))) return 0;
-          const mime = String(mimeType);
-          const matched = matchesSearchClauses(parsedClauses, {
-            name: String(name),
-            notes: String(notes),
-            tags: labels,
-            generation: imageGeneration(typeof generation === 'string' ? generation : null),
-            mimeType: mime,
-            mediaKind: assetMediaKind(mime),
-            width: Number(width ?? 0),
-            height: Number(height ?? 0),
-            size: Number(size ?? 0),
-            rating: Number(rating ?? 0),
-            favorite: Boolean(favorite),
-            versionCount: Number(versionCount ?? 0),
-            assigned: Boolean(assigned),
-          });
-          return Number(matched);
-        });
-      clauses.push(`asset_matches(a.name, a.notes, a.tags_json, ${this.field('generation_json', 'NULL')},
-        a.mime_type, a.width, a.height, a.size, a.rating, a.favorite, ${versionExpr}, ${assignedExpr})`);
+        }
+        if (residualClauses.length === 0) return 1;
+        return Number(matchesSearchClauses(residualClauses, {
+          name: String(name),
+          notes: String(notes),
+          tags: labels,
+          generation: null,
+          getGeneration: () => imageGeneration(typeof generation === 'string' ? generation : null),
+          mimeType: '',
+          mediaKind: '',
+          width: 0,
+          height: 0,
+          size: 0,
+          rating: 0,
+          favorite: false,
+          versionCount: 0,
+          assigned: false,
+        }));
+      };
     }
-    if (filters.format) {
-      const jpegExtension = (value: string) => value === 'jpeg' ? 'jpg' : value;
-      const extension = jpegExtension(filters.format.toLowerCase().replace(/^\./, ''));
-      this.db.function('asset_format_matches', { deterministic: true }, name => {
-        const assetExtension = extname(String(name)).slice(1).toLowerCase();
-        return Number(jpegExtension(assetExtension) === extension);
-      });
-      clauses.push('asset_format_matches(a.name)');
+
+    const allParams = [...cteParams, ...parameters];
+    const where = clauses.length > 0 ? `${fromClause} WHERE ${clauses.join(' AND ')}` : fromClause;
+    try {
+      let rows: Array<Record<string, SQLOutputValue>>;
+      let total: number;
+      if (!needsTextUDF) {
+        // Pure SQL path: avoid COUNT(*) OVER() materializing all rows and avoid evaluating
+        // correlated subqueries / wide columns before LIMIT by selecting sorted IDs first.
+        total = Number(this.db.prepare(`${prefix} SELECT COUNT(*) AS count ${where}`).get(...allParams)?.count ?? 0);
+        if (total === 0 || filters.offset >= total) {
+          rows = [];
+        } else {
+          const idRows = this.db.prepare(`${prefix} SELECT a.id ${where}
+            ORDER BY ${assetOrder[filters.sort]}, a.id DESC LIMIT ? OFFSET ?`).all(...allParams, filters.limit, filters.offset);
+          if (idRows.length === 0) {
+            rows = [];
+          } else {
+            const pageIds = idRows.map(r => String(r.id));
+            const placeholders = pageIds.map(() => '?').join(', ');
+            const hydrated = this.db.prepare(`SELECT ${this.assetSelectColumns} FROM assets a WHERE a.id IN (${placeholders})`).all(...pageIds);
+            const byId = new Map(hydrated.map(r => [String(r.id), r]));
+            rows = pageIds.map(id => byId.get(id)).filter((r): r is Record<string, SQLOutputValue> => r !== undefined);
+          }
+        }
+      } else {
+        // Text-UDF path: evaluate UDF once and store only tiny `a.id` in the window buffer, then hydrate page rows.
+        const idRows = this.db.prepare(`${prefix} SELECT a.id, COUNT(*) OVER() AS _total ${where}
+          ORDER BY ${assetOrder[filters.sort]}, a.id DESC LIMIT ? OFFSET ?`).all(...allParams, filters.limit, filters.offset);
+        if (idRows.length > 0) {
+          total = Number(idRows[0]._total);
+          const pageIds = idRows.map(r => String(r.id));
+          const placeholders = pageIds.map(() => '?').join(', ');
+          const hydrated = this.db.prepare(`SELECT ${this.assetSelectColumns} FROM assets a WHERE a.id IN (${placeholders})`).all(...pageIds);
+          const byId = new Map(hydrated.map(r => [String(r.id), r]));
+          rows = pageIds.map(id => byId.get(id)).filter((r): r is Record<string, SQLOutputValue> => r !== undefined);
+        } else if (filters.offset > 0) {
+          total = Number(this.db.prepare(`${prefix} SELECT COUNT(*) AS count ${where}`).get(...allParams)?.count ?? 0);
+          rows = [];
+        } else {
+          total = 0;
+          rows = [];
+        }
+      }
+      const membershipsMap = this.batchMemberships(rows.map(r => String(r.id)));
+      const dirCache: DirValidationCache = {};
+      return {
+        assets: rows.map(row => this.asset(row, membershipsMap.get(String(row.id)) ?? [], dirCache)),
+        total,
+        limit: filters.limit,
+        offset: filters.offset,
+      };
+    } finally {
+      this.activeTextMatcher = null;
     }
-    const where = `FROM assets a WHERE ${clauses.join(' AND ')}`;
-    const total = Number(this.db.prepare(`${prefix} SELECT COUNT(*) AS count ${where}`).get(...parameters)?.count);
-    const rows = this.db.prepare(`${prefix} SELECT ${this.assetColumns()} ${where}
-      ORDER BY ${assetOrder[filters.sort]}, a.id DESC LIMIT ? OFFSET ?`).all(...parameters, filters.limit, filters.offset);
-    return { assets: rows.map(row => this.asset(row)), total, limit: filters.limit, offset: filters.offset };
   }
 
   getAsset(id: string) {
-    const row = this.db.prepare(`SELECT ${this.assetColumns()} FROM assets a WHERE a.id = ?`).get(id);
+    const row = this.getAssetStmt.get(id);
     return row ? this.asset(row) : null;
   }
 
@@ -440,8 +822,7 @@ class LibraryReader {
 
   projects(includeArchived: boolean) {
     if (!this.tables.has('projects')) return [];
-    const hasTimestamp = this.db.prepare('PRAGMA table_info(projects)').all().some(row => row.name === 'created_at');
-    return this.db.prepare(`SELECT id, name, archived, ${hasTimestamp ? 'created_at' : '0'} AS createdAt FROM projects
+    return this.db.prepare(`SELECT id, name, archived, ${this.hasProjectsCreatedAt ? 'created_at' : '0'} AS createdAt FROM projects
       ${includeArchived ? '' : 'WHERE archived = 0'} ORDER BY archived, name_key, id`).all()
       .map(project => ({ ...project, archived: Boolean(project.archived) }));
   }
@@ -609,37 +990,117 @@ class LibraryReader {
   }
 
   info() {
-    const assetCount = Number(this.db.prepare('SELECT COUNT(*) AS count FROM assets').get()?.count);
+    const assetCount = Number(this.countAssetsStmt.get()?.count);
     return { indexPath: this.index, vaultPath: this.vault.root, assetsPath: this.vault.assets, assetCount };
   }
 
   duplicates({ limit, offset }: PageInput) {
     if (!this.columns.has('sha256')) return { groups: [], total: 0, limit, offset };
     const grouped = "FROM assets WHERE sha256 IS NOT NULL AND sha256 <> '' GROUP BY sha256 HAVING COUNT(*) > 1";
-    const total = Number(this.db.prepare(`SELECT COUNT(*) AS count FROM (SELECT sha256 ${grouped})`).get()?.count);
-    const members = this.db.prepare(`SELECT ${this.assetColumns()} FROM assets a WHERE sha256 = ? ORDER BY imported_at DESC, id DESC LIMIT 25`);
-    const groups = this.db.prepare(`SELECT sha256, COUNT(*) AS count ${grouped}
-      ORDER BY count DESC, sha256 LIMIT ? OFFSET ?`).all(limit, offset).map(group => ({
+    const groupRows = this.db.prepare(`SELECT sha256, COUNT(*) AS count, COUNT(*) OVER() AS _total ${grouped}
+      ORDER BY count DESC, sha256 LIMIT ? OFFSET ?`).all(limit, offset);
+    let total: number;
+    if (groupRows.length > 0) {
+      total = Number(groupRows[0]._total);
+    } else if (offset > 0) {
+      total = Number(this.db.prepare(`SELECT COUNT(*) AS count FROM (SELECT sha256 ${grouped})`).get()?.count ?? 0);
+    } else {
+      total = 0;
+    }
+    const membersStmt = this.db.prepare(`SELECT ${this.assetSelectColumns} FROM assets a WHERE sha256 = ? ORDER BY imported_at DESC, id DESC LIMIT 25`);
+    const groupMemberRows = groupRows.map(group => membersStmt.all(group.sha256));
+    const allIds: string[] = [];
+    for (const rows of groupMemberRows) {
+      for (const row of rows) allIds.push(String(row.id));
+    }
+    const membershipsMap = this.batchMemberships(allIds);
+    const dirCache: DirValidationCache = {};
+    const groups = groupRows.map((group, idx) => ({
       sha256: group.sha256,
       count: group.count,
-      assets: members.all(group.sha256).map(row => this.asset(row)),
+      assets: groupMemberRows[idx].map(row => this.asset(row, membershipsMap.get(String(row.id)) ?? [], dirCache)),
     }));
     return { groups, total, limit, offset };
   }
 }
 
+type CachedConnection = {
+  indexPath: string;
+  dev: bigint;
+  ino: bigint;
+  db: DatabaseSync;
+  schemaVersionStmt: StatementSync;
+  dataVersionStmt: StatementSync;
+  schemaVersion: number;
+  dataVersion: number;
+  reader: LibraryReader;
+};
+
 export function openLibrary(configuredIndex = process.env.ASSETCRATE_INDEX) {
-  function read<T>(operation: (reader: LibraryReader) => T): T {
-    const index = resolveIndex(configuredIndex);
-    const db = new DatabaseSync(index, { readOnly: true, timeout: 2000 });
-    try {
-      db.exec('BEGIN');
-      return operation(new LibraryReader(db, index));
-    } finally {
-      db.close();
+  let cached: CachedConnection | null = null;
+
+  function closeCached() {
+    if (cached) {
+      try { cached.db.close(); } catch { /* ignore */ }
+      cached = null;
     }
   }
+
+  function ensureConnection(): CachedConnection {
+    const candidatePath = configuredIndex ?? discoverIndex();
+    if (!isAbsolute(candidatePath)) {
+      closeCached();
+      throw new Error('ASSETCRATE_INDEX must be the absolute path to an existing SQLite index.');
+    }
+    const st = statSync(candidatePath, { throwIfNoEntry: false, bigint: true });
+    if (!st?.isFile()) {
+      closeCached();
+      throw new Error('ASSETCRATE_INDEX must be the absolute path to an existing SQLite index.');
+    }
+    if (cached && cached.dev === st.dev && cached.ino === st.ino) {
+      return cached;
+    }
+
+    closeCached();
+    const indexPath = realpathSync(candidatePath);
+    const db = new DatabaseSync(indexPath, { readOnly: true, timeout: 2000 });
+    try {
+      const schemaVersionStmt = db.prepare('PRAGMA schema_version');
+      const dataVersionStmt = db.prepare('PRAGMA data_version');
+      const schemaVersion = Number(schemaVersionStmt.get()?.schema_version ?? 0);
+      const dataVersion = Number(dataVersionStmt.get()?.data_version ?? 0);
+      const reader = new LibraryReader(db, indexPath);
+      cached = { indexPath, dev: st.dev, ino: st.ino, db, schemaVersionStmt, dataVersionStmt, schemaVersion, dataVersion, reader };
+      return cached;
+    } catch (error) {
+      try { db.close(); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  function read<T>(operation: (reader: LibraryReader) => T): T {
+    const conn = ensureConnection();
+    conn.db.exec('BEGIN');
+    try {
+      const sv = Number(conn.schemaVersionStmt.get()?.schema_version ?? 0);
+      const dv = Number(conn.dataVersionStmt.get()?.data_version ?? 0);
+      if (sv !== conn.schemaVersion) {
+        conn.reader = new LibraryReader(conn.db, conn.indexPath);
+        conn.schemaVersion = sv;
+        conn.dataVersion = dv;
+      } else if (dv !== conn.dataVersion) {
+        conn.reader.refreshVault();
+        conn.dataVersion = dv;
+      }
+      return operation(conn.reader);
+    } finally {
+      try { conn.db.exec('ROLLBACK'); } catch { /* ignore */ }
+    }
+  }
+
   return {
+    indexPath: () => ensureConnection().indexPath,
+    close: () => closeCached(),
     search: (input: SearchInput) => read(reader => reader.search(input)),
     getAsset: (id: string) => read(reader => reader.getAsset(id)),
     assetVersions: (assetId: string) => read(reader => reader.assetVersions(assetId)),

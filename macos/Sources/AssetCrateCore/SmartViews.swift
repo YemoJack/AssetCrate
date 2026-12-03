@@ -49,18 +49,60 @@ public struct SmartViewFilter: Codable, Equatable, Hashable, Sendable {
     }
 
     public func matches(_ asset: LibraryAsset) -> Bool {
-        let clean = normalized()
-        if let kind = clean.mediaKind, asset.mediaKind != kind { return false }
-        if let mime = clean.format, asset.mimeType.lowercased() != mime.lowercased() { return false }
-        if let requiredTag = clean.tag {
-            let folded = requiredTag.precomposedStringWithCanonicalMapping.lowercased()
-            guard asset.tags.contains(where: { $0.precomposedStringWithCanonicalMapping.lowercased() == folded }) else {
-                return false
+        CompiledSmartViewFilter(self).matches(asset, assetIndex: nil, textIndex: nil)
+    }
+}
+
+struct CompiledSmartViewFilter: Sendable {
+    let mediaKind: AssetMediaKind?
+    let foldedFormat: String?
+    let foldedTag: String?
+    let minRating: Int
+    let favoritesOnly: Bool
+
+    init(_ filter: SmartViewFilter) {
+        let clean = filter.normalized()
+        self.mediaKind = clean.mediaKind
+        self.foldedFormat = clean.format?.lowercased()
+        self.foldedTag = clean.tag.map { foldNormalizedLower($0) }
+        self.minRating = clean.minRating
+        self.favoritesOnly = clean.favoritesOnly
+    }
+
+    var needsSearchText: Bool { foldedTag != nil }
+
+    func matches(_ asset: LibraryAsset, assetIndex: Int?, textIndex: LibraryIndexCache.SearchTextIndex?) -> Bool {
+        if favoritesOnly, !asset.favorite { return false }
+        if minRating > 0, asset.rating < minRating { return false }
+        if let kind = mediaKind, asset.mediaKind != kind { return false }
+        if let mime = foldedFormat, asset.mimeType.lowercased() != mime { return false }
+        if let requiredTag = foldedTag {
+            if let assetIndex, let textIndex {
+                guard textIndex.foldedTags[assetIndex].contains(requiredTag) else { return false }
+            } else {
+                guard asset.tags.contains(where: { foldNormalizedLower($0) == requiredTag }) else { return false }
             }
         }
-        if clean.minRating > 0, asset.rating < clean.minRating { return false }
-        if clean.favoritesOnly, !asset.favorite { return false }
         return true
+    }
+}
+
+struct CompiledSmartView: Sendable {
+    let filter: CompiledSmartViewFilter
+    let query: CompiledSearchQuery
+
+    init(_ view: SmartView) {
+        self.filter = CompiledSmartViewFilter(view.filter)
+        self.query = AssetSearchQuery.parse(view.query).compiled
+    }
+
+    var needsSearchText: Bool { filter.needsSearchText || query.needsSearchText }
+    var needsAssigned: Bool { query.needsAssignmentSet }
+
+    func matches(_ asset: LibraryAsset, assetIndex: Int, assigned: Set<String>,
+                 textIndex: LibraryIndexCache.SearchTextIndex?) -> Bool {
+        guard filter.matches(asset, assetIndex: assetIndex, textIndex: textIndex) else { return false }
+        return query.matches(asset, assetIndex: assetIndex, assignedAssetIDs: assigned, textIndex: textIndex)
     }
 }
 

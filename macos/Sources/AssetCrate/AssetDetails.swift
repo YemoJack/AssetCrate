@@ -405,7 +405,7 @@ struct AssetInspector: View {
 
     private func saveNotes() {
         guard notesEdited, !workspace.loading, let library = workspace.snapshot, library.indexURL == snapshot.indexURL,
-              let current = library.assets.first(where: { $0.id == asset.id }) else { return }
+              let current = library.asset(withID: asset.id) else { return }
         guard notes != (submittedNotes ?? current.notes) else {
             if submittedNotes == nil { notesEdited = false }
             return
@@ -617,14 +617,19 @@ struct AssetPreview: View {
                 }
                 .task(id: Request(assetID: current.id, pixels: pixels)) {
                     let asset = current
-                    if decodedAssetID != asset.id { decoded = nil }
+                    let switchingAsset = decodedAssetID != asset.id
+                    if switchingAsset { decoded = nil }
                     unavailable = false
-                    try? await Task.sleep(for: .milliseconds(65))
+                    if !switchingAsset {
+                        try? await Task.sleep(for: .milliseconds(65))
+                    }
                     guard !Task.isCancelled else { return }
                     let url = await Task.detached { snapshot.originalURL(for: asset) }.value
                     let image: ImageLoader.RenderedImage?
-                    if let url { image = await loader.preview(url, mime: asset.mimeType, maxPixels: pixels) }
-                    else { image = nil }
+                    if let url {
+                        let knownAlpha = asset.hasUnconfirmedOriginal ? nil : asset.hasAlpha
+                        image = await loader.preview(url, mime: asset.mimeType, maxPixels: pixels, knownHasAlpha: knownAlpha)
+                    } else { image = nil }
                     guard !Task.isCancelled else { return }
                     decoded = image
                     decodedAssetID = asset.id

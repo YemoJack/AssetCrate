@@ -166,7 +166,7 @@ struct WorkspaceSettings: View {
     @ViewBuilder
     private var libraryTab: some View {
         if let library = workspace.snapshot {
-            let legacyCount = library.assets.filter { $0.storageMode == "legacy_external" }.count
+            let legacyCount = library.legacyExternalCount
             Form {
                 Section("存储位置") {
                     libraryPath("索引", path: library.indexURL.path)

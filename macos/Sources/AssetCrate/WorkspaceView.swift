@@ -54,8 +54,9 @@ struct WorkspaceView: View {
     }
 
     var body: some View {
-        let assets = assets(in: workspace.scope)
-        let scopedTotal = workspace.matchingAssets.count
+        let derived = presentation.derived(for: workspace)
+        let assets = derived.filteredAssets
+        let scopedTotal = derived.scopedAssets.count
         NavigationSplitView(columnVisibility: $presentation.columnVisibility) {
             sidebar
                 .navigationSplitViewColumnWidth(min: 190, ideal: 224, max: 320)
@@ -71,7 +72,7 @@ struct WorkspaceView: View {
                         inspectorWidth = width
                     }
                 },
-                content: { canvas(assets) },
+                content: { canvas(assets, assetsRevision: derived.filteredRevision) },
                 inspector: {
                     inspectorColumn(assets)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -80,7 +81,12 @@ struct WorkspaceView: View {
             )
             .navigationTitle("")
             .toolbar {
-                workspaceToolbarContent(resultCount: assets.count, scopedTotal: scopedTotal)
+                workspaceToolbarContent(
+                    resultCount: assets.count,
+                    scopedTotal: scopedTotal,
+                    availableFormats: derived.availableFormats,
+                    availableTags: derived.availableTags
+                )
             }
         }
         .onChange(of: presentation.versionHistoryAssetID) { _, assetID in
@@ -157,14 +163,8 @@ struct WorkspaceView: View {
         }
         .sheet(item: $presentation.smartViewDraft) { draft in
             if let snapshot = workspace.snapshot {
-                let allTags = Array(Set(snapshot.assets.flatMap(\.tags))).sorted {
-                    $0.localizedStandardCompare($1) == .orderedAscending
-                }
-                let allFormats = Array(Set(snapshot.assets.map(\.mimeType)))
-                    .sorted()
-                    .map { (mime: $0, label: AssetMedia.formatLabels[$0] ?? $0) }
                 SmartViewEditorSheet(draft: draft, snapshot: snapshot,
-                                     availableTags: allTags, availableFormats: allFormats) { input in
+                                     availableTags: snapshot.allKnownTags, availableFormats: snapshot.allKnownFormats) { input in
                     workspace.saveSmartView(input)
                     if case .create = draft {
                         workspace.query = ""
@@ -264,10 +264,9 @@ struct WorkspaceView: View {
 
     private var sidebar: some View {
         let snapshot = workspace.snapshot
-        let assignedIDs = Set(snapshot?.memberships.map(\.assetID) ?? [])
         let totalCount = snapshot?.assets.count ?? 0
-        let unassignedCount = snapshot?.assets.filter { !assignedIDs.contains($0.id) }.count ?? 0
-        let favoriteCount = snapshot?.assets.filter(\.favorite).count ?? 0
+        let unassignedCount = snapshot?.unassignedCount ?? 0
+        let favoriteCount = snapshot?.favoriteCount ?? 0
 
         return VStack(spacing: 0) {
             sidebarBrandHeader(snapshot)
@@ -434,13 +433,11 @@ struct WorkspaceView: View {
     }
 
     private func projectTree(_ projects: [LibraryProject], snapshot: LibrarySnapshot) -> some View {
-        let categoriesByProject = Dictionary(grouping: snapshot.categories, by: \.projectID)
-        let membersByProject = Dictionary(grouping: snapshot.memberships, by: \.projectID)
-        return ForEach(projects) { project in
-            let projectCategories = categoriesByProject[project.id] ?? []
-            let categoriesByParent = Dictionary(grouping: projectCategories, by: \.parentID)
-            let projectMembers = membersByProject[project.id] ?? []
-            let uncategorizedCount = projectMembers.filter { $0.categoryID == nil }.count
+        ForEach(projects) { project in
+            let projectCategories = snapshot.categories(forProject: project.id)
+            let categoriesByParent = snapshot.categoriesByParent(forProject: project.id)
+            let projectMembers = snapshot.memberships(forProject: project.id)
+            let uncategorizedCount = projectMembers.reduce(0) { $0 + ($1.categoryID == nil ? 1 : 0) }
             let isExpanded = expandedProjects.contains(project.id)
             VStack(alignment: .leading, spacing: 2) {
                 NavigationAssetTarget(
@@ -479,8 +476,8 @@ struct WorkspaceView: View {
                         projectID: project.id,
                         parent: nil,
                         indent: 1,
+                        snapshot: snapshot,
                         children: categoriesByParent,
-                        members: projectMembers,
                         selectedScope: workspace.scope,
                         expanded: $expandedCategories,
                         acceptsDrop: !project.archived,
@@ -488,7 +485,7 @@ struct WorkspaceView: View {
                         drop: { category, providers in receive(providers, into: ProjectPlacement(project.id, category.id)) },
                         actions: { category in
                             let hasChildren = categoriesByParent[category.id]?.isEmpty == false
-                            let hasMembers = projectMembers.contains { $0.categoryID == category.id }
+                            let hasMembers = snapshot.categorySubtreeCount(for: category.id) > 0
                             return AnyView(categoryActions(category, archived: project.archived, hasContents: hasChildren || hasMembers))
                         }
                     )
@@ -532,8 +529,9 @@ struct WorkspaceView: View {
             .padding(.top, 14)
             .padding(.bottom, 2)
 
+            let smartCounts = snapshot.smartViewCounts()
             ForEach(snapshot.smartViews) { view in
-                let count = snapshot.matching(.smartView(view.id), query: "").count
+                let count = smartCounts[view.id, default: 0]
                 sidebarRow(title: view.name, symbol: view.symbol, count: count, scope: .smartView(view.id))
                     .contextMenu {
                         Button("编辑智能视图…") { presentation.smartViewDraft = .edit(view) }
@@ -596,7 +594,8 @@ struct WorkspaceView: View {
     }
 
     @ToolbarContentBuilder
-    private func workspaceToolbarContent(resultCount: Int, scopedTotal: Int) -> some ToolbarContent {
+    private func workspaceToolbarContent(resultCount: Int, scopedTotal: Int,
+                                         availableFormats: [String], availableTags: [String]) -> some ToolbarContent {
         ToolbarItem(placement: .navigation) {
             scopeSearchCapsule(resultCount: resultCount, scopedTotal: scopedTotal)
         }
@@ -604,7 +603,7 @@ struct WorkspaceView: View {
         ToolbarItem(placement: .primaryAction) {
             HStack(spacing: 0) {
                 Menu {
-                    filterMenuItems
+                    filterMenuItems(availableFormats: availableFormats, availableTags: availableTags)
                 } label: {
                     Image(systemName: presentation.hasFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
                         .font(DesignTokens.Typography.body)
@@ -827,10 +826,10 @@ struct WorkspaceView: View {
         .help("移除筛选 \(title)")
     }
 
-    private func canvas(_ assets: [LibraryAsset]) -> some View {
+    private func canvas(_ assets: [LibraryAsset], assetsRevision: UInt64) -> some View {
         ZStack(alignment: .topLeading) {
             if let snapshot = workspace.snapshot {
-                AssetCollection(snapshot: snapshot, assets: assets, loader: workspace.loader,
+                AssetCollection(snapshot: snapshot, assets: assets, assetsRevision: assetsRevision, loader: workspace.loader,
                                 mode: presentation.mode, tileWidth: presentation.zoom, scope: workspace.scope,
                                 reduceMotion: reduceMotion, selection: $workspace.selection, onOpen: openAsset,
                                 onFileAction: { workspace.performFileAction($0, for: $1) },
@@ -1048,7 +1047,7 @@ struct WorkspaceView: View {
     }
 
     @ViewBuilder
-    private var filterMenuItems: some View {
+    private func filterMenuItems(availableFormats: [String], availableTags: [String]) -> some View {
         Picker("素材类型", selection: $presentation.mediaKind) {
             Text("全部").tag(AssetMediaKind?.none)
             ForEach(AssetMediaKind.allCases, id: \.self) { kind in
@@ -1057,13 +1056,13 @@ struct WorkspaceView: View {
         }
         Picker("格式", selection: $presentation.format) {
             Text("全部").tag(String?.none)
-            ForEach(Set(workspace.matchingAssets.map(\.mimeType)).sorted(), id: \.self) { mime in
+            ForEach(availableFormats, id: \.self) { mime in
                 Text(AssetMedia.formatLabels[mime] ?? mime).tag(Optional(mime))
             }
         }
         Picker("标签", selection: $presentation.tag) {
             Text("全部").tag(String?.none)
-            ForEach(Set(workspace.matchingAssets.flatMap(\.tags)).sorted(), id: \.self) { tag in
+            ForEach(availableTags, id: \.self) { tag in
                 Text(tag).tag(Optional(tag))
             }
         }
@@ -1406,8 +1405,8 @@ private struct CategoryTreeRows: View {
     let projectID: String
     let parent: String?
     let indent: Int
+    let snapshot: LibrarySnapshot
     let children: [String?: [LibraryCategory]]
-    let members: [LibraryMembership]
     let selectedScope: LibraryScope
     @Binding var expanded: Set<String>
     var ancestors: Set<String> = []
@@ -1415,17 +1414,6 @@ private struct CategoryTreeRows: View {
     let onSelect: (LibraryScope) -> Void
     let drop: (LibraryCategory, [AssetDragReference]) -> Bool
     let actions: (LibraryCategory) -> AnyView
-
-    private func subtreeCount(for categoryID: String) -> Int {
-        var ids: Set<String> = [categoryID]
-        var stack = [categoryID]
-        while let current = stack.popLast() {
-            for child in children[current] ?? [] where ids.insert(child.id).inserted {
-                stack.append(child.id)
-            }
-        }
-        return members.filter { $0.categoryID.map(ids.contains) == true }.count
-    }
 
     var body: some View {
         ForEach((children[parent] ?? []).filter { !ancestors.contains($0.id) }) { category in
@@ -1436,7 +1424,7 @@ private struct CategoryTreeRows: View {
                 NavigationAssetTarget(
                     title: category.name,
                     symbol: hasChildren && isExpanded ? "folder.fill" : "folder",
-                    count: subtreeCount(for: category.id),
+                    count: snapshot.categorySubtreeCount(for: category.id),
                     selected: selectedScope == scope,
                     indent: indent,
                     disclosure: hasChildren ? isExpanded : nil,
@@ -1454,8 +1442,8 @@ private struct CategoryTreeRows: View {
                         projectID: projectID,
                         parent: category.id,
                         indent: indent + 1,
+                        snapshot: snapshot,
                         children: children,
-                        members: members,
                         selectedScope: selectedScope,
                         expanded: $expanded,
                         ancestors: ancestors.union([category.id]),

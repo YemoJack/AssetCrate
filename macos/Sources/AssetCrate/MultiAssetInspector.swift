@@ -347,9 +347,7 @@ struct MultiAssetInspector: View {
     }
 
     private var batchTagPopover: some View {
-        let knownTags = Array(Set(snapshot.assets.flatMap(\.tags))).sorted {
-            $0.localizedStandardCompare($1) == .orderedAscending
-        }
+        let knownTags = snapshot.allKnownTags
         let term = newTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let suggestions = term.isEmpty ? Array(knownTags.prefix(12)) : knownTags.filter { $0.localizedCaseInsensitiveContains(term) }
         return VStack(alignment: .leading, spacing: 10) {

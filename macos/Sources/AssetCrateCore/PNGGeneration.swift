@@ -10,6 +10,16 @@ public struct ImageGenerationMetadata: Codable, Equatable, Sendable {
     public fileprivate(set) var sampler: String?
     public fileprivate(set) var steps: String?
 
+    init(prompt: String? = nil, negativePrompt: String? = nil, model: String? = nil,
+         seed: String? = nil, sampler: String? = nil, steps: String? = nil) {
+        self.prompt = prompt
+        self.negativePrompt = negativePrompt
+        self.model = model
+        self.seed = seed
+        self.sampler = sampler
+        self.steps = steps
+    }
+
     public var searchableText: String { [prompt, negativePrompt, model, seed, sampler, steps].compactMap { $0 }.joined(separator: " ") }
     public var isEmpty: Bool { searchableText.isEmpty }
 }

@@ -1,7 +1,17 @@
 import Darwin
 import Foundation
 import GRDB
+import os
 import SQLite3
+
+private let snapshotRevisionCounter = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+func nextSnapshotRevision() -> UInt64 {
+    snapshotRevisionCounter.withLock { value in
+        value &+= 1
+        return value
+    }
+}
 
 public struct LibraryAsset: Identifiable, Equatable, Sendable {
     public let id: String
@@ -24,6 +34,7 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
     public let currentVersion: Int?
     public let versionCount: Int
     public let hasUnconfirmedOriginal: Bool
+    public let hasAlpha: Bool?
     let fileIdentity: String?
     let contentHash: String?
     let fileModified: String?
@@ -48,7 +59,7 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
         storageMode = row["storage_mode"]
         durationMS = row["duration_ms"]
         if let generationJSON: String = row["generation_json"], !generationJSON.isEmpty {
-            generation = try? JSONDecoder().decode(ImageGenerationMetadata.self, from: Data(generationJSON.utf8))
+            generation = FastJSON.decodeGenerationMetadata(generationJSON)
         } else { generation = nil }
         fileIdentity = row["file_identity"]
         contentHash = row["sha256"]
@@ -57,8 +68,80 @@ public struct LibraryAsset: Identifiable, Equatable, Sendable {
         currentVersion = row["current_version"]
         versionCount = (row["version_count"] as Int?) ?? (currentVersion == nil ? 0 : 1)
         hasUnconfirmedOriginal = (row["file_status"] as String?) == "pending_version"
+        hasAlpha = (row["has_alpha"] as Int?).map { $0 != 0 }
         let tagsJSON: String = row["tags_json"]
-        tags = (try? JSONDecoder().decode([String].self, from: Data(tagsJSON.utf8))) ?? []
+        tags = FastJSON.decodeStringArray(tagsJSON)
+    }
+
+    init(
+        id: String, name: String, path: String, thumbnailPath: String, mimeType: String,
+        width: Int, height: Int, size: Int64, importedAt: Int64, rating: Int,
+        reviewStatus: String, favorite: Bool, tags: [String], notes: String,
+        storageMode: String, generation: ImageGenerationMetadata?, durationMS: Int64?,
+        currentVersion: Int?, versionCount: Int, hasUnconfirmedOriginal: Bool,
+        hasAlpha: Bool?, fileIdentity: String?, contentHash: String?,
+        fileModified: String?, fileChanged: String?
+    ) {
+        self.id = id
+        self.name = name
+        self.path = path
+        self.thumbnailPath = thumbnailPath
+        self.mimeType = mimeType
+        self.width = width
+        self.height = height
+        self.size = size
+        self.importedAt = importedAt
+        self.rating = rating
+        self.reviewStatus = reviewStatus
+        self.favorite = favorite
+        self.tags = tags
+        self.notes = notes
+        self.storageMode = storageMode
+        self.generation = generation
+        self.durationMS = durationMS
+        self.currentVersion = currentVersion
+        self.versionCount = versionCount
+        self.hasUnconfirmedOriginal = hasUnconfirmedOriginal
+        self.hasAlpha = hasAlpha
+        self.fileIdentity = fileIdentity
+        self.contentHash = contentHash
+        self.fileModified = fileModified
+        self.fileChanged = fileChanged
+    }
+
+    static func fromIndexedRow(_ row: Row) -> LibraryAsset {
+        LibraryAsset(indexed: row)
+    }
+
+    private init(indexed row: Row) {
+        id = row[0]
+        name = row[1]
+        path = row[2]
+        thumbnailPath = row[3]
+        mimeType = row[4]
+        width = row[5]
+        height = row[6]
+        size = row[7]
+        importedAt = row[8]
+        rating = row[9]
+        reviewStatus = row[10]
+        favorite = row[11]
+        notes = row[12]
+        let tagsJSON: String = row[13]
+        tags = FastJSON.decodeStringArray(tagsJSON)
+        fileIdentity = row[14]
+        storageMode = row[15]
+        if let generationJSON: String = row[16], !generationJSON.isEmpty {
+            generation = FastJSON.decodeGenerationMetadata(generationJSON)
+        } else { generation = nil }
+        durationMS = row[17]
+        contentHash = row[18]
+        fileModified = row[19]
+        currentVersion = row[20]
+        hasUnconfirmedOriginal = (row[21] as String?) == "pending_version"
+        fileChanged = row[22]
+        hasAlpha = (row[23] as Int?).map { $0 != 0 }
+        versionCount = (row[24] as Int?) ?? (currentVersion == nil ? 0 : 1)
     }
 }
 
@@ -88,6 +171,7 @@ public enum LibraryScope: Hashable, Sendable {
 }
 
 public struct LibrarySnapshot: Sendable {
+    public let revision: UInt64
     public let indexURL: URL
     public let vaultURL: URL
     public let assetsURL: URL
@@ -100,63 +184,250 @@ public struct LibrarySnapshot: Sendable {
     public let hasPendingVaultMove: Bool
     public let originalBackups: [OriginalBackup]
 
+    let indexCache: LibraryIndexCache
+    let thumbnailsURL: URL
+    let assetsPath: String
+    let thumbnailsPath: String
+    let assetsIsCanonical: Bool
+    let thumbnailsIsCanonical: Bool
+
+    init(
+        indexURL: URL,
+        vaultURL: URL,
+        assetsURL: URL,
+        assets: [LibraryAsset],
+        projects: [LibraryProject],
+        categories: [LibraryCategory],
+        memberships: [LibraryMembership],
+        smartViews: [SmartView],
+        projectCountByAsset: [String: Int],
+        hasPendingVaultMove: Bool,
+        originalBackups: [OriginalBackup],
+        revision: UInt64 = nextSnapshotRevision()
+    ) {
+        self.revision = revision
+        self.indexURL = indexURL
+        self.vaultURL = vaultURL
+        self.assetsURL = assetsURL
+        self.assets = assets
+        self.projects = projects
+        self.categories = categories
+        self.memberships = memberships
+        self.smartViews = smartViews
+        self.projectCountByAsset = projectCountByAsset
+        self.hasPendingVaultMove = hasPendingVaultMove
+        self.originalBackups = originalBackups
+        self.indexCache = LibraryIndexCache()
+        let thumbs = indexURL.deletingLastPathComponent().appendingPathComponent("thumbnails", isDirectory: true)
+        self.thumbnailsURL = thumbs
+        self.assetsPath = assetsURL.path
+        self.thumbnailsPath = thumbs.path
+        self.assetsIsCanonical = canonicalFileURL(assetsURL)?.path == self.assetsPath
+        self.thumbnailsIsCanonical = canonicalFileURL(thumbs)?.path == self.thumbnailsPath
+    }
+
+    private init(
+        replacingAssets nextAssets: [LibraryAsset],
+        from base: LibrarySnapshot
+    ) {
+        self.revision = nextSnapshotRevision()
+        self.indexURL = base.indexURL
+        self.vaultURL = base.vaultURL
+        self.assetsURL = base.assetsURL
+        self.assets = nextAssets
+        self.projects = base.projects
+        self.categories = base.categories
+        self.memberships = base.memberships
+        self.smartViews = base.smartViews
+        self.projectCountByAsset = base.projectCountByAsset
+        self.hasPendingVaultMove = base.hasPendingVaultMove
+        self.originalBackups = base.originalBackups
+        self.indexCache = LibraryIndexCache()
+        self.thumbnailsURL = base.thumbnailsURL
+        self.assetsPath = base.assetsPath
+        self.thumbnailsPath = base.thumbnailsPath
+        self.assetsIsCanonical = base.assetsIsCanonical
+        self.thumbnailsIsCanonical = base.thumbnailsIsCanonical
+    }
+
+    /// Returns a new snapshot with modified assets replaced in-place, preserving order and
+    /// bumping `revision`. Returns `nil` if any updated asset ID does not exist in `self`.
+    public func patching(updatedAssets: [LibraryAsset]) -> LibrarySnapshot? {
+        guard !updatedAssets.isEmpty else { return self }
+        let structIdx = indexCache.structural(for: self)
+        var nextAssets = assets
+        for updated in updatedAssets {
+            guard let position = structIdx.assetIndexByID[updated.id] else { return nil }
+            nextAssets[position] = updated
+        }
+        return LibrarySnapshot(replacingAssets: nextAssets, from: self)
+    }
+
+    public func asset(withID id: String) -> LibraryAsset? {
+        guard let idx = indexCache.structural(for: self).assetIndexByID[id] else { return nil }
+        return assets[idx]
+    }
+
+    public func memberships(forAsset id: String) -> [LibraryMembership] {
+        indexCache.structural(for: self).membershipsByAsset[id] ?? []
+    }
+
+    public func memberships(forProject id: String) -> [LibraryMembership] {
+        indexCache.structural(for: self).membershipsByProject[id] ?? []
+    }
+
+    public func categories(forProject id: String) -> [LibraryCategory] {
+        indexCache.structural(for: self).categoriesByProject[id] ?? []
+    }
+
+    public func categoriesByParent(forProject id: String) -> [String?: [LibraryCategory]] {
+        indexCache.structural(for: self).categoriesByParentByProject[id] ?? [:]
+    }
+
+    public func categorySubtreeCount(for categoryID: String) -> Int {
+        indexCache.structural(for: self).categorySubtreeCounts[categoryID] ?? 0
+    }
+
+    public func project(withID id: String) -> LibraryProject? {
+        indexCache.structural(for: self).projectByID[id]
+    }
+
+    public func category(withID id: String) -> LibraryCategory? {
+        indexCache.structural(for: self).categoryByID[id]
+    }
+
+    public var unassignedCount: Int { indexCache.structural(for: self).unassignedCount }
+    public var favoriteCount: Int { indexCache.structural(for: self).favoriteCount }
+    public var legacyExternalCount: Int { indexCache.structural(for: self).legacyExternalCount }
+    public var allKnownTags: [String] { indexCache.structural(for: self).allKnownTags }
+    public var allKnownFormats: [(mime: String, label: String)] { indexCache.structural(for: self).allKnownFormats }
+
+    public func smartViewCounts() -> [String: Int] {
+        indexCache.smartViewCounts(for: self)
+    }
+
+    public func sortedByName(_ subset: [LibraryAsset], ascending: Bool) -> [LibraryAsset] {
+        guard subset.count > 1 else { return subset }
+        let sortData = indexCache.nameSortData(for: self)
+        // Fast O(N) path when sorting the full snapshot without re-hashing or re-sorting.
+        if subset.count == assets.count {
+            var result: [LibraryAsset] = []
+            result.reserveCapacity(assets.count)
+            if ascending {
+                for idx in sortData.order { result.append(assets[idx]) }
+            } else {
+                for idx in sortData.order.reversed() { result.append(assets[idx]) }
+            }
+            return result
+        }
+        let structIdx = indexCache.structural(for: self)
+        let rank = sortData.rank
+        var keyed: [(rank: Int, offset: Int)] = []
+        keyed.reserveCapacity(subset.count)
+        for offset in subset.indices {
+            guard let assetIdx = structIdx.assetIndexByID[subset[offset].id] else {
+                return subset.sorted {
+                    let cmp = $0.name.localizedStandardCompare($1.name)
+                    return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+                }
+            }
+            keyed.append((rank: rank[assetIdx], offset: offset))
+        }
+        if ascending {
+            keyed.sort { $0.rank < $1.rank }
+        } else {
+            keyed.sort { $0.rank > $1.rank }
+        }
+        var result: [LibraryAsset] = []
+        result.reserveCapacity(subset.count)
+        for item in keyed {
+            result.append(subset[item.offset])
+        }
+        return result
+    }
+
     public func matching(_ scope: LibraryScope, query: String) -> [LibraryAsset] {
+        let parsedQuery = AssetSearchQuery.parse(query)
+        let compiledQuery = parsedQuery.compiled
+
+        if case .all = scope, compiledQuery.isEmpty {
+            return assets
+        }
+
         let allowedIDs: Set<String>?
-        var activeSmartView: SmartView?
+        var compiledSmartView: CompiledSmartView?
         switch scope {
         case .all, .favorites, .unassigned:
             allowedIDs = nil
         case .smartView(let id):
             allowedIDs = nil
-            activeSmartView = smartViews.first { $0.id == id }
+            guard let view = smartViews.first(where: { $0.id == id }) else { return [] }
+            compiledSmartView = CompiledSmartView(view)
         case .project(let projectID):
-            allowedIDs = Set(memberships.filter { $0.projectID == projectID }.map(\.assetID))
+            allowedIDs = indexCache.structural(for: self).assetIDsByProject[projectID] ?? []
         case .uncategorized(let projectID):
-            allowedIDs = Set(memberships.filter { $0.projectID == projectID && $0.categoryID == nil }.map(\.assetID))
+            allowedIDs = indexCache.structural(for: self).uncategorizedIDsByProject[projectID] ?? []
         case .category(let projectID, let categoryID):
-            let children = Dictionary(grouping: categories.filter { $0.projectID == projectID }, by: \.parentID)
-            var categoryIDs: Set<String> = [categoryID]
-            var remaining = [categoryID]
-            while let parent = remaining.popLast() {
-                for child in children[parent] ?? [] where categoryIDs.insert(child.id).inserted {
-                    remaining.append(child.id)
-                }
-            }
-            allowedIDs = Set(memberships.filter { member in
-                member.projectID == projectID && member.categoryID.map(categoryIDs.contains) == true
-            }.map(\.assetID))
+            allowedIDs = indexCache.categoryAssetIDs(projectID: projectID, categoryID: categoryID, snapshot: self)
         }
-        if case .smartView = scope, activeSmartView == nil { return [] }
-        let parsedQuery = AssetSearchQuery.parse(query)
-        let smartViewParsed = activeSmartView.map { AssetSearchQuery.parse($0.query) }
-        let needsAssigned = scope == .unassigned || parsedQuery.needsAssignmentSet || (smartViewParsed?.needsAssignmentSet == true)
-        let assigned = needsAssigned ? Set(memberships.map(\.assetID)) : []
-        return assets.filter { asset in
-            guard allowedIDs?.contains(asset.id) ?? true else { return false }
+        if let allowedIDs, allowedIDs.isEmpty { return [] }
+
+        let needsAssigned = scope == .unassigned || compiledQuery.needsAssignmentSet || (compiledSmartView?.needsAssigned == true)
+        let assigned = needsAssigned ? indexCache.structural(for: self).assignedAssetIDs : []
+        let needsText = compiledQuery.needsSearchText || (compiledSmartView?.needsSearchText == true)
+        let textIdx = needsText ? indexCache.searchText(for: self) : nil
+
+        var matched: [LibraryAsset] = []
+        matched.reserveCapacity(min(assets.count, allowedIDs?.count ?? assets.count))
+
+        for i in assets.indices {
+            let asset = assets[i]
+            if let allowedIDs, !allowedIDs.contains(asset.id) { continue }
             switch scope {
-            case .unassigned where assigned.contains(asset.id),
-                 .favorites where !asset.favorite:
-                return false
+            case .unassigned:
+                if assigned.contains(asset.id) { continue }
+            case .favorites:
+                if !asset.favorite { continue }
             case .smartView:
-                guard let view = activeSmartView,
-                      view.filter.matches(asset),
-                      smartViewParsed?.matches(asset, assignedAssetIDs: assigned) != false else { return false }
+                guard let view = compiledSmartView,
+                      view.matches(asset, assetIndex: i, assigned: assigned, textIndex: textIdx) else { continue }
             default:
                 break
             }
-            return parsedQuery.matches(asset, assignedAssetIDs: assigned)
+            if compiledQuery.matches(asset, assetIndex: i, assignedAssetIDs: assigned, textIndex: textIdx) {
+                matched.append(asset)
+            }
         }
+        return matched
     }
 
     public func originalURL(for asset: LibraryAsset) -> URL? {
-        resolveOriginal(id: asset.id, path: asset.path, managed: asset.storageMode == "managed",
-                        identity: asset.fileIdentity, assets: assetsURL)
+        if asset.storageMode == "managed", assetsIsCanonical {
+            return resolveCanonicalManagedOriginal(id: asset.id, path: asset.path, assetsPath: assetsPath)
+        }
+        return resolveOriginal(id: asset.id, path: asset.path, managed: asset.storageMode == "managed",
+                               identity: asset.fileIdentity, assets: assetsURL)
     }
 
     public func thumbnailURL(for asset: LibraryAsset) -> URL? {
-        guard let url = absoluteFileURL(asset.thumbnailPath), let resolved = canonicalFileURL(url) else { return nil }
-        let root = indexURL.deletingLastPathComponent().appendingPathComponent("thumbnails", isDirectory: true)
-        guard resolved.path.hasPrefix(root.path + "/"),
+        let path = asset.thumbnailPath
+        guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
+        if thumbnailsIsCanonical {
+            let rootPath = thumbnailsPath
+            let rootLen = rootPath.utf8.count
+            if path.utf8.count > rootLen + 1, path.hasPrefix(rootPath),
+               path.utf8[path.utf8.index(path.utf8.startIndex, offsetBy: rootLen)] == 0x2F {
+                let childStart = path.utf8.index(path.utf8.startIndex, offsetBy: rootLen + 1)
+                let child = path[childStart...]
+                if !child.isEmpty && child != "." && child != ".." && !child.utf8.contains(0x2F) {
+                    guard let rootInfo = try? statIfPresentPath(rootPath), isType(rootInfo, S_IFDIR),
+                          let fileInfo = try? statIfPresentPath(path), isType(fileInfo, S_IFREG) else { return nil }
+                    return URL(fileURLWithPath: path, isDirectory: false)
+                }
+            }
+        }
+        guard let url = absoluteFileURL(path), let resolved = canonicalFileURL(url) else { return nil }
+        guard resolved.path.hasPrefix(thumbnailsPath + "/"),
               (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
         return resolved
     }
@@ -185,11 +456,46 @@ public enum LibraryStore {
     public static func open(_ url: URL) throws -> LibrarySnapshot {
         let index = try existingIndex(url)
         let queue = try reader(index)
-        if let opened = try queue.read({ db in
-            try OriginalUpdate.needsRecovery(in: db) || VersionStorage.needsRecovery(in: db) ? nil : snapshot(db: db, index: index)
+        if let opened = try queue.read({ db -> LibrarySnapshot? in
+            let tables = try existingTables(in: db)
+            let needsOriginal = try tables.contains("assetcrate_original_updates")
+                && Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM assetcrate_original_updates WHERE phase < 2)") == true
+            let needsVersion = try tables.contains("assetcrate_version_dirty")
+                && Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM assetcrate_version_dirty)") == true
+            if needsOriginal || needsVersion { return nil }
+            return try snapshot(db: db, index: index, tables: tables)
         }) { return opened }
         try withWritableIndex(index, mirror: false) { _, _ in }
         return try queue.read { try snapshot(db: $0, index: index) }
+    }
+
+    public static func fetchAssets(ids: Set<String>, in url: URL) throws -> [LibraryAsset] {
+        guard !ids.isEmpty else { return [] }
+        let index = try existingIndex(url)
+        return try reader(index).read { db in
+            let tables = try existingTables(in: db)
+            guard tables.contains("assets") else { throw LibraryError.invalidIndex }
+            let columns = Set(try db.columns(in: "assets").map(\.name))
+            let selectList = assetSelectColumns(columns: columns, hasVersions: tables.contains("asset_versions"))
+            let idArray = Array(ids)
+            var result: [LibraryAsset] = []
+            result.reserveCapacity(idArray.count)
+            let chunkSize = 500
+            var offset = 0
+            while offset < idArray.count {
+                let end = min(offset + chunkSize, idArray.count)
+                let slice = Array(idArray[offset..<end])
+                let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ", ")
+                let batch = try fetchAssetRows(
+                    db: db,
+                    sql: "SELECT \(selectList) FROM assets WHERE id IN (\(placeholders))",
+                    stringArgs: slice
+                )
+                result.append(contentsOf: batch)
+                offset = end
+            }
+            return result
+        }
     }
 
     public static func originalURL(for id: String, in url: URL) throws -> URL? {
@@ -266,49 +572,186 @@ public enum LibraryStore {
         return index
     }
 
-    static func snapshot(db: Database, index: URL) throws -> LibrarySnapshot {
-        guard try db.tableExists("assets") else { throw LibraryError.invalidIndex }
-        let columns = Set(try db.columns(in: "assets").map(\.name))
+    static func existingTables(in db: Database) throws -> Set<String> {
+        Set(try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'"))
+    }
+
+    private static func assetSelectColumns(columns: Set<String>, hasVersions: Bool) -> String {
         let optional = [
             ("file_identity", "NULL"), ("storage_mode", "'legacy_external'"),
             ("generation_json", "NULL"), ("duration_ms", "NULL"),
             ("sha256", "NULL"), ("file_modified", "NULL"),
             ("current_version", "NULL"), ("file_status", "NULL"), ("file_changed", "NULL"),
+            ("has_alpha", "NULL"),
         ].map { name, fallback in columns.contains(name) ? name : "\(fallback) AS \(name)" }.joined(separator: ", ")
-        let versionCountColumn = try db.tableExists("asset_versions")
+        let versionCountColumn = hasVersions
             ? "(SELECT COUNT(*) FROM asset_versions av WHERE av.asset_id = assets.id) AS version_count"
             : "0 AS version_count"
-        let assets = try Row.fetchAll(db, sql: """
-            SELECT id, name, file_path, thumbnail_path, mime_type, width, height, size,
-                   imported_at, rating, review_status, favorite, notes, tags_json, \(optional), \(versionCountColumn)
+        return """
+            id, name, file_path, thumbnail_path, mime_type, width, height, size,
+            imported_at, rating, review_status, favorite, notes, tags_json,
+            \(optional), \(versionCountColumn)
+            """
+    }
+
+    private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+    private static func fetchAssetRows(db: Database, sql: String, stringArgs: [String] = []) throws -> [LibraryAsset] {
+        guard let conn = db.sqliteConnection else {
+            let cursor = try Row.fetchCursor(db, sql: sql, arguments: StatementArguments(stringArgs))
+            var rows: [LibraryAsset] = []
+            while let row = try cursor.next() { rows.append(.fromIndexedRow(row)) }
+            return rows
+        }
+        var stmt: OpaquePointer?
+        let rc = sqlite3_prepare_v2(conn, sql, -1, &stmt, nil)
+        guard rc == SQLITE_OK, let stmt else {
+            throw DatabaseError(resultCode: ResultCode(rawValue: rc), message: String(cString: sqlite3_errmsg(conn)), sql: sql)
+        }
+        defer { sqlite3_finalize(stmt) }
+        for (idx, arg) in stringArgs.enumerated() {
+            let bindRC = arg.withCString { cstr in
+                sqlite3_bind_text(stmt, Int32(idx + 1), cstr, -1, sqliteTransient)
+            }
+            guard bindRC == SQLITE_OK else {
+                throw DatabaseError(resultCode: ResultCode(rawValue: bindRC), message: String(cString: sqlite3_errmsg(conn)), sql: sql)
+            }
+        }
+
+        @inline(__always)
+        func colString(_ col: Int32) -> String {
+            guard let ptr = sqlite3_column_text(stmt, col) else { return "" }
+            let len = Int(sqlite3_column_bytes(stmt, col))
+            if len == 0 { return "" }
+            return String(decoding: UnsafeBufferPointer(start: ptr, count: len), as: UTF8.self)
+        }
+
+        @inline(__always)
+        func colOptString(_ col: Int32) -> String? {
+            if sqlite3_column_type(stmt, col) == SQLITE_NULL { return nil }
+            guard let ptr = sqlite3_column_text(stmt, col) else { return nil }
+            let len = Int(sqlite3_column_bytes(stmt, col))
+            if len == 0 { return "" }
+            return String(decoding: UnsafeBufferPointer(start: ptr, count: len), as: UTF8.self)
+        }
+
+        @inline(__always)
+        func colOptInt(_ col: Int32) -> Int? {
+            sqlite3_column_type(stmt, col) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(stmt, col))
+        }
+
+        @inline(__always)
+        func colOptInt64(_ col: Int32) -> Int64? {
+            sqlite3_column_type(stmt, col) == SQLITE_NULL ? nil : sqlite3_column_int64(stmt, col)
+        }
+
+        var assets: [LibraryAsset] = []
+        assets.reserveCapacity(stringArgs.isEmpty ? 256 : stringArgs.count)
+        while true {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_ROW {
+                let currentVersion = colOptInt(20)
+                let fileStatus = colOptString(21)
+                let hasAlphaInt = colOptInt(23)
+                let versionCount = colOptInt(24) ?? (currentVersion == nil ? 0 : 1)
+                let genRaw = colOptString(16)
+                let generation: ImageGenerationMetadata?
+                if let genRaw, !genRaw.isEmpty {
+                    generation = FastJSON.decodeGenerationMetadata(genRaw)
+                } else {
+                    generation = nil
+                }
+                let tags = FastJSON.decodeStringArray(colString(13))
+                assets.append(LibraryAsset(
+                    id: colString(0),
+                    name: colString(1),
+                    path: colString(2),
+                    thumbnailPath: colString(3),
+                    mimeType: colString(4),
+                    width: Int(sqlite3_column_int64(stmt, 5)),
+                    height: Int(sqlite3_column_int64(stmt, 6)),
+                    size: sqlite3_column_int64(stmt, 7),
+                    importedAt: sqlite3_column_int64(stmt, 8),
+                    rating: Int(sqlite3_column_int64(stmt, 9)),
+                    reviewStatus: colString(10),
+                    favorite: sqlite3_column_int64(stmt, 11) != 0,
+                    tags: tags,
+                    notes: colString(12),
+                    storageMode: colString(15),
+                    generation: generation,
+                    durationMS: colOptInt64(17),
+                    currentVersion: currentVersion,
+                    versionCount: versionCount,
+                    hasUnconfirmedOriginal: fileStatus == "pending_version",
+                    hasAlpha: hasAlphaInt.map { $0 != 0 },
+                    fileIdentity: colOptString(14),
+                    contentHash: colOptString(18),
+                    fileModified: colOptString(19),
+                    fileChanged: colOptString(22)
+                ))
+            } else if step == SQLITE_DONE {
+                break
+            } else {
+                throw DatabaseError(resultCode: ResultCode(rawValue: step), message: String(cString: sqlite3_errmsg(conn)), sql: sql)
+            }
+        }
+        return assets
+    }
+
+    static func snapshot(db: Database, index: URL, tables providedTables: Set<String>? = nil) throws -> LibrarySnapshot {
+        let tables = try providedTables ?? existingTables(in: db)
+        guard tables.contains("assets") else { throw LibraryError.invalidIndex }
+        let columns = Set(try db.columns(in: "assets").map(\.name))
+        let selectList = assetSelectColumns(columns: columns, hasVersions: tables.contains("asset_versions"))
+
+        let assets = try fetchAssetRows(db: db, sql: """
+            SELECT \(selectList)
             FROM assets ORDER BY imported_at DESC, id DESC
-            """).map(LibraryAsset.init)
-        let projects: [LibraryProject] = try db.tableExists("projects")
-            ? Row.fetchAll(db, sql: "SELECT id, name, archived FROM projects ORDER BY archived, name_key, id")
-                .map { LibraryProject(id: $0["id"], name: $0["name"], archived: $0["archived"]) }
-            : []
-        let categories: [LibraryCategory] = try db.tableExists("project_categories")
-            ? Row.fetchAll(db, sql: "SELECT id, project_id, parent_id, name FROM project_categories ORDER BY name_key, id")
-                .map { LibraryCategory(id: $0["id"], projectID: $0["project_id"], parentID: $0["parent_id"], name: $0["name"]) }
-            : []
-        let memberships: [LibraryMembership] = try db.tableExists("project_assets")
-            ? Row.fetchAll(db, sql: "SELECT project_id, category_id, asset_id FROM project_assets")
-                .map { LibraryMembership(projectID: $0["project_id"], categoryID: $0["category_id"], assetID: $0["asset_id"]) }
-            : []
-        let smartViews = try SmartViewStore.loadAll(db: db)
-        let (vault, managed) = try vaultLocation(db: db, profile: index.deletingLastPathComponent())
-        let pendingMove = try db.tableExists("assetcrate_vault_move") &&
+            """)
+
+        var projects: [LibraryProject] = []
+        if tables.contains("projects") {
+            let cursor = try Row.fetchCursor(db, sql: "SELECT id, name, archived FROM projects ORDER BY archived, name_key, id")
+            while let row = try cursor.next() {
+                projects.append(LibraryProject(id: row[0], name: row[1], archived: row[2]))
+            }
+        }
+
+        var categories: [LibraryCategory] = []
+        if tables.contains("project_categories") {
+            let cursor = try Row.fetchCursor(db, sql: "SELECT id, project_id, parent_id, name FROM project_categories ORDER BY name_key, id")
+            while let row = try cursor.next() {
+                categories.append(LibraryCategory(id: row[0], projectID: row[1], parentID: row[2], name: row[3]))
+            }
+        }
+
+        var memberships: [LibraryMembership] = []
+        var counts: [String: Int] = [:]
+        if tables.contains("project_assets") {
+            let cursor = try Row.fetchCursor(db, sql: "SELECT project_id, category_id, asset_id FROM project_assets")
+            while let row = try cursor.next() {
+                let assetID: String = row[2]
+                memberships.append(LibraryMembership(projectID: row[0], categoryID: row[1], assetID: assetID))
+                counts[assetID, default: 0] += 1
+            }
+        }
+
+        let smartViews = tables.contains("assetcrate_smart_views") ? try SmartViewStore.loadAll(db: db) : []
+        let (vault, managed) = try vaultLocation(db: db, profile: index.deletingLastPathComponent(),
+                                                 hasVaultTable: tables.contains("vault_location"))
+        let pendingMove = try tables.contains("assetcrate_vault_move") &&
             Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM assetcrate_vault_move WHERE id = 1)") == true
-        let counts = memberships.reduce(into: [String: Int]()) { $0[$1.assetID, default: 0] += 1 }
+        let backups = tables.contains("assetcrate_original_updates") ? try OriginalUpdate.backups(in: db) : []
         return LibrarySnapshot(indexURL: index, vaultURL: vault, assetsURL: managed, assets: assets,
                                projects: projects, categories: categories, memberships: memberships,
                                smartViews: smartViews,
                                projectCountByAsset: counts, hasPendingVaultMove: pendingMove,
-                               originalBackups: try OriginalUpdate.backups(in: db))
+                               originalBackups: backups)
     }
 
-    static func vaultLocation(db: Database, profile: URL) throws -> (URL, URL) {
-        if try db.tableExists("vault_location"),
+    static func vaultLocation(db: Database, profile: URL, hasVaultTable: Bool? = nil) throws -> (URL, URL) {
+        let vaultTableExists = try hasVaultTable ?? db.tableExists("vault_location")
+        if vaultTableExists,
            let row = try Row.fetchOne(db, sql: "SELECT root_path, assets_path FROM vault_location WHERE id = 1") {
             let rootPath: String = row["root_path"]
             let assetsPath: String = row["assets_path"]
@@ -328,6 +771,28 @@ public enum LibraryStore {
         let resolved = canonicalFileURL(root) ?? root
         return (resolved, resolved.appendingPathComponent("assets", isDirectory: true))
     }
+}
+
+func statIfPresentPath(_ path: String) throws -> stat? {
+    var info = stat()
+    if lstat(path, &info) == 0 { return info }
+    if errno == ENOENT { return nil }
+    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+}
+
+func resolveCanonicalManagedOriginal(id: String, path: String, assetsPath: String) -> URL? {
+    guard safeChild(id), path.hasPrefix("/"), !path.contains("\0") else { return nil }
+    let assetDirPath = assetsPath + "/" + id
+    let dirLen = assetDirPath.utf8.count
+    guard path.utf8.count > dirLen + 1, path.hasPrefix(assetDirPath),
+          path.utf8[path.utf8.index(path.utf8.startIndex, offsetBy: dirLen)] == 0x2F else { return nil }
+    let fileStart = path.utf8.index(path.utf8.startIndex, offsetBy: dirLen + 1)
+    let filename = path[fileStart...]
+    guard !filename.isEmpty, filename != ".", filename != "..", !filename.utf8.contains(0x2F) else { return nil }
+    guard let assetsInfo = try? statIfPresentPath(assetsPath), isType(assetsInfo, S_IFDIR),
+          let dirInfo = try? statIfPresentPath(assetDirPath), isType(dirInfo, S_IFDIR),
+          let fileInfo = try? statIfPresentPath(path), isType(fileInfo, S_IFREG) else { return nil }
+    return URL(fileURLWithPath: path, isDirectory: false)
 }
 
 func resolveOriginal(id: String, path: String, managed: Bool, identity: String?, assets: URL) -> URL? {

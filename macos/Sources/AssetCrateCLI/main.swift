@@ -3,7 +3,7 @@ import Foundation
 
 struct CommandError: LocalizedError {
     var errorDescription: String? {
-        "Usage: assetcrate-library <propose|propose-import|propose-update-original|apply|undo|sync|mirror|rebuild> <index-path> [batch-id or vault-path]"
+        "Usage: assetcrate-library <propose|propose-import|propose-update-original|apply|undo|sync|sync-status-batch|mirror|rebuild> <index-path> [batch-id or vault-path]"
     }
 }
 
@@ -42,6 +42,9 @@ func run() async throws {
         case nil:
             try output(LibraryStore.syncProject(request, in: index))
         }
+    case ("sync-status-batch", 3):
+        let requests = try readRequest([ProjectSyncRequest].self)
+        try output(LibraryStore.previewProjectSyncBatch(requests, in: index))
     case ("mirror", 3):
         try output(LibraryStore.refreshPortableMetadata(in: index))
     case ("rebuild", 4) where args[3].hasPrefix("/"):

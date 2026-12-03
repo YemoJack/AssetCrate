@@ -11,8 +11,10 @@ extension AssetMedia {
 func prepareSVG(_ url: URL) throws -> PreparedMedia {
     let svg = try StaticSVG.read(url)
     let dimensions = svg.size
+    let rendered = svg.image(maxPixels: 400)
     return PreparedMedia(width: Int(dimensions.width.rounded()), height: Int(dimensions.height.rounded()),
-                         thumbnail: svg.image(maxPixels: 400).flatMap { AssetImageIO.encoded($0) })
+                         thumbnail: rendered.flatMap { AssetImageIO.encoded($0) },
+                         hasAlpha: rendered.map { AssetImageIO.containsTransparency($0) })
 }
 
 private final class StaticSVG: NSObject, XMLParserDelegate {

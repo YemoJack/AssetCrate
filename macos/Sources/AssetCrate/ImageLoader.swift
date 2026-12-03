@@ -1,28 +1,31 @@
 import AssetCrateCore
-import Foundation
 import CoreGraphics
+import Foundation
+import os
 
-actor ImageLoader {
+final class ImageLoader: @unchecked Sendable {
     struct RenderedImage: Sendable {
         let image: CGImage
         let hasTransparency: Bool
     }
 
-    struct ThumbnailSource: Equatable, Sendable {
+    struct ThumbnailSource: Hashable, Sendable {
         let id: String
         let path: String
         let thumbnailPath: String
         let mimeType: String
+        let hasAlpha: Bool?
 
         init(_ asset: LibraryAsset) {
             id = asset.id
             path = asset.path
             thumbnailPath = asset.thumbnailPath
             mimeType = asset.mimeType
+            hasAlpha = asset.hasAlpha
         }
     }
 
-    // NSCache is thread safe. Cards can use a warm thumbnail without awaiting the decode actor.
+    // NSCache is thread safe. Cards can use a warm thumbnail without awaiting decode work.
     private final class ThumbnailCache: @unchecked Sendable {
         final class Entry {
             let source: ThumbnailSource
@@ -42,9 +45,84 @@ actor ImageLoader {
         }
     }
 
-    private nonisolated let thumbnails = ThumbnailCache()
+    private final class AsyncSemaphore: @unchecked Sendable {
+        private struct State {
+            var permits: Int
+            var waiters: [(id: UInt64, continuation: CheckedContinuation<Bool, Never>)] = []
+            var nextID: UInt64 = 0
+        }
 
-    nonisolated func cachedThumbnail(for source: ThumbnailSource) -> RenderedImage? {
+        private let state: OSAllocatedUnfairLock<State>
+
+        init(limit: Int) {
+            state = OSAllocatedUnfairLock(initialState: State(permits: max(1, limit)))
+        }
+
+        func acquire() async -> Bool {
+            if Task.isCancelled { return false }
+            let waiterID: UInt64? = state.withLock { s in
+                if s.permits > 0 {
+                    s.permits -= 1
+                    return nil
+                }
+                s.nextID &+= 1
+                return s.nextID
+            }
+            guard let id = waiterID else { return true }
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let immediate: Bool? = state.withLock { s in
+                        if Task.isCancelled { return false }
+                        if s.permits > 0 {
+                            s.permits -= 1
+                            return true
+                        }
+                        s.waiters.append((id, continuation))
+                        return nil
+                    }
+                    if let acquired = immediate {
+                        continuation.resume(returning: acquired)
+                    }
+                }
+            } onCancel: {
+                let cancelled: CheckedContinuation<Bool, Never>? = state.withLock { s in
+                    if let idx = s.waiters.firstIndex(where: { $0.id == id }) {
+                        return s.waiters.remove(at: idx).continuation
+                    }
+                    return nil
+                }
+                cancelled?.resume(returning: false)
+            }
+        }
+
+        func release() {
+            let next: CheckedContinuation<Bool, Never>? = state.withLock { s in
+                if !s.waiters.isEmpty {
+                    return s.waiters.removeFirst().continuation
+                }
+                s.permits += 1
+                return nil
+            }
+            next?.resume(returning: true)
+        }
+    }
+
+    private final class InFlight {
+        let id = UUID()
+        let task: Task<RenderedImage?, Never>
+        var waiters = 0
+
+        init(task: Task<RenderedImage?, Never>) {
+            self.task = task
+        }
+    }
+
+    private let thumbnails = ThumbnailCache()
+    private let inFlight = OSAllocatedUnfairLock<[ThumbnailSource: InFlight]>(initialState: [:])
+    private let thumbnailSemaphore = AsyncSemaphore(limit: min(8, max(2, ProcessInfo.processInfo.activeProcessorCount)))
+    private let previewSemaphore = AsyncSemaphore(limit: 2)
+
+    func cachedThumbnail(for source: ThumbnailSource) -> RenderedImage? {
         guard let entry = thumbnails.entries.object(forKey: source.id as NSString), entry.source == source else { return nil }
         return entry.result
     }
@@ -53,33 +131,108 @@ actor ImageLoader {
         !asset.thumbnailPath.isEmpty || (asset.mediaKind == .image && asset.mimeType != "image/svg+xml")
     }
 
-    func prepareThumbnails(for assets: ArraySlice<LibraryAsset>, in snapshot: LibrarySnapshot) {
-        for asset in assets {
-            guard !Task.isCancelled else { return }
-            if Self.canLoadThumbnail(for: asset) { _ = thumbnail(for: asset, in: snapshot) }
+    func prepareThumbnails(for assets: ArraySlice<LibraryAsset>, in snapshot: LibrarySnapshot) async {
+        await withTaskGroup(of: Void.self) { group in
+            for asset in assets {
+                guard !Task.isCancelled else { break }
+                guard Self.canLoadThumbnail(for: asset) else { continue }
+                let source = ThumbnailSource(asset)
+                if cachedThumbnail(for: source) != nil { continue }
+                group.addTask {
+                    _ = await self.thumbnail(for: asset, in: snapshot)
+                }
+            }
         }
     }
 
-    func thumbnail(for asset: LibraryAsset, in snapshot: LibrarySnapshot) -> RenderedImage? {
+    func thumbnail(for asset: LibraryAsset, in snapshot: LibrarySnapshot) async -> RenderedImage? {
         guard !Task.isCancelled else { return nil }
         let source = ThumbnailSource(asset)
         if let image = cachedThumbnail(for: source) { return image }
-        var image = snapshot.thumbnailURL(for: asset).flatMap { AssetImageIO.thumbnail($0, maxPixels: 400) }
-        if image == nil, asset.mediaKind == .image, asset.mimeType != "image/svg+xml" {
-            image = snapshot.originalURL(for: asset).flatMap { AssetImageIO.thumbnail($0, maxPixels: 400) }
+
+        let entry: InFlight = inFlight.withLock { map in
+            if let existing = map[source] {
+                existing.waiters += 1
+                return existing
+            }
+            let semaphore = thumbnailSemaphore
+            let cache = thumbnails
+            let mapLock = inFlight
+            let task = Task<RenderedImage?, Never>(priority: .userInitiated) {
+                guard await semaphore.acquire() else { return nil }
+                defer { semaphore.release() }
+                guard !Task.isCancelled else { return nil }
+                var image = snapshot.thumbnailURL(for: asset).flatMap { AssetImageIO.thumbnail($0, maxPixels: 400) }
+                let usedOriginalFallback: Bool
+                if image == nil, asset.mediaKind == .image, asset.mimeType != "image/svg+xml" {
+                    image = snapshot.originalURL(for: asset).flatMap { AssetImageIO.thumbnail($0, maxPixels: 400) }
+                    usedOriginalFallback = true
+                } else {
+                    usedOriginalFallback = false
+                }
+                guard let image, !Task.isCancelled else { return nil }
+                let hasTransparency: Bool
+                if asset.mediaKind != .image {
+                    hasTransparency = false
+                } else if !usedOriginalFallback, let cachedAlpha = asset.hasAlpha {
+                    hasTransparency = cachedAlpha
+                } else {
+                    hasTransparency = AssetImageIO.containsTransparency(image)
+                }
+                let result = RenderedImage(image: image, hasTransparency: hasTransparency)
+                cache.entries.setObject(.init(source: source, result: result), forKey: source.id as NSString,
+                                        cost: image.bytesPerRow * image.height)
+                return result
+            }
+            let created = InFlight(task: task)
+            created.waiters = 1
+            map[source] = created
+            let entryID = created.id
+            Task {
+                _ = await task.value
+                mapLock.withLock { state in
+                    if state[source]?.id == entryID { state.removeValue(forKey: source) }
+                }
+            }
+            return created
         }
-        guard let image else { return nil }
-        let result = RenderedImage(image: image, hasTransparency: asset.mediaKind == .image && AssetImageIO.containsTransparency(image))
-        thumbnails.entries.setObject(.init(source: source, result: result), forKey: source.id as NSString,
-                                     cost: image.bytesPerRow * image.height)
-        return result
+
+        let released = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let releaseWaiter: @Sendable () -> Void = { [inFlight] in
+            let shouldDecrement = released.withLock { already -> Bool in
+                if already { return false }
+                already = true
+                return true
+            }
+            guard shouldDecrement else { return }
+            let taskToCancel: Task<RenderedImage?, Never>? = inFlight.withLock { map in
+                guard let current = map[source], current.id == entry.id else { return nil }
+                current.waiters -= 1
+                if current.waiters <= 0 {
+                    map.removeValue(forKey: source)
+                    return current.task
+                }
+                return nil
+            }
+            taskToCancel?.cancel()
+        }
+
+        defer { releaseWaiter() }
+        return await withTaskCancellationHandler {
+            await entry.task.value
+        } onCancel: {
+            releaseWaiter()
+        }
     }
 
-    func preview(_ url: URL, mime: String, maxPixels: Int) -> RenderedImage? {
+    func preview(_ url: URL, mime: String, maxPixels: Int, knownHasAlpha: Bool? = nil) async -> RenderedImage? {
+        guard await previewSemaphore.acquire() else { return nil }
+        defer { previewSemaphore.release() }
         guard !Task.isCancelled else { return nil }
         let image = mime == "image/svg+xml" ? AssetMedia.svgPreview(url, maxPixels: maxPixels)
             : AssetImageIO.thumbnail(url, maxPixels: maxPixels)
-        return image.map { RenderedImage(image: $0, hasTransparency: AssetImageIO.containsTransparency($0)) }
+        guard let image, !Task.isCancelled else { return nil }
+        let hasTransparency = knownHasAlpha ?? AssetImageIO.containsTransparency(image)
+        return RenderedImage(image: image, hasTransparency: hasTransparency)
     }
-
 }

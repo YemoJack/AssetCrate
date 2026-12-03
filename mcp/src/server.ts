@@ -91,14 +91,37 @@ export function createMcpServer(library: Library) {
     let withConflicts = 0;
     let withErrors = 0;
 
-    for (const target of matched) {
+    if (matched.length > 0) {
+      const requests = matched.map(target => ({
+        projectId: target.projectId,
+        categoryId: target.categoryId ?? undefined,
+        targetId: target.id,
+        mode: 'preview' as const,
+      }));
+      let batchResults: Array<{ preview: Record<string, unknown> | null; error: string | null }>;
       try {
-        const preview = await changes.sync({
-          projectId: target.projectId,
-          categoryId: target.categoryId ?? undefined,
-          targetId: target.id,
-          mode: 'preview',
-        });
+        batchResults = await changes.syncStatusBatch(requests);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        batchResults = matched.map(() => ({ preview: null, error: message }));
+      }
+
+      for (let i = 0; i < matched.length; i += 1) {
+        const target = matched[i];
+        const outcome = batchResults[i];
+        const preview = outcome?.preview ?? null;
+        if (!preview || outcome?.error) {
+          withErrors += 1;
+          targets.push({
+            target,
+            status: 'error',
+            hasDeliveryRecords: false,
+            counts: { added: 0, updated: 0, unchanged: 0, conflict: 0, removed: 0 },
+            changes: [],
+            error: outcome?.error ?? 'Sync preview failed.',
+          });
+          continue;
+        }
         const entries = Array.isArray(preview.entries) ? preview.entries as Array<Record<string, unknown>> : [];
         const counts = { added: 0, updated: 0, unchanged: 0, conflict: 0, removed: 0 };
         const pendingChanges: Array<Record<string, unknown>> = [];
@@ -138,16 +161,6 @@ export function createMcpServer(library: Library) {
           counts,
           changes: pendingChanges,
           error: null,
-        });
-      } catch (error) {
-        withErrors += 1;
-        targets.push({
-          target,
-          status: 'error',
-          hasDeliveryRecords: false,
-          counts: { added: 0, updated: 0, unchanged: 0, conflict: 0, removed: 0 },
-          changes: [],
-          error: error instanceof Error ? error.message : String(error),
         });
       }
     }

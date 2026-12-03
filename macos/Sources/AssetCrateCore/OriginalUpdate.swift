@@ -219,14 +219,15 @@ extension LibraryStore {
             else { throw OriginalUpdateError.changed }
 
             do {
+                let hasAlphaValue: Int? = prepared.media.hasAlpha.map { $0 ? 1 : 0 }
                 try queue.write { db in
                     try db.execute(sql: """
                         UPDATE assets SET size = ?, width = ?, height = ?, thumbnail_path = ?, file_identity = ?,
-                            sha256 = ?, file_status = 'ok', generation_json = ?, duration_ms = ?, file_modified = ?, file_changed = ?
+                            sha256 = ?, file_status = 'ok', generation_json = ?, duration_ms = ?, file_modified = ?, file_changed = ?, has_alpha = ?
                         WHERE id = ?
                         """, arguments: [published.size, prepared.media.width, prepared.media.height, thumbnailPath,
                                           published.identity, prepared.hash, prepared.generation, prepared.media.durationMS,
-                                          published.modification, published.change, id])
+                                          published.modification, published.change, hasAlphaValue, id])
                     try version?.confirm(for: id, db: db)
                     try onCommit?(db, version?.number)
                     try update.setPhase(.committed, db: db)

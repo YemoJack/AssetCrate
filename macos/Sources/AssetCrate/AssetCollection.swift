@@ -25,6 +25,7 @@ enum GridMode: String, CaseIterable, Identifiable {
 struct AssetCollection: NSViewRepresentable {
     let snapshot: LibrarySnapshot
     let assets: [LibraryAsset]
+    let assetsRevision: UInt64
     let loader: ImageLoader
     let mode: GridMode
     let tileWidth: CGFloat
@@ -106,13 +107,12 @@ struct AssetCollection: NSViewRepresentable {
             let previous = input
             let firstLoad = !loaded
             let viewChanged = previous.mode != next.mode
-            let assetsChanged = firstLoad || previous.assets != next.assets
+            let assetsChanged = firstLoad || previous.assetsRevision != next.assetsRevision
             let positionChanged = firstLoad || (assetsChanged && !previous.assets.lazy.map(\.id).elementsEqual(next.assets.lazy.map(\.id)))
             let libraryChanged = previous.snapshot.indexURL != next.snapshot.indexURL
-            let cardChanged = assetsChanged || previous.loader !== next.loader ||
-                previous.snapshot.projectCountByAsset != next.snapshot.projectCountByAsset
-            let editedInPlace = positionChanged && !firstLoad && !libraryChanged && previous.scope == next.scope &&
-                previous.snapshot.assets != next.snapshot.assets
+            let snapshotChanged = firstLoad || previous.snapshot.revision != next.snapshot.revision
+            let cardChanged = assetsChanged || snapshotChanged || previous.loader !== next.loader
+            let editedInPlace = positionChanged && !firstLoad && !libraryChanged && previous.scope == next.scope && snapshotChanged
             if positionChanged || viewChanged || previous.tileWidth != next.tileWidth { collection.clearHover() }
             if assetsChanged || (next.mode == .masonry && cachedAspectRatios.count != next.assets.count) {
                 cachedAspectRatios = next.mode == .masonry ? next.assets.map(AssetGridLayout.aspectRatio(for:)) : []
@@ -550,6 +550,12 @@ private final class AssetItem: NSCollectionViewItem {
         if isViewLoaded { refreshAppearance() }
     }
 
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
+
     func configure(_ asset: LibraryAsset, mode: GridMode, snapshot: LibrarySnapshot, loader: ImageLoader) {
         let count = snapshot.projectCountByAsset[asset.id, default: 0]
         let previous = configuration
@@ -558,17 +564,26 @@ private final class AssetItem: NSCollectionViewItem {
         configuration = next
         _ = view
         if self.mode != mode { relayout(mode) }
-        overlayTitle.stringValue = asset.name
-        listName.stringValue = asset.name
         view.setAccessibilityLabel(asset.name)
         view.setAccessibilityIdentifier(asset.name)
         let dimensions: String? = [.image, .video].contains(asset.mediaKind) && asset.width > 0 && asset.height > 0 ? "\(asset.width)×\(asset.height)" : nil
         let duration = asset.durationMS.map(assetDuration)
-        let size = ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file)
-        let format = asset.mimeType.components(separatedBy: "/").last?.uppercased() ?? ""
-        let stars = asset.rating > 0 ? String(repeating: "★", count: asset.rating) : nil
-        overlayMeta.stringValue = [dimensions, duration, format.isEmpty ? size : format, stars].compactMap { $0 }.joined(separator: "  ")
-        info.stringValue = ([dimensions, duration, size, format].compactMap { $0 } + asset.tags).joined(separator: "  ·  ")
+        let format: String
+        if let slash = asset.mimeType.lastIndex(of: "/") {
+            format = asset.mimeType[asset.mimeType.index(after: slash)...].uppercased()
+        } else {
+            format = asset.mimeType.uppercased()
+        }
+        if mode == .list {
+            listName.stringValue = asset.name
+            let size = Self.byteFormatter.string(fromByteCount: asset.size)
+            info.stringValue = ([dimensions, duration, size, format].compactMap { $0 } + asset.tags).joined(separator: "  ·  ")
+        } else {
+            overlayTitle.stringValue = asset.name
+            let formatOrSize = format.isEmpty ? Self.byteFormatter.string(fromByteCount: asset.size) : format
+            let stars = asset.rating > 0 ? String(repeating: "★", count: asset.rating) : nil
+            overlayMeta.stringValue = [dimensions, duration, formatOrSize, stars].compactMap { $0 }.joined(separator: "  ")
+        }
         if previous?.asset.favorite != asset.favorite || previous?.projectCount != count {
             badges.arrangedSubviews.forEach { $0.removeFromSuperview() }
             if asset.favorite { addBadge("star.fill", "已收藏", .systemYellow) }

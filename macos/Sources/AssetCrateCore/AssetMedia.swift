@@ -69,6 +69,7 @@ struct PreparedMedia: Sendable {
     var height = 0
     var durationMS: Int64?
     var thumbnail: Data?
+    var hasAlpha: Bool?
 }
 
 public enum AssetMedia {

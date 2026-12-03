@@ -1,6 +1,8 @@
+import CryptoKit
 import Darwin
 import Foundation
 import GRDB
+import os
 
 public struct AssetVersion: Codable, Equatable, Identifiable, Sendable {
     public enum Source: String, Codable, Sendable {
@@ -206,23 +208,74 @@ struct VersionStorage {
 
     static func recover(in queue: DatabaseQueue, index: URL, assetID: String? = nil) throws {
         let (_, assets) = try queue.read { try LibraryStore.vaultLocation(db: $0, profile: index.deletingLastPathComponent()) }
-        let dirty = try queue.read { db in
-            try Row.fetchAll(db, sql: """
+        let work: [(asset: LibraryAsset, storage: VersionStorage, history: AssetVersionHistory)] = try queue.read { db in
+            let dirtyAssets = try Row.fetchAll(db, sql: """
                 SELECT assets.* FROM assets JOIN assetcrate_version_dirty ON assetcrate_version_dirty.asset_id = assets.id
                 WHERE (? IS NULL OR assets.id = ?) ORDER BY assets.id
                 """, arguments: [assetID, assetID]).map(LibraryAsset.init)
-        }
-        for asset in dirty {
-            guard let storage = VersionStorage(asset: asset, assets: assets),
-                  let history = try queue.read({ try self.history(for: asset.id, db: $0) })
-            else { throw AssetVersionError.invalidManifest }
-            try storage.write(history)
-            try flushPortableAsset(asset.id, in: assets, queue: queue)
-            try storage.prune(keeping: Set(history.versions.map(\.objectPath)))
-            try queue.write { db in
-                try db.execute(sql: "DELETE FROM assetcrate_version_dirty WHERE asset_id = ?", arguments: [asset.id])
+            guard !dirtyAssets.isEmpty else { return [] }
+            let ids = dirtyAssets.map(\.id)
+            var versionsByAsset: [String: [AssetVersion]] = [:]
+            versionsByAsset.reserveCapacity(ids.count)
+            let chunkSize = 500
+            var offset = 0
+            while offset < ids.count {
+                let end = min(offset + chunkSize, ids.count)
+                let slice = ids[offset..<end]
+                let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ", ")
+                let cursor = try Row.fetchCursor(db, sql: """
+                    SELECT asset_id, version, object_path, sha256, size, width, height, duration_ms, source, created_at, note, restored_from
+                    FROM asset_versions WHERE asset_id IN (\(placeholders)) ORDER BY asset_id, version
+                    """, arguments: StatementArguments(slice))
+                while let row = try cursor.next() {
+                    let aid: String = row[0]
+                    versionsByAsset[aid, default: []].append(AssetVersion(row: row))
+                }
+                offset = end
+            }
+            return try dirtyAssets.map { asset in
+                guard let storage = VersionStorage(asset: asset, assets: assets),
+                      let current = asset.currentVersion else { throw AssetVersionError.invalidManifest }
+                let history = AssetVersionHistory(assetID: asset.id, current: current,
+                                                  versions: versionsByAsset[asset.id] ?? [])
+                return (asset, storage, history)
             }
         }
+        guard !work.isEmpty else { return }
+
+        if work.count == 1 {
+            let item = work[0]
+            try item.storage.write(item.history)
+            try item.storage.prune(keeping: Set(item.history.versions.map(\.objectPath)))
+        } else {
+            let workerCount = min(8, work.count)
+            let nextIdx = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let firstError = OSAllocatedUnfairLock<Error?>(initialState: nil)
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                while true {
+                    if firstError.withLock({ $0 != nil }) { return }
+                    let idx = nextIdx.withLock { i -> Int in
+                        let cur = i; i += 1; return cur
+                    }
+                    guard idx < work.count else { return }
+                    let item = work[idx]
+                    do {
+                        try item.storage.write(item.history, encoder: encoder)
+                        try item.storage.prune(keeping: Set(item.history.versions.map(\.objectPath)))
+                    } catch {
+                        firstError.withLock { if $0 == nil { $0 = error } }
+                        return
+                    }
+                }
+            }
+            if let error = firstError.withLock({ $0 }) { throw error }
+        }
+
+        let ids = work.map(\.asset.id)
+        let flushResult = try flushPortableAssets(ids, in: assets, queue: queue, alsoClearVersionDirty: true)
+        if let firstError = flushResult.firstError { throw firstError }
     }
 
     func readHistory(for id: String) throws -> (AssetVersionHistory, FileState)? {
@@ -269,10 +322,11 @@ struct VersionStorage {
         }
         let staged = objects.appendingPathComponent(".assetcrate-\(newIdentifier())")
         defer { try? removeStagedFile(staged) }
-        try cloneOrCopy(source, to: staged)
-        guard chmod(staged.path, 0o444) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let cloned = try cloneOrCopyWithHashCheck(source, to: staged, expectedHash: version.sha256, mode: 0o444)
+        if cloned {
+            guard chmod(staged.path, 0o444) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
         guard let copied = try originalFileState(staged), copied.size == version.size,
-              try sha256(staged) == version.sha256, try copied.matches(staged),
               try state.revalidateSource(source, hash: version.sha256) != nil
         else { throw OriginalUpdateError.changed }
         guard renamex_np(staged.path, object.path, UInt32(RENAME_EXCL)) == 0 else {
@@ -280,11 +334,17 @@ struct VersionStorage {
         }
     }
 
-    func write(_ history: AssetVersionHistory) throws {
+    func write(_ history: AssetVersionHistory, encoder providedEncoder: JSONEncoder? = nil) throws {
         try requireDirectory(root, create: false)
         if let info = try statIfPresent(manifest), !isType(info, S_IFREG) { throw AssetVersionError.invalidManifest }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let encoder: JSONEncoder
+        if let providedEncoder {
+            encoder = providedEncoder
+        } else {
+            let created = JSONEncoder()
+            created.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            encoder = created
+        }
         try encoder.encode(history).write(to: manifest, options: .atomic)
     }
 
@@ -324,6 +384,97 @@ struct VersionStorage {
             (48...57).contains($0) || (97...102).contains($0)
         }
     }
+}
+
+func hexDigest(_ digest: SHA256.Digest) -> String {
+    let hexChars: [UInt8] = Array("0123456789abcdef".utf8)
+    var bytes = [UInt8](repeating: 0, count: 64)
+    var offset = 0
+    for byte in digest {
+        bytes[offset] = hexChars[Int(byte >> 4)]
+        bytes[offset + 1] = hexChars[Int(byte & 0x0F)]
+        offset += 2
+    }
+    return String(decoding: bytes, as: UTF8.self)
+}
+
+/// Copies `source` to `destination` in a single streaming pass while computing its SHA-256 digest.
+func copyAndHash(_ source: URL, to destination: URL, mode: mode_t? = nil, ensureWritable: Bool = false) throws -> String {
+    let srcFD = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard srcFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    defer { Darwin.close(srcFD) }
+    var srcInfo = stat()
+    guard fstat(srcFD, &srcInfo) == 0, isType(srcInfo, S_IFREG) else { throw ImportError.sourceChanged }
+
+    let createMode: mode_t
+    if let mode {
+        createMode = mode
+    } else {
+        let base = srcInfo.st_mode & 0o777
+        createMode = ensureWritable ? (base | 0o200) : base
+    }
+    let dstFD = Darwin.open(destination.path, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC, createMode)
+    guard dstFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    var completed = false
+    defer {
+        Darwin.close(dstFD)
+        if !completed { _ = unlink(destination.path) }
+    }
+
+    var buffer = [UInt8](repeating: 0, count: 256 * 1024)
+    var hasher = SHA256()
+    while true {
+        try Task.checkCancellation()
+        let readCount = buffer.withUnsafeMutableBytes { ptr in
+            Darwin.read(srcFD, ptr.baseAddress, ptr.count)
+        }
+        if readCount < 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if readCount == 0 { break }
+        buffer.withUnsafeBytes { ptr in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: ptr.prefix(readCount)))
+        }
+        var writtenTotal = 0
+        while writtenTotal < readCount {
+            let written = buffer.withUnsafeBytes { ptr in
+                Darwin.write(dstFD, ptr.baseAddress!.advanced(by: writtenTotal), readCount - writtenTotal)
+            }
+            if written < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            writtenTotal += written
+        }
+    }
+    if let mode, fchmod(dstFD, mode) != 0 {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    } else if ensureWritable, (srcInfo.st_mode & 0o200) == 0, fchmod(dstFD, createMode) != 0 {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    completed = true
+    return hexDigest(hasher.finalize())
+}
+
+/// Attempts an atomic APFS `clonefile`; on cross-volume/non-APFS fallback performs a single-pass
+/// copy+SHA-256 and verifies the copied bytes match `expectedHash`. Returns `true` if cloned via APFS.
+func cloneOrCopyWithHashCheck(_ source: URL, to destination: URL, expectedHash: String,
+                              mode: mode_t? = nil, ensureWritable: Bool = false) throws -> Bool {
+    if clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 {
+        if ensureWritable, let info = try statIfPresent(destination), info.st_mode & 0o200 == 0,
+           chmod(destination.path, (info.st_mode & 0o777) | 0o200) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return true
+    }
+    let code = errno
+    guard code == EXDEV || code == ENOTSUP || code == ENOSYS || code == EINVAL else {
+        throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    }
+    let copiedHash = try copyAndHash(source, to: destination, mode: mode, ensureWritable: ensureWritable)
+    guard copiedHash == expectedHash else { throw ImportError.sourceChanged }
+    return false
 }
 
 func cloneOrCopy(_ source: URL, to destination: URL) throws {

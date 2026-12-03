@@ -95,21 +95,21 @@ function executable() {
   throw new Error('Build the AssetCrate macOS app or set ASSETCRATE_LIBRARY_CLI to its assetcrate-library helper.');
 }
 
-function callHelper(
+function callHelper<T = Record<string, unknown>>(
   index: string,
-  command: 'propose' | 'propose-import' | 'propose-update-original' | 'apply' | 'undo' | 'sync',
+  command: 'propose' | 'propose-import' | 'propose-update-original' | 'apply' | 'undo' | 'sync' | 'sync-status-batch',
   batchId?: string,
   input?: unknown,
 ) {
   const args = batchId ? [command, index, batchId] : [command, index];
-  return new Promise<Record<string, unknown>>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     const child = execFile(executable(), args, { timeout: 300_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) {
         reject(new Error(stderr.trim() || 'The AssetCrate library command failed.'));
         return;
       }
       try {
-        resolve(JSON.parse(stdout));
+        resolve(JSON.parse(stdout) as T);
       } catch {
         reject(new Error('The AssetCrate library helper returned invalid JSON.'));
       }
@@ -119,13 +119,21 @@ function callHelper(
   });
 }
 
+export type BatchSyncPreviewItem = {
+  preview: Record<string, unknown> | null;
+  error: string | null;
+};
+
 export function libraryCommands(library: Library) {
   return {
-    propose: (input: z.infer<typeof proposalInput>) => callHelper(library.info().indexPath, 'propose', undefined, input),
-    proposeImport: (input: z.infer<typeof importProposalInput>) => callHelper(library.info().indexPath, 'propose-import', undefined, input),
-    proposeOriginalUpdate: (input: z.infer<typeof originalUpdateProposalInput>) => callHelper(library.info().indexPath, 'propose-update-original', undefined, input),
-    apply: (batchId: string) => callHelper(library.info().indexPath, 'apply', batchId),
-    undo: (batchId: string) => callHelper(library.info().indexPath, 'undo', batchId),
-    sync: (input: z.infer<typeof syncInput>) => callHelper(library.info().indexPath, 'sync', undefined, input),
+    propose: (input: z.infer<typeof proposalInput>) => callHelper(library.indexPath(), 'propose', undefined, input),
+    proposeImport: (input: z.infer<typeof importProposalInput>) => callHelper(library.indexPath(), 'propose-import', undefined, input),
+    proposeOriginalUpdate: (input: z.infer<typeof originalUpdateProposalInput>) => callHelper(library.indexPath(), 'propose-update-original', undefined, input),
+    apply: (batchId: string) => callHelper(library.indexPath(), 'apply', batchId),
+    undo: (batchId: string) => callHelper(library.indexPath(), 'undo', batchId),
+    sync: (input: z.infer<typeof syncInput>) => callHelper(library.indexPath(), 'sync', undefined, input),
+    syncStatusBatch: (inputs: Array<z.infer<typeof syncInput>>) => (
+      callHelper<BatchSyncPreviewItem[]>(library.indexPath(), 'sync-status-batch', undefined, inputs)
+    ),
   };
 }

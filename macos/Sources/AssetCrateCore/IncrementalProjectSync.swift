@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import GRDB
+import os
 
 public struct ProjectSyncPreference: Sendable {
     public let destination: String
@@ -39,6 +40,35 @@ public struct ProjectSyncPreview: Encodable, Sendable {
                  sourceVersion, targetVersion, deliveredVersion, detail, canOverwrite,
                  variant, deliveryMode, outputWidth, outputHeight
         }
+
+        fileprivate func matchesPreview(_ expected: Entry) -> Bool {
+            guard assetId == expected.assetId,
+                  name == expected.name,
+                  path == expected.path,
+                  sourceSha256 == expected.sourceSha256,
+                  targetSha256 == expected.targetSha256,
+                  deliveredSha256 == expected.deliveredSha256,
+                  sourceVersion == expected.sourceVersion,
+                  deliveredVersion == expected.deliveredVersion,
+                  detail == expected.detail,
+                  canOverwrite == expected.canOverwrite,
+                  variant == expected.variant,
+                  deliveryMode == expected.deliveryMode,
+                  targetIdentity == expected.targetIdentity,
+                  canReleasePath == expected.canReleasePath else {
+                return false
+            }
+            if status == expected.status && targetVersion == expected.targetVersion {
+                return true
+            }
+            // Analytical preview for transformed outputs with an unmodified prior target predicts `.updated`.
+            // If the newly rendered payload happens to match the target bytes identically, `.unchanged` is strictly safe.
+            if deliveryMode == .transformed, expected.status == .updated, status == .unchanged,
+               targetSha256 != nil, targetSha256 == deliveredSha256 {
+                return true
+            }
+            return false
+        }
     }
 
     public let request: ProjectSyncRequest
@@ -46,8 +76,21 @@ public struct ProjectSyncPreview: Encodable, Sendable {
     public let hasDeliveryRecords: Bool
     fileprivate let rootIdentity: String
     fileprivate let index: URL
+    fileprivate let cachedPayloads: [CachedPayloadKey: RenderedSyncPayload]
 
     private enum CodingKeys: String, CodingKey { case request, entries, hasDeliveryRecords }
+}
+
+private struct CachedPayloadKey: Hashable, Sendable {
+    let assetId: String
+    let variantKey: String
+    let sourceSha256: String
+    let transformSignature: String
+}
+
+public struct BatchProjectSyncPreviewItem: Encodable, Sendable {
+    public let preview: ProjectSyncPreview?
+    public let error: String?
 }
 
 public struct IncrementalProjectSyncResult: Encodable, Sendable {
@@ -123,9 +166,95 @@ extension LibraryStore {
             let context = try ProjectSyncContext(resolved, library: snapshot(db: db, index: index))
             return (context, try SyncHistory.load(for: context.request, db: db))
         }
-        let plan = try context.plan(using: history, keepPayload: false)
+        let plan = try context.plan(using: history, keepPayload: false, cachedPayloads: [:])
+        var cachedPayloads: [CachedPayloadKey: RenderedSyncPayload] = [:]
+        var cachedBytes = 0
+        let maxCacheBytes = 64 * 1024 * 1024
+        for candidate in plan {
+            guard let data = candidate.renderedData,
+                  let sourceHash = candidate.source?.hash,
+                  let hash = candidate.outputHash,
+                  let mime = candidate.mimeType,
+                  let width = candidate.outputWidth,
+                  let height = candidate.outputHeight,
+                  cachedBytes + data.count <= maxCacheBytes else { continue }
+            let key = CachedPayloadKey(
+                assetId: candidate.entry.assetId,
+                variantKey: candidate.entry.variant ?? "",
+                sourceSha256: sourceHash,
+                transformSignature: candidate.transformSignature
+            )
+            cachedPayloads[key] = RenderedSyncPayload(data: data, sha256: hash, mimeType: mime, width: width, height: height)
+            cachedBytes += data.count
+        }
         return ProjectSyncPreview(request: context.request, entries: plan.map(\.entry), hasDeliveryRecords: !history.isEmpty,
-                                  rootIdentity: context.rootIdentity, index: index)
+                                  rootIdentity: context.rootIdentity, index: index, cachedPayloads: cachedPayloads)
+    }
+
+    public static func previewProjectSyncBatch(_ requests: [ProjectSyncRequest], in location: URL) throws -> [BatchProjectSyncPreviewItem] {
+        guard !requests.isEmpty else { return [] }
+        let index = try existingIndex(location)
+        let (library, preparedInputs): (LibrarySnapshot, [Result<(ProjectSyncRequest, [SyncHistory.DeliveryKey: SyncHistory.Delivery]), Error>]) = try reader(index).read { db in
+            guard try !OriginalUpdate.needsRecovery(in: db), try !VersionStorage.needsRecovery(in: db) else {
+                throw ProjectSyncError.libraryRecovery
+            }
+            let snap = try snapshot(db: db, index: index)
+            let items = requests.map { req -> Result<(ProjectSyncRequest, [SyncHistory.DeliveryKey: SyncHistory.Delivery]), Error> in
+                do {
+                    let resolved = try resolveProjectSyncRequest(req, db: db)
+                    let context = try ProjectSyncContext(resolved, library: snap)
+                    let history = try SyncHistory.load(for: context.request, db: db)
+                    return .success((resolved, history))
+                } catch {
+                    return .failure(error)
+                }
+            }
+            return (snap, items)
+        }
+
+        func buildPreview(_ idx: Int) -> BatchProjectSyncPreviewItem {
+            switch preparedInputs[idx] {
+            case .failure(let error):
+                return BatchProjectSyncPreviewItem(preview: nil, error: error.localizedDescription)
+            case .success(let (resolved, history)):
+                do {
+                    let context = try ProjectSyncContext(resolved, library: library)
+                    let plan = try context.plan(using: history, keepPayload: false, cachedPayloads: [:])
+                    let preview = ProjectSyncPreview(
+                        request: context.request,
+                        entries: plan.map(\.entry),
+                        hasDeliveryRecords: !history.isEmpty,
+                        rootIdentity: context.rootIdentity,
+                        index: index,
+                        cachedPayloads: [:]
+                    )
+                    return BatchProjectSyncPreviewItem(preview: preview, error: nil)
+                } catch {
+                    return BatchProjectSyncPreviewItem(preview: nil, error: error.localizedDescription)
+                }
+            }
+        }
+
+        if requests.count == 1 {
+            return [buildPreview(0)]
+        }
+
+        var results: [BatchProjectSyncPreviewItem?] = Array(repeating: nil, count: requests.count)
+        let resultsLock = OSAllocatedUnfairLock<[BatchProjectSyncPreviewItem?]>(initialState: results)
+        let workerCount = min(4, requests.count)
+        let nextIdx = OSAllocatedUnfairLock<Int>(initialState: 0)
+        DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+            while true {
+                let idx = nextIdx.withLock { i -> Int in
+                    let cur = i; i += 1; return cur
+                }
+                guard idx < requests.count else { return }
+                let item = buildPreview(idx)
+                resultsLock.withLock { $0[idx] = item }
+            }
+        }
+        results = resultsLock.withLock { $0 }
+        return results.map { $0 ?? BatchProjectSyncPreviewItem(preview: nil, error: ProjectSyncError.changed.localizedDescription) }
     }
 
     public static func syncProjectIncrementally(_ request: ProjectSyncRequest, in location: URL) throws -> IncrementalProjectSyncResult {
@@ -190,7 +319,26 @@ extension LibraryStore {
         }
         return try withProjectSyncDestination(root) { identity in
             try withWritableIndex(location, mirror: false) { index, queue in
-                try queue.write { try SyncHistory.createSchema(in: $0) }
+                let needsSyncSchema = try queue.read { db -> Bool in
+                    let tables = try existingTables(in: db)
+                    guard tables.contains("assetcrate_sync_preferences"),
+                          tables.contains("assetcrate_sync_targets"),
+                          tables.contains("assetcrate_sync_deliveries") else { return true }
+                    let cols = Set(try db.columns(in: "assetcrate_sync_deliveries").map(\.name))
+                    guard cols.contains("variant_key") else { return true }
+                    return try Bool.fetchOne(db, sql: """
+                        SELECT EXISTS (
+                            SELECT 1 FROM assetcrate_sync_preferences p
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM assetcrate_sync_targets t
+                                WHERE t.project_id = p.project_id AND t.category_id = p.category_id AND t.destination = p.destination
+                            )
+                        )
+                        """) == true
+                }
+                if needsSyncSchema {
+                    try queue.write { try SyncHistory.createSchema(in: $0) }
+                }
                 let context = try queue.read { db in
                     let resolved = try resolveProjectSyncRequest(request, db: db)
                     return try ProjectSyncContext(resolved, library: snapshot(db: db, index: index))
@@ -206,55 +354,181 @@ extension LibraryStore {
         try withIncrementalSync(request, in: location) { context, queue in
             if let preview { try context.validate(preview) }
             let history = try queue.read { try SyncHistory.load(for: context.request, db: $0) }
-            let plan = try context.plan(using: history, keepPayload: true)
+            let plan = try context.plan(using: history, keepPayload: true, cachedPayloads: preview?.cachedPayloads ?? [:])
             let expected = preview.map { Dictionary(uniqueKeysWithValues: $0.entries.map { ($0.id, $0) }) }
             let released = plan.map(\.entry).filter(\.canReleasePath)
             try queue.write { db in
                 // Release the old reservation before publishing any file that reuses its path.
                 for entry in released {
                     try Task.checkCancellation()
-                    if let expected, expected[entry.id] != entry { throw ProjectSyncError.changed }
+                    if let expected, let expectedEntry = expected[entry.id] {
+                        guard entry.matchesPreview(expectedEntry) else { throw ProjectSyncError.changed }
+                    } else if expected != nil {
+                        throw ProjectSyncError.changed
+                    }
                     guard try context.deliveryIsMissing(at: entry.path) else { throw ProjectSyncError.changed }
                 }
                 try SyncHistory.remove(released, for: context.request, db: db)
                 try SyncHistory.remember(context.request, db: db)
             }
             var result = IncrementalProjectSyncResult()
-            var verified: [DeliveredSyncFile] = []
+            let stagingPool = SyncStagingPool()
+            defer { stagingPool.cleanup() }
+
+            enum PlanDisposition {
+                case deliver(SyncCandidate)
+                case removed
+                case skipped(String?)
+                case failed(String)
+            }
+
+            var dispositions: [PlanDisposition] = []
+            dispositions.reserveCapacity(plan.count)
+            var deliverIndices: [Int] = []
+            deliverIndices.reserveCapacity(plan.count)
+
             for candidate in plan {
                 try Task.checkCancellation()
                 let entry = candidate.entry
-                do {
-                    if let expected, expected[entry.id] != entry { throw ProjectSyncError.changed }
-                    if entry.status == .removed {
-                        result.removed += 1
+                if let expected {
+                    guard let expectedEntry = expected[entry.id], entry.matchesPreview(expectedEntry) else {
+                        dispositions.append(.failed("\(entry.name) · \(entry.path) · \(ProjectSyncError.changed.localizedDescription)"))
                         continue
                     }
-                    if entry.status == .conflict && !assetIDs.contains(entry.id) {
-                        result.skipped += 1
-                        if let detail = entry.detail { result.problems.append("\(entry.name) · \(entry.path) · \(detail)") }
-                        continue
-                    }
+                }
+                if entry.status == .removed {
+                    dispositions.append(.removed)
+                    continue
+                }
+                if entry.status == .conflict && !assetIDs.contains(entry.id) {
+                    let message = entry.detail.map { "\(entry.name) · \(entry.path) · \($0)" }
+                    dispositions.append(.skipped(message))
+                    continue
+                }
+                deliverIndices.append(dispositions.count)
+                dispositions.append(.deliver(candidate))
+            }
 
-                    let delivery = try context.deliver(candidate)
-                    try queue.write {
-                        try SyncHistory.record(delivery.resource, sourceHash: delivery.source.hash,
-                                               transformSignature: candidate.transformSignature,
-                                               for: context.request, db: $0)
+            // Deliver files concurrently across disjoint target paths.
+            var deliveryOutcomes: [Result<DeliveredSyncFile, Error>?] = Array(repeating: nil, count: plan.count)
+            if deliverIndices.count == 1 {
+                let idx = deliverIndices[0]
+                if case .deliver(let candidate) = dispositions[idx] {
+                    do {
+                        try Task.checkCancellation()
+                        deliveryOutcomes[idx] = .success(try context.deliver(candidate, stagingPool: stagingPool))
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        deliveryOutcomes[idx] = .failure(error)
                     }
-                    verified.append(delivery)
-                    result.resources.append(delivery.resource)
-                    switch entry.status {
-                    case .added: result.added += 1
-                    case .unchanged: result.unchanged += 1
-                    case .updated, .conflict: result.updated += 1
-                    case .removed: break
+                }
+            } else if deliverIndices.count > 1 {
+                let workerCount = min(8, deliverIndices.count)
+                let nextJob = OSAllocatedUnfairLock<Int>(initialState: 0)
+                let outcomesLock = OSAllocatedUnfairLock<[Result<DeliveredSyncFile, Error>?]>(initialState: deliveryOutcomes)
+                let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+                DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                    while true {
+                        if cancelledFlag.withLock({ $0 }) || Task.isCancelled {
+                            cancelledFlag.withLock { $0 = true }
+                            return
+                        }
+                        let job = nextJob.withLock { i -> Int in
+                            let cur = i; i += 1; return cur
+                        }
+                        guard job < deliverIndices.count else { return }
+                        let idx = deliverIndices[job]
+                        guard case .deliver(let candidate) = dispositions[idx] else { continue }
+                        do {
+                            let delivered = try context.deliver(candidate, stagingPool: stagingPool)
+                            outcomesLock.withLock { $0[idx] = .success(delivered) }
+                        } catch is CancellationError {
+                            cancelledFlag.withLock { $0 = true }
+                            return
+                        } catch {
+                            outcomesLock.withLock { $0[idx] = .failure(error) }
+                        }
                     }
-                } catch is CancellationError {
-                    throw CancellationError()
+                }
+                if cancelledFlag.withLock({ $0 }) || Task.isCancelled { throw CancellationError() }
+                deliveryOutcomes = outcomesLock.withLock { $0 }
+            }
+
+            // Record all successful deliveries into SQLite in ONE batched WAL commit (with per-item SAVEPOINT fallback).
+            var pendingRecords: [(index: Int, candidate: SyncCandidate, delivery: DeliveredSyncFile)] = []
+            pendingRecords.reserveCapacity(deliverIndices.count)
+            for idx in deliverIndices {
+                guard case .deliver(let candidate) = dispositions[idx],
+                      case .success(let delivery) = deliveryOutcomes[idx] else { continue }
+                pendingRecords.append((idx, candidate, delivery))
+            }
+
+            var recordErrors: [Int: Error] = [:]
+            if !pendingRecords.isEmpty {
+                do {
+                    try queue.write { db in
+                        for item in pendingRecords {
+                            try SyncHistory.record(item.delivery.resource, sourceHash: item.delivery.source.hash,
+                                                   transformSignature: item.candidate.transformSignature,
+                                                   for: context.request, db: db)
+                        }
+                    }
                 } catch {
+                    // Fallback: isolate per-item failures via SQLite savepoints in one transaction.
+                    try queue.write { db in
+                        for item in pendingRecords {
+                            do {
+                                try db.inSavepoint {
+                                    try SyncHistory.record(item.delivery.resource, sourceHash: item.delivery.source.hash,
+                                                           transformSignature: item.candidate.transformSignature,
+                                                           for: context.request, db: db)
+                                    return .commit
+                                }
+                            } catch {
+                                recordErrors[item.index] = error
+                            }
+                        }
+                    }
+                }
+            }
+
+            var verified: [DeliveredSyncFile] = []
+            verified.reserveCapacity(pendingRecords.count)
+            for (idx, disposition) in dispositions.enumerated() {
+                switch disposition {
+                case .removed:
+                    result.removed += 1
+                case .skipped(let message):
                     result.skipped += 1
-                    result.problems.append("\(entry.name) · \(entry.path) · \(error.localizedDescription)")
+                    if let message { result.problems.append(message) }
+                case .failed(let message):
+                    result.skipped += 1
+                    result.problems.append(message)
+                case .deliver(let candidate):
+                    let entry = candidate.entry
+                    if let recordError = recordErrors[idx] {
+                        result.skipped += 1
+                        result.problems.append("\(entry.name) · \(entry.path) · \(recordError.localizedDescription)")
+                        continue
+                    }
+                    switch deliveryOutcomes[idx] {
+                    case .success(let delivery):
+                        verified.append(delivery)
+                        result.resources.append(delivery.resource)
+                        switch entry.status {
+                        case .added: result.added += 1
+                        case .unchanged: result.unchanged += 1
+                        case .updated, .conflict: result.updated += 1
+                        case .removed: break
+                        }
+                    case .failure(let error):
+                        result.skipped += 1
+                        result.problems.append("\(entry.name) · \(entry.path) · \(error.localizedDescription)")
+                    case nil:
+                        result.skipped += 1
+                        result.problems.append("\(entry.name) · \(entry.path) · \(ProjectSyncError.changed.localizedDescription)")
+                    }
                 }
             }
 
@@ -268,18 +542,62 @@ extension LibraryStore {
             guard context.request.manifest != nil else { return result }
             do {
                 var manifestResources: [ProjectSyncResult.Resource] = []
-                for delivery in verified {
-                    try Task.checkCancellation()
-                    do {
-                        guard try delivery.source.state.revalidateSource(delivery.source.url, hash: delivery.source.hash) != nil,
-                              try context.targetURL(for: delivery.resource.path, createParent: false).path == delivery.url.path,
-                              try delivery.state.revalidateSource(delivery.url, hash: delivery.resource.sha256) != nil
-                        else { throw ProjectSyncError.changed }
-                        manifestResources.append(delivery.resource)
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        result.problems.append("资源清单 · \(delivery.resource.path) · \(error.localizedDescription)")
+                manifestResources.reserveCapacity(verified.count)
+                if verified.count <= 4 {
+                    for delivery in verified {
+                        try Task.checkCancellation()
+                        do {
+                            guard try delivery.source.state.revalidateSource(delivery.source.url, hash: delivery.source.hash) != nil,
+                                  try context.targetURL(for: delivery.resource.path, createParent: false).path == delivery.url.path,
+                                  try delivery.state.revalidateSource(delivery.url, hash: delivery.resource.sha256) != nil
+                            else { throw ProjectSyncError.changed }
+                            manifestResources.append(delivery.resource)
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            result.problems.append("资源清单 · \(delivery.resource.path) · \(error.localizedDescription)")
+                        }
+                    }
+                } else {
+                    var checkResults: [Result<ProjectSyncResult.Resource, Error>?] = Array(repeating: nil, count: verified.count)
+                    let workerCount = min(8, verified.count)
+                    let nextJob = OSAllocatedUnfairLock<Int>(initialState: 0)
+                    let resultsLock = OSAllocatedUnfairLock<[Result<ProjectSyncResult.Resource, Error>?]>(initialState: checkResults)
+                    let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+                    DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                        while true {
+                            if cancelledFlag.withLock({ $0 }) || Task.isCancelled {
+                                cancelledFlag.withLock { $0 = true }
+                                return
+                            }
+                            let idx = nextJob.withLock { i -> Int in
+                                let cur = i; i += 1; return cur
+                            }
+                            guard idx < verified.count else { return }
+                            let delivery = verified[idx]
+                            do {
+                                guard try delivery.source.state.revalidateSource(delivery.source.url, hash: delivery.source.hash) != nil,
+                                      try context.targetURL(for: delivery.resource.path, createParent: false).path == delivery.url.path,
+                                      try delivery.state.revalidateSource(delivery.url, hash: delivery.resource.sha256) != nil
+                                else { throw ProjectSyncError.changed }
+                                resultsLock.withLock { $0[idx] = .success(delivery.resource) }
+                            } catch is CancellationError {
+                                cancelledFlag.withLock { $0 = true }
+                                return
+                            } catch {
+                                resultsLock.withLock { $0[idx] = .failure(error) }
+                            }
+                        }
+                    }
+                    if cancelledFlag.withLock({ $0 }) || Task.isCancelled { throw CancellationError() }
+                    checkResults = resultsLock.withLock { $0 }
+                    for (idx, check) in checkResults.enumerated() {
+                        switch check {
+                        case .success(let res): manifestResources.append(res)
+                        case .failure(let error):
+                            result.problems.append("资源清单 · \(verified[idx].resource.path) · \(error.localizedDescription)")
+                        case nil: break
+                        }
                     }
                 }
                 result.manifestPath = try context.writeManifest(for: manifestResources)
@@ -806,7 +1124,8 @@ private extension ProjectSyncContext {
         return priorExt == expectedExt
     }
 
-    func plan(using history: [SyncHistory.DeliveryKey: SyncHistory.Delivery], keepPayload: Bool) throws -> [SyncCandidate] {
+    func plan(using history: [SyncHistory.DeliveryKey: SyncHistory.Delivery], keepPayload: Bool,
+              cachedPayloads: [CachedPayloadKey: RenderedSyncPayload] = [:]) throws -> [SyncCandidate] {
         try checkRoot()
         let transform = request.effectiveTransform
         let activeAssetIDs = Set(candidates.map(\.id))
@@ -818,36 +1137,81 @@ private extension ProjectSyncContext {
             let variants: [PlannedDeliveryVariant]
         }
 
+        // Step 1: Confirm sync sources (verifying object hashes) & plan variants in parallel.
         var preps: [AssetPlanPrep] = []
+        if candidates.count <= 2 {
+            preps.reserveCapacity(candidates.count)
+            for asset in candidates {
+                try Task.checkCancellation()
+                do {
+                    let source = try confirmedSyncSource(asset, in: library)
+                    let variants = SyncImageTransformer.planVariants(for: asset, sourceURL: source.url, transform: transform)
+                    preps.append(.init(asset: asset, source: source, sourceError: nil, variants: variants))
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    preps.append(.init(asset: asset, source: nil, sourceError: error, variants: [
+                        .init(variantKey: "", filenameSuffix: "", factor: 1.0, mode: .original,
+                              outputExtension: nil, outputMimeType: asset.mimeType, passthroughReason: nil)
+                    ]))
+                }
+            }
+        } else {
+            let workerCount = min(8, candidates.count)
+            let nextIdx = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let prepResults = OSAllocatedUnfairLock<[AssetPlanPrep?]>(initialState: Array(repeating: nil, count: candidates.count))
+            let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                while true {
+                    if cancelledFlag.withLock({ $0 }) || Task.isCancelled {
+                        cancelledFlag.withLock { $0 = true }
+                        return
+                    }
+                    let idx = nextIdx.withLock { i -> Int in
+                        let cur = i; i += 1; return cur
+                    }
+                    guard idx < candidates.count else { return }
+                    let asset = candidates[idx]
+                    do {
+                        let source = try confirmedSyncSource(asset, in: library)
+                        let variants = SyncImageTransformer.planVariants(for: asset, sourceURL: source.url, transform: transform)
+                        let prep = AssetPlanPrep(asset: asset, source: source, sourceError: nil, variants: variants)
+                        prepResults.withLock { $0[idx] = prep }
+                    } catch is CancellationError {
+                        cancelledFlag.withLock { $0 = true }
+                        return
+                    } catch {
+                        let prep = AssetPlanPrep(asset: asset, source: nil, sourceError: error, variants: [
+                            .init(variantKey: "", filenameSuffix: "", factor: 1.0, mode: .original,
+                                  outputExtension: nil, outputMimeType: asset.mimeType, passthroughReason: nil)
+                        ])
+                        prepResults.withLock { $0[idx] = prep }
+                    }
+                }
+            }
+            if cancelledFlag.withLock({ $0 }) || Task.isCancelled { throw CancellationError() }
+            preps = prepResults.withLock { $0.compactMap { $0 } }
+        }
+
         var activeKeys: Set<SyncHistory.DeliveryKey> = []
         var keepPriorKeys: Set<SyncHistory.DeliveryKey> = []
-
-        for asset in candidates {
-            try Task.checkCancellation()
-            do {
-                let source = try confirmedSyncSource(asset, in: library)
-                let variants = SyncImageTransformer.planVariants(for: asset, sourceURL: source.url, transform: transform)
-                for variant in variants {
-                    let key = SyncHistory.DeliveryKey(assetId: asset.id, variantKey: variant.variantKey)
+        for prep in preps {
+            if prep.sourceError != nil {
+                let key = SyncHistory.DeliveryKey(assetId: prep.asset.id, variantKey: "")
+                activeKeys.insert(key)
+                if history[key] != nil { keepPriorKeys.insert(key) }
+            } else {
+                for variant in prep.variants {
+                    let key = SyncHistory.DeliveryKey(assetId: prep.asset.id, variantKey: variant.variantKey)
                     activeKeys.insert(key)
-                    if let prior = history[key], canKeepPriorPath(prior, asset: asset, variant: variant) {
+                    if let prior = history[key], canKeepPriorPath(prior, asset: prep.asset, variant: variant) {
                         keepPriorKeys.insert(key)
                     }
                 }
-                preps.append(.init(asset: asset, source: source, sourceError: nil, variants: variants))
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                let key = SyncHistory.DeliveryKey(assetId: asset.id, variantKey: "")
-                activeKeys.insert(key)
-                if history[key] != nil { keepPriorKeys.insert(key) }
-                preps.append(.init(asset: asset, source: nil, sourceError: error, variants: [
-                    .init(variantKey: "", filenameSuffix: "", factor: 1.0, mode: .original,
-                          outputExtension: nil, outputMimeType: asset.mimeType, passthroughReason: nil)
-                ]))
             }
         }
 
+        // Step 2: Deterministic sequential path reservation & removed entry detection.
         var removed: [SyncCandidate] = []
         var usedPaths: Set<String> = []
         for (key, record) in history.sorted(by: { $0.key < $1.key }) {
@@ -884,9 +1248,26 @@ private extension ProjectSyncContext {
             )))
         }
 
-        var output: [SyncCandidate] = []
+        struct PlannedVariantJob {
+            let variant: PlannedDeliveryVariant
+            let prior: SyncHistory.Delivery?
+            let signature: String
+            let variantTag: String?
+            let path: String
+            let pathError: Error?
+        }
+
+        struct PlannedAssetJob {
+            let prep: AssetPlanPrep
+            let variants: [PlannedVariantJob]
+        }
+
+        var assetJobs: [PlannedAssetJob] = []
+        assetJobs.reserveCapacity(preps.count)
         for prep in preps {
             let asset = prep.asset
+            var variantJobs: [PlannedVariantJob] = []
+            variantJobs.reserveCapacity(prep.variants.count)
             for variant in prep.variants {
                 try Task.checkCancellation()
                 let key = SyncHistory.DeliveryKey(assetId: asset.id, variantKey: variant.variantKey)
@@ -896,49 +1277,181 @@ private extension ProjectSyncContext {
                                                     variantKey: variant.variantKey,
                                                     transformed: variant.mode == .transformed)
                 let variantTag = variant.variantKey.isEmpty ? nil : variant.variantKey
-                var path = keepPath ? (prior?.path ?? "") : ""
-                do {
-                    if let sourceError = prep.sourceError { throw sourceError }
-                    guard let contents = prep.source else { throw ProjectSyncError.changed }
-
-                    if !keepPath {
-                        let folder = try folder(for: asset).joined(separator: "/")
+                if prep.sourceError != nil || prep.source == nil {
+                    variantJobs.append(.init(variant: variant, prior: prior, signature: signature,
+                                             variantTag: variantTag, path: keepPath ? (prior?.path ?? "") : "", pathError: nil))
+                    continue
+                }
+                if keepPath {
+                    variantJobs.append(.init(variant: variant, prior: prior, signature: signature,
+                                             variantTag: variantTag, path: prior?.path ?? "", pathError: nil))
+                } else {
+                    do {
+                        let folderPath = try folder(for: asset).joined(separator: "/")
                         let baseName = filename(for: asset, outputExtension: variant.outputExtension)
-                        path = try nextPath(folder: folder, name: baseName, naming: request.effectiveNaming,
-                                            variantSuffix: variant.filenameSuffix, usedPaths: &usedPaths)
+                        let path = try nextPath(folder: folderPath, name: baseName, naming: request.effectiveNaming,
+                                                variantSuffix: variant.filenameSuffix, usedPaths: &usedPaths)
+                        variantJobs.append(.init(variant: variant, prior: prior, signature: signature,
+                                                 variantTag: variantTag, path: path, pathError: nil))
+                    } catch {
+                        variantJobs.append(.init(variant: variant, prior: prior, signature: signature,
+                                                 variantTag: variantTag, path: "", pathError: error))
                     }
-                    let targetURL = try targetURL(for: path, createParent: false)
-                    let target = try SyncFileContents.read(targetURL)
-                    let samePathAsPrior = prior?.path == path
-                    let baselineHash = samePathAsPrior ? prior?.hash : nil
-                    let baselineVersion = samePathAsPrior ? prior?.version : nil
+                }
+            }
+            assetJobs.append(PlannedAssetJob(prep: prep, variants: variantJobs))
+        }
 
-                    let expectedHash: String
+        // Step 3: Parallel target inspection + zero-waste preview / single-decode multi-scale rendering.
+        func evaluateAssetJob(_ job: PlannedAssetJob) throws -> [SyncCandidate] {
+            let asset = job.prep.asset
+            guard job.prep.sourceError == nil, let contents = job.prep.source else {
+                let err = job.prep.sourceError ?? ProjectSyncError.changed
+                return job.variants.map { vj in
+                    SyncCandidate(entry: .init(
+                        assetId: asset.id, name: asset.name, path: vj.path, status: .conflict,
+                        sourceSha256: job.prep.source?.hash, targetSha256: nil, deliveredSha256: vj.prior?.hash,
+                        sourceVersion: asset.currentVersion, targetVersion: nil, deliveredVersion: vj.prior?.version,
+                        detail: err.localizedDescription, canOverwrite: false,
+                        variant: vj.variantTag, deliveryMode: vj.variant.mode,
+                        outputWidth: nil, outputHeight: nil, targetIdentity: nil
+                    ))
+                }
+            }
+
+            // First inspect target files on disk for all variants of this asset.
+            struct VariantInspection {
+                let job: PlannedVariantJob
+                let targetURL: URL?
+                let target: SyncFileContents?
+                let inspectError: Error?
+                let samePathAsPrior: Bool
+                let baselineHash: String?
+                let baselineVersion: Int?
+                let fastUnchanged: Bool
+                let analyticalPreviewOnly: Bool
+                let cachedPayload: RenderedSyncPayload?
+                let needsRender: Bool
+            }
+
+            var inspections: [VariantInspection] = []
+            inspections.reserveCapacity(job.variants.count)
+            var variantsToRender: [PlannedDeliveryVariant] = []
+
+            for vj in job.variants {
+                if let pathError = vj.pathError {
+                    inspections.append(.init(job: vj, targetURL: nil, target: nil, inspectError: pathError,
+                                             samePathAsPrior: false, baselineHash: nil, baselineVersion: nil,
+                                             fastUnchanged: false, analyticalPreviewOnly: false, cachedPayload: nil, needsRender: false))
+                    continue
+                }
+                do {
+                    let tURL = try targetURL(for: vj.path, createParent: false)
+                    let target = try SyncFileContents.read(tURL)
+                    let samePathAsPrior = vj.prior?.path == vj.path
+                    let baselineHash = samePathAsPrior ? vj.prior?.hash : nil
+                    let baselineVersion = samePathAsPrior ? vj.prior?.version : nil
+
+                    if vj.variant.mode == .transformed {
+                        let fastUnchanged = samePathAsPrior
+                            && vj.prior?.sourceHash == contents.hash
+                            && vj.prior?.transformSignature == vj.signature
+                            && target != nil
+                            && target?.hash == vj.prior?.hash
+                        let cacheKey = CachedPayloadKey(
+                            assetId: asset.id, variantKey: vj.variant.variantKey,
+                            sourceSha256: contents.hash, transformSignature: vj.signature
+                        )
+                        let cached = cachedPayloads[cacheKey]
+                        // In preview mode (keepPayload == false), skip rendering when target is absent
+                        // or still matches our unmodified baseline (status is deterministically added/updated).
+                        let analyticalOnly = !keepPayload && !fastUnchanged && cached == nil
+                            && (target == nil || (samePathAsPrior && target?.hash == baselineHash))
+                        let needsRender = !fastUnchanged && cached == nil && !analyticalOnly
+                        if needsRender {
+                            variantsToRender.append(vj.variant)
+                        }
+                        inspections.append(.init(
+                            job: vj, targetURL: tURL, target: target, inspectError: nil,
+                            samePathAsPrior: samePathAsPrior, baselineHash: baselineHash,
+                            baselineVersion: baselineVersion, fastUnchanged: fastUnchanged,
+                            analyticalPreviewOnly: analyticalOnly, cachedPayload: cached, needsRender: needsRender
+                        ))
+                    } else {
+                        inspections.append(.init(
+                            job: vj, targetURL: tURL, target: target, inspectError: nil,
+                            samePathAsPrior: samePathAsPrior, baselineHash: baselineHash,
+                            baselineVersion: baselineVersion, fastUnchanged: false,
+                            analyticalPreviewOnly: false, cachedPayload: nil, needsRender: false
+                        ))
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    inspections.append(.init(job: vj, targetURL: nil, target: nil, inspectError: error,
+                                             samePathAsPrior: false, baselineHash: nil, baselineVersion: nil,
+                                             fastUnchanged: false, analyticalPreviewOnly: false, cachedPayload: nil, needsRender: false))
+                }
+            }
+
+            // Decode source ONCE for all transformed variants of this asset that need rendering.
+            var renderedByKey: [String: RenderedSyncPayload] = [:]
+            var batchRenderError: Error?
+            if !variantsToRender.isEmpty {
+                do {
+                    renderedByKey = try SyncImageTransformer.renderVariants(
+                        asset: asset, sourceURL: contents.url, variants: variantsToRender, transform: transform
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    batchRenderError = error
+                }
+            }
+
+            var results: [SyncCandidate] = []
+            results.reserveCapacity(inspections.count)
+            for insp in inspections {
+                let vj = insp.job
+                do {
+                    if let inspectError = insp.inspectError { throw inspectError }
+                    guard let tURL = insp.targetURL else { throw ProjectSyncError.changed }
+
+                    let expectedHash: String?
                     let outputMime: String
                     let outputWidth: Int?
                     let outputHeight: Int?
                     var payloadData: Data?
 
-                    if variant.mode == .transformed {
-                        let fastUnchanged = samePathAsPrior
-                            && prior?.sourceHash == contents.hash
-                            && prior?.transformSignature == signature
-                            && target != nil
-                            && target?.hash == prior?.hash
-                        if fastUnchanged, let prior {
+                    if vj.variant.mode == .transformed {
+                        if insp.fastUnchanged, let prior = vj.prior {
                             expectedHash = prior.hash
-                            outputMime = variant.outputMimeType
-                            let dims = SyncImageTransformer.imageDimensions(at: targetURL)
+                            outputMime = vj.variant.outputMimeType
+                            let dims = SyncImageTransformer.imageDimensions(at: tURL)
                             outputWidth = dims?.width
                             outputHeight = dims?.height
+                        } else if let cached = insp.cachedPayload {
+                            expectedHash = cached.sha256
+                            outputMime = cached.mimeType
+                            outputWidth = cached.width
+                            outputHeight = cached.height
+                            payloadData = cached.data
+                        } else if insp.analyticalPreviewOnly {
+                            let dims = try SyncImageTransformer.expectedOutputDimensions(
+                                asset: asset, sourceURL: contents.url, variant: vj.variant, transform: transform
+                            )
+                            expectedHash = nil
+                            outputMime = vj.variant.outputMimeType
+                            outputWidth = dims.width
+                            outputHeight = dims.height
                         } else {
-                            let rendered = try SyncImageTransformer.render(asset: asset, sourceURL: contents.url,
-                                                                           variant: variant, transform: transform)
+                            if let batchRenderError { throw batchRenderError }
+                            guard let rendered = renderedByKey[vj.variant.variantKey] else { throw SyncTransformError.encodeFailed }
                             expectedHash = rendered.sha256
                             outputMime = rendered.mimeType
                             outputWidth = rendered.width
                             outputHeight = rendered.height
-                            if keepPayload { payloadData = rendered.data }
+                            payloadData = rendered.data
                         }
                     } else {
                         expectedHash = contents.hash
@@ -947,58 +1460,107 @@ private extension ProjectSyncContext {
                         outputHeight = asset.height > 0 ? asset.height : nil
                     }
 
-                    let targetVersion = target.flatMap { file -> Int? in
-                        if file.hash == baselineHash, let delivered = baselineVersion { return delivered }
-                        return file.hash == expectedHash ? asset.currentVersion : nil
+                    let targetVersion = insp.target.flatMap { file -> Int? in
+                        if file.hash == insp.baselineHash, let delivered = insp.baselineVersion { return delivered }
+                        if let expectedHash, file.hash == expectedHash { return asset.currentVersion }
+                        return nil
                     }
                     let status: ProjectSyncPreview.Status
-                    if let target {
-                        if target.hash == expectedHash { status = .unchanged }
-                        else if target.hash == baselineHash { status = .updated }
+                    if let target = insp.target {
+                        if let expectedHash, target.hash == expectedHash { status = .unchanged }
+                        else if target.hash == insp.baselineHash { status = .updated }
                         else { status = .conflict }
                     } else {
-                        status = samePathAsPrior ? .updated : .added
+                        status = insp.samePathAsPrior ? .updated : .added
                     }
                     var notes: [String] = []
                     if status == .conflict {
-                        notes.append(samePathAsPrior ? "工程文件与上次交付内容不同。" : "目标已有同名文件，且内容不同。")
-                    } else if let prior, !samePathAsPrior {
+                        notes.append(insp.samePathAsPrior ? "工程文件与上次交付内容不同。" : "目标已有同名文件，且内容不同。")
+                    } else if let prior = vj.prior, !insp.samePathAsPrior {
                         notes.append("交付规则或输出格式已变更，将写入新路径；旧文件（\(prior.path)）保留在工程中。")
                     }
-                    if let reason = variant.passthroughReason {
+                    if let reason = vj.variant.passthroughReason {
                         notes.append(reason)
                     }
                     let detail = notes.isEmpty ? nil : notes.joined(separator: " ")
 
-                    output.append(.init(
+                    results.append(.init(
                         entry: .init(
-                            assetId: asset.id, name: asset.name, path: path, status: status,
-                            sourceSha256: contents.hash, targetSha256: target?.hash,
-                            deliveredSha256: prior?.hash,
+                            assetId: asset.id, name: asset.name, path: vj.path, status: status,
+                            sourceSha256: contents.hash, targetSha256: insp.target?.hash,
+                            deliveredSha256: vj.prior?.hash,
                             sourceVersion: asset.currentVersion, targetVersion: targetVersion,
-                            deliveredVersion: prior?.version, detail: detail,
+                            deliveredVersion: vj.prior?.version, detail: detail,
                             canOverwrite: status == .conflict,
-                            variant: variantTag, deliveryMode: variant.mode,
+                            variant: vj.variantTag, deliveryMode: vj.variant.mode,
                             outputWidth: outputWidth, outputHeight: outputHeight,
-                            targetIdentity: target?.state.identity
+                            targetIdentity: insp.target?.state.identity
                         ),
-                        source: contents, target: target, mimeType: outputMime,
+                        source: contents, target: insp.target, mimeType: outputMime,
                         outputHash: expectedHash, outputWidth: outputWidth, outputHeight: outputHeight,
                         renderedData: status == .unchanged ? nil : payloadData,
-                        transformSignature: signature
+                        transformSignature: vj.signature
                     ))
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
-                    output.append(.init(entry: .init(
-                        assetId: asset.id, name: asset.name, path: path, status: .conflict,
-                        sourceSha256: prep.source?.hash, targetSha256: nil, deliveredSha256: prior?.hash,
-                        sourceVersion: asset.currentVersion, targetVersion: nil, deliveredVersion: prior?.version,
+                    results.append(.init(entry: .init(
+                        assetId: asset.id, name: asset.name, path: vj.path, status: .conflict,
+                        sourceSha256: contents.hash, targetSha256: nil, deliveredSha256: vj.prior?.hash,
+                        sourceVersion: asset.currentVersion, targetVersion: nil, deliveredVersion: vj.prior?.version,
                         detail: error.localizedDescription, canOverwrite: false,
-                        variant: variantTag, deliveryMode: variant.mode,
+                        variant: vj.variantTag, deliveryMode: vj.variant.mode,
                         outputWidth: nil, outputHeight: nil, targetIdentity: nil
                     )))
                 }
+            }
+            return results
+        }
+
+        var output: [SyncCandidate] = []
+        if assetJobs.count <= 1 {
+            for job in assetJobs {
+                try Task.checkCancellation()
+                output.append(contentsOf: try evaluateAssetJob(job))
+            }
+        } else {
+            let cores = max(2, ProcessInfo.processInfo.activeProcessorCount)
+            let isHeavyHardwareCodec = transform.imageFormat == .avif || transform.imageFormat == .heic
+            let workerCount: Int
+            if keepPayload && isHeavyHardwareCodec {
+                workerCount = min(assetJobs.count, min(3, max(2, cores / 3)))
+            } else {
+                workerCount = min(assetJobs.count, min(8, cores))
+            }
+            let nextIdx = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let assetResults = OSAllocatedUnfairLock<[[SyncCandidate]?]>(initialState: Array(repeating: nil, count: assetJobs.count))
+            let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                while true {
+                    if cancelledFlag.withLock({ $0 }) || Task.isCancelled {
+                        cancelledFlag.withLock { $0 = true }
+                        return
+                    }
+                    let idx = nextIdx.withLock { i -> Int in
+                        let cur = i; i += 1; return cur
+                    }
+                    guard idx < assetJobs.count else { return }
+                    do {
+                        let evaluated = try evaluateAssetJob(assetJobs[idx])
+                        assetResults.withLock { $0[idx] = evaluated }
+                    } catch is CancellationError {
+                        cancelledFlag.withLock { $0 = true }
+                        return
+                    } catch {
+                        // evaluateAssetJob catches all per-variant non-cancellation errors internally.
+                    }
+                }
+            }
+            if cancelledFlag.withLock({ $0 }) || Task.isCancelled { throw CancellationError() }
+            let flattened = assetResults.withLock { $0 }
+            output.reserveCapacity(flattened.reduce(0) { $0 + ($1?.count ?? 0) })
+            for list in flattened {
+                if let list { output.append(contentsOf: list) }
             }
         }
         return output + removed
@@ -1020,7 +1582,7 @@ private extension ProjectSyncContext {
         return parent.appendingPathComponent(name)
     }
 
-    func deliver(_ candidate: SyncCandidate) throws -> DeliveredSyncFile {
+    func deliver(_ candidate: SyncCandidate, stagingPool: SyncStagingPool) throws -> DeliveredSyncFile {
         let entry = candidate.entry
         guard let source = candidate.source, let mimeType = candidate.mimeType,
               let expectedHash = candidate.outputHash else { throw ProjectSyncError.changed }
@@ -1034,13 +1596,22 @@ private extension ProjectSyncContext {
         } else if entry.deliveryMode == .transformed {
             guard let payload = candidate.renderedData else { throw ProjectSyncError.changed }
             state = try stageAndPublish(expectedHash: expectedHash, source: source, to: target,
-                                        expected: candidate.target, path: entry.path) { staged in
+                                        expected: candidate.target, path: entry.path,
+                                        stagingPool: stagingPool) { staged in
                 try payload.write(to: staged, options: .withoutOverwriting)
+                guard let info = try statIfPresent(staged), isType(info, S_IFREG),
+                      info.st_size == Int64(payload.count) else { throw ProjectSyncError.changed }
+                return SyncFileContents(url: staged, state: FileState(info), hash: expectedHash)
             }
         } else {
             state = try stageAndPublish(expectedHash: source.hash, source: source, to: target,
-                                        expected: candidate.target, path: entry.path) { staged in
-                try copyWorkingFile(source.url, to: staged)
+                                        expected: candidate.target, path: entry.path,
+                                        stagingPool: stagingPool) { staged in
+                _ = try cloneOrCopyWithHashCheck(source.url, to: staged, expectedHash: source.hash, ensureWritable: true)
+                guard let info = try statIfPresent(staged), isType(info, S_IFREG),
+                      info.st_size == source.state.size,
+                      try source.state.matches(source.url) else { throw ProjectSyncError.changed }
+                return SyncFileContents(url: staged, state: FileState(info), hash: source.hash)
             }
         }
         let resource = ProjectSyncResult.Resource(
@@ -1060,16 +1631,15 @@ private extension ProjectSyncContext {
 
     func stageAndPublish(expectedHash: String, source: SyncFileContents, to target: URL,
                          expected: SyncFileContents?, path: String,
-                         writeStaged: (URL) throws -> Void) throws -> FileState {
-        let manager = FileManager.default
+                         stagingPool: SyncStagingPool,
+                         writeStaged: (URL) throws -> SyncFileContents) throws -> FileState {
         let parent = target.deletingLastPathComponent()
-        let temporary = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: parent, create: true)
-        var keepScratch = false
-        defer { if !keepScratch { try? manager.removeItem(at: temporary) } }
-        guard let scratch = canonicalFileURL(temporary) else { throw MutationError.unsafeDirectory }
-        let staged = scratch.appendingPathComponent(target.lastPathComponent)
-        try writeStaged(staged)
-        guard let stagedContents = try SyncFileContents.read(staged), stagedContents.hash == expectedHash,
+        let scratch = try stagingPool.scratchDirectory(for: parent)
+        let staged = scratch.appendingPathComponent("\(newIdentifier())-\(target.lastPathComponent)")
+        var retainStaged = false
+        defer { if !retainStaged { try? removeStagedFile(staged) } }
+        let stagedContents = try writeStaged(staged)
+        guard stagedContents.hash == expectedHash,
               try source.state.matches(source.url), try targetURL(for: path, createParent: false).path == target.path,
               try matchesTarget(expected, at: target)
         else { throw ProjectSyncError.changed }
@@ -1090,7 +1660,8 @@ private extension ProjectSyncContext {
                    renamex_np(staged.path, target.path, UInt32(RENAME_SWAP)) == 0 {
                     throw ProjectSyncError.changed
                 }
-                keepScratch = true
+                retainStaged = true
+                stagingPool.retain(for: parent)
                 throw ProjectSyncError.retained(staged)
             }
         } else if renamex_np(staged.path, target.path, UInt32(RENAME_EXCL)) != 0 {
@@ -1102,6 +1673,56 @@ private extension ProjectSyncContext {
             throw ProjectSyncError.changed
         }
         return published
+    }
+}
+
+private final class SyncStagingPool: @unchecked Sendable {
+    private struct Slot {
+        let temporary: URL
+        let canonical: URL
+        var retain = false
+    }
+
+    private let state = OSAllocatedUnfairLock<[String: Slot]>(initialState: [:])
+
+    func scratchDirectory(for parent: URL) throws -> URL {
+        let key = parent.path
+        if let existing = state.withLock({ $0[key]?.canonical }) {
+            return existing
+        }
+        let temporary = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                                    appropriateFor: parent, create: true)
+        guard let canonical = canonicalFileURL(temporary) else {
+            try? FileManager.default.removeItem(at: temporary)
+            throw MutationError.unsafeDirectory
+        }
+        let winner: URL? = state.withLock { map in
+            if let existing = map[key] {
+                return existing.canonical
+            }
+            map[key] = Slot(temporary: temporary, canonical: canonical)
+            return nil
+        }
+        if let winner {
+            try? FileManager.default.removeItem(at: temporary)
+            return winner
+        }
+        return canonical
+    }
+
+    func retain(for parent: URL) {
+        state.withLock { $0[parent.path]?.retain = true }
+    }
+
+    func cleanup() {
+        let slots = state.withLock { map -> [Slot] in
+            let all = Array(map.values)
+            map.removeAll()
+            return all
+        }
+        for slot in slots where !slot.retain {
+            try? FileManager.default.removeItem(at: slot.temporary)
+        }
     }
 }
 

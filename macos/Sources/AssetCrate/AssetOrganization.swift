@@ -12,7 +12,7 @@ struct AssetOrganization: View {
     @State private var choosingFolders = false
 
     private var memberships: [LibraryMembership] {
-        snapshot.memberships.filter { $0.assetID == asset.id }
+        snapshot.memberships(forAsset: asset.id)
     }
 
     var body: some View {
@@ -163,9 +163,9 @@ private struct InspectorTagPicker: View {
     }
 
     var body: some View {
-        let knownTags = Set(library?.assets.flatMap(\.tags) ?? [])
-        let known = knownTags.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        let selected = Set(library?.assets.first { $0.id == assetID }?.tags ?? [])
+        let known = library?.allKnownTags ?? []
+        let knownTags = Set(known)
+        let selected = Set(library?.asset(withID: assetID)?.tags ?? [])
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let recent = term.isEmpty ? Array(recentTags.filter(knownTags.contains).prefix(6)) : []
         let browseTitle = recent.isEmpty ? "全部标签" : "其他标签"

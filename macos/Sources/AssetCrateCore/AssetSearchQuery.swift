@@ -38,8 +38,19 @@ public struct AssetSearchQuery: Equatable, Sendable {
 
     public let raw: String
     public let clauses: [Clause]
+    let compiled: CompiledSearchQuery
 
     public var isEmpty: Bool { clauses.isEmpty }
+
+    public init(raw: String, clauses: [Clause]) {
+        self.raw = raw
+        self.clauses = clauses
+        self.compiled = CompiledSearchQuery(clauses: clauses)
+    }
+
+    public static func == (lhs: AssetSearchQuery, rhs: AssetSearchQuery) -> Bool {
+        lhs.raw == rhs.raw && lhs.clauses == rhs.clauses
+    }
 
     public static func parse(_ raw: String) -> AssetSearchQuery {
         let tokens = tokenizeSearchInput(raw)
@@ -59,23 +70,126 @@ public struct AssetSearchQuery: Equatable, Sendable {
     }
 
     public func matches(_ asset: LibraryAsset, assignedAssetIDs: Set<String>) -> Bool {
+        compiled.matches(asset, assignedAssetIDs: assignedAssetIDs)
+    }
+
+    func matches(_ asset: LibraryAsset, assetIndex: Int, assignedAssetIDs: Set<String>,
+                 textIndex: LibraryIndexCache.SearchTextIndex?) -> Bool {
+        compiled.matches(asset, assetIndex: assetIndex, assignedAssetIDs: assignedAssetIDs, textIndex: textIndex)
+    }
+
+    var needsAssignmentSet: Bool { compiled.needsAssignmentSet }
+    var needsSearchText: Bool { compiled.needsSearchText }
+}
+
+struct CompiledSearchQuery: Sendable {
+    enum CompiledPredicate: Sendable {
+        case text(CompiledTextPattern)
+        case tag(String)
+        case mediaKind(AssetMediaKind)
+        case format(String)
+        case rating(AssetSearchQuery.Comparison, Int)
+        case favorite(Bool)
+        case versions(AssetSearchQuery.Comparison, Int)
+        case width(AssetSearchQuery.Comparison, Int)
+        case height(AssetSearchQuery.Comparison, Int)
+        case size(AssetSearchQuery.Comparison, Int64)
+        case unassigned(Bool)
+        case prompt(CompiledTextPattern)
+        case model(CompiledTextPattern)
+
+        var cost: Int {
+            switch self {
+            case .favorite, .rating, .mediaKind, .width, .height, .size, .versions, .unassigned: return 0
+            case .format: return 1
+            case .tag: return 2
+            case .model: return 3
+            case .prompt: return 4
+            case .text: return 5
+            }
+        }
+    }
+
+    struct CompiledClause: Sendable {
+        let negated: Bool
+        let predicate: CompiledPredicate
+    }
+
+    let clauses: [CompiledClause]
+    let needsAssignmentSet: Bool
+    let needsSearchText: Bool
+
+    init(clauses: [AssetSearchQuery.Clause]) {
+        var needsAssigned = false
+        var needsText = false
+        var built: [CompiledClause] = []
+        built.reserveCapacity(clauses.count)
+
+        for clause in clauses {
+            let compiledPredicate: CompiledPredicate
+            switch clause.predicate {
+            case .text(let needle):
+                needsText = true
+                compiledPredicate = .text(CompiledTextPattern(needle))
+            case .tag(let tag):
+                needsText = true
+                compiledPredicate = .tag(foldNormalizedLower(tag))
+            case .mediaKind(let kind):
+                compiledPredicate = .mediaKind(kind)
+            case .format(let expected):
+                needsText = true
+                compiledPredicate = .format(expected)
+            case .rating(let op, let value):
+                compiledPredicate = .rating(op, value)
+            case .favorite(let expected):
+                compiledPredicate = .favorite(expected)
+            case .versions(let op, let value):
+                compiledPredicate = .versions(op, value)
+            case .width(let op, let value):
+                compiledPredicate = .width(op, value)
+            case .height(let op, let value):
+                compiledPredicate = .height(op, value)
+            case .size(let op, let value):
+                compiledPredicate = .size(op, value)
+            case .unassigned(let expected):
+                needsAssigned = true
+                compiledPredicate = .unassigned(expected)
+            case .prompt(let needle):
+                needsText = true
+                compiledPredicate = .prompt(CompiledTextPattern(needle))
+            case .model(let needle):
+                needsText = true
+                compiledPredicate = .model(CompiledTextPattern(needle))
+            }
+            built.append(CompiledClause(negated: clause.negated, predicate: compiledPredicate))
+        }
+
+        // Order cheapest predicates first for fastest short-circuit rejection (AND semantics are commutative).
+        if built.count > 1 {
+            built.sort { $0.predicate.cost < $1.predicate.cost }
+        }
+        self.clauses = built
+        self.needsAssignmentSet = needsAssigned
+        self.needsSearchText = needsText
+    }
+
+    var isEmpty: Bool { clauses.isEmpty }
+
+    func matches(_ asset: LibraryAsset, assignedAssetIDs: Set<String>) -> Bool {
         guard !clauses.isEmpty else { return true }
         var searchable: String?
-        var foldedTags: Set<String>?
+        var foldedTags: [String]?
 
         func searchableText() -> String {
             if let searchable { return searchable }
-            let computed = ([asset.name, asset.notes] + asset.tags + [asset.generation?.searchableText ?? ""])
-                .joined(separator: " ")
-                .precomposedStringWithCanonicalMapping
-                .lowercased()
+            let computed = foldNormalizedLower(([asset.name, asset.notes] + asset.tags + [asset.generation?.searchableText ?? ""]).joined(separator: " "))
             searchable = computed
             return computed
         }
 
-        func assetTags() -> Set<String> {
+        func assetTags() -> [String] {
             if let foldedTags { return foldedTags }
-            let computed = Set(asset.tags.map { $0.precomposedStringWithCanonicalMapping.lowercased() })
+            let computed = asset.tags.map { foldNormalizedLower($0) }
             foldedTags = computed
             return computed
         }
@@ -83,10 +197,10 @@ public struct AssetSearchQuery: Equatable, Sendable {
         for clause in clauses {
             let matched: Bool
             switch clause.predicate {
-            case .text(let needle):
-                matched = searchableText().contains(needle.precomposedStringWithCanonicalMapping.lowercased())
-            case .tag(let tag):
-                matched = assetTags().contains(tag.precomposedStringWithCanonicalMapping.lowercased())
+            case .text(let pattern):
+                matched = searchableText().contains(pattern.folded)
+            case .tag(let foldedTag):
+                matched = assetTags().contains(foldedTag)
             case .mediaKind(let kind):
                 matched = asset.mediaKind == kind
             case .format(let expected):
@@ -105,27 +219,90 @@ public struct AssetSearchQuery: Equatable, Sendable {
                 matched = op.evaluate(asset.size, value)
             case .unassigned(let expected):
                 matched = (!assignedAssetIDs.contains(asset.id)) == expected
-            case .prompt(let needle):
-                let hay = [asset.generation?.prompt, asset.generation?.negativePrompt]
-                    .compactMap { $0 }
-                    .joined(separator: " ")
-                    .precomposedStringWithCanonicalMapping
-                    .lowercased()
-                matched = !hay.isEmpty && hay.contains(needle.precomposedStringWithCanonicalMapping.lowercased())
-            case .model(let needle):
-                let hay = (asset.generation?.model ?? "").precomposedStringWithCanonicalMapping.lowercased()
-                matched = !hay.isEmpty && hay.contains(needle.precomposedStringWithCanonicalMapping.lowercased())
+            case .prompt(let pattern):
+                let hay = foldNormalizedLower([asset.generation?.prompt, asset.generation?.negativePrompt].compactMap { $0 }.joined(separator: " "))
+                matched = !hay.isEmpty && hay.contains(pattern.folded)
+            case .model(let pattern):
+                let hay = foldNormalizedLower(asset.generation?.model ?? "")
+                matched = !hay.isEmpty && hay.contains(pattern.folded)
             }
             if clause.negated ? matched : !matched { return false }
         }
         return true
     }
 
-    var needsAssignmentSet: Bool {
-        clauses.contains {
-            if case .unassigned = $0.predicate { return true }
-            return false
+    func matches(_ asset: LibraryAsset, assetIndex: Int, assignedAssetIDs: Set<String>,
+                 textIndex: LibraryIndexCache.SearchTextIndex?) -> Bool {
+        guard !clauses.isEmpty else { return true }
+        for clause in clauses {
+            let matched: Bool
+            switch clause.predicate {
+            case .favorite(let expected):
+                matched = asset.favorite == expected
+            case .rating(let op, let value):
+                matched = op.evaluate(Int64(asset.rating), Int64(value))
+            case .mediaKind(let kind):
+                matched = asset.mediaKind == kind
+            case .width(let op, let value):
+                matched = op.evaluate(Int64(asset.width), Int64(value))
+            case .height(let op, let value):
+                matched = op.evaluate(Int64(asset.height), Int64(value))
+            case .size(let op, let value):
+                matched = op.evaluate(asset.size, value)
+            case .versions(let op, let value):
+                matched = op.evaluate(Int64(asset.versionCount), Int64(value))
+            case .unassigned(let expected):
+                matched = (!assignedAssetIDs.contains(asset.id)) == expected
+            case .format(let expected):
+                if let textIndex {
+                    matched = textIndex.normalizedFormats[assetIndex] == expected
+                } else {
+                    matched = normalizedAssetFormat(for: asset) == expected
+                }
+            case .tag(let foldedTag):
+                if let textIndex {
+                    matched = textIndex.foldedTags[assetIndex].contains(foldedTag)
+                } else {
+                    matched = asset.tags.contains { foldNormalizedLower($0) == foldedTag }
+                }
+            case .model(let pattern):
+                if let textIndex {
+                    if let entry = textIndex.foldedModels[assetIndex] {
+                        matched = utf8BytesContains(entry.utf8, multiScalarHaystack: entry.multiScalar, pattern: pattern)
+                    } else {
+                        matched = false
+                    }
+                } else {
+                    let hay = foldNormalizedLower(asset.generation?.model ?? "")
+                    matched = !hay.isEmpty && hay.contains(pattern.folded)
+                }
+            case .prompt(let pattern):
+                if let textIndex {
+                    if let entry = textIndex.foldedPrompts[assetIndex] {
+                        matched = utf8BytesContains(entry.utf8, multiScalarHaystack: entry.multiScalar, pattern: pattern)
+                    } else {
+                        matched = false
+                    }
+                } else {
+                    let hay = foldNormalizedLower([asset.generation?.prompt, asset.generation?.negativePrompt].compactMap { $0 }.joined(separator: " "))
+                    matched = !hay.isEmpty && hay.contains(pattern.folded)
+                }
+            case .text(let pattern):
+                if let textIndex {
+                    let slice = textIndex.searchableSlices[assetIndex]
+                    matched = textIndex.searchableArena.withUnsafeBufferPointer { buf in
+                        guard let base = buf.baseAddress else { return false }
+                        return utf8ArenaContains(base: base + slice.start, length: slice.length,
+                                                 multiScalarHaystack: slice.multiScalar, pattern: pattern)
+                    }
+                } else {
+                    let hay = foldNormalizedLower(([asset.name, asset.notes] + asset.tags + [asset.generation?.searchableText ?? ""]).joined(separator: " "))
+                    matched = hay.contains(pattern.folded)
+                }
+            }
+            if clause.negated ? matched : !matched { return false }
         }
+        return true
     }
 }
 
@@ -305,9 +482,13 @@ private func parseComparisonBytes(_ raw: String) -> (AssetSearchQuery.Comparison
     return (op, Int64(bytes.rounded()))
 }
 
-private func normalizedAssetFormat(for asset: LibraryAsset) -> String? {
-    let ext = (asset.name as NSString).pathExtension
-    if !ext.isEmpty { return canonicalSyncExtension(ext) }
+func normalizedAssetFormat(for asset: LibraryAsset) -> String? {
+    if let dot = asset.name.lastIndex(of: "."), dot != asset.name.startIndex {
+        let afterDot = asset.name.index(after: dot)
+        if afterDot < asset.name.endIndex {
+            return canonicalSyncExtension(String(asset.name[afterDot...]))
+        }
+    }
     let mime = asset.mimeType.lowercased()
     if let match = AssetMedia.registry.formats.first(where: { $0.value == mime })?.key {
         return canonicalSyncExtension(match)

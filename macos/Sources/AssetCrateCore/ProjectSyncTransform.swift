@@ -149,7 +149,7 @@ enum SyncTransformError: LocalizedError {
     }
 }
 
-struct PlannedDeliveryVariant {
+struct PlannedDeliveryVariant: Sendable {
     let variantKey: String
     let filenameSuffix: String
     let factor: Double
@@ -159,7 +159,7 @@ struct PlannedDeliveryVariant {
     let passthroughReason: String?
 }
 
-struct RenderedSyncPayload {
+struct RenderedSyncPayload: Sendable {
     let data: Data
     let sha256: String
     let mimeType: String
@@ -223,6 +223,124 @@ enum SyncImageTransformer {
         }
     }
 
+    static func expectedOutputDimensions(asset: LibraryAsset, sourceURL: URL, variant: PlannedDeliveryVariant,
+                                         transform: ProjectSyncTransform) throws -> (width: Int, height: Int) {
+        let clean = transform.normalized()
+        let mime = asset.mimeType.lowercased()
+        let spec = outputFormatSpec(for: mime, requested: clean.imageFormat)
+        guard supportedDestinationTypes.contains(spec.uti) else {
+            throw SyncTransformError.unsupportedEncoder(spec.extensionName ?? clean.imageFormat.rawValue)
+        }
+        if mime == "image/svg+xml" {
+            let baseMax = max(asset.width, asset.height)
+            let svgBase = baseMax > 0 ? baseMax : 1024
+            let targetMax = computeTargetMaxDimension(baseMax: svgBase, transform: clean, factor: variant.factor)
+            guard let image = AssetMedia.svgPreview(sourceURL, maxPixels: targetMax) else {
+                throw SyncTransformError.unsupportedSVG
+            }
+            return (image.width, image.height)
+        }
+        let sourceWidth: Int
+        let sourceHeight: Int
+        if asset.width > 0, asset.height > 0 {
+            sourceWidth = asset.width
+            sourceHeight = asset.height
+        } else if let dims = imageDimensions(at: sourceURL) {
+            sourceWidth = dims.width
+            sourceHeight = dims.height
+        } else {
+            throw SyncTransformError.decodeFailed
+        }
+        let sourceMax = max(sourceWidth, sourceHeight)
+        let targetMax = computeTargetMaxDimension(baseMax: sourceMax, transform: clean, factor: variant.factor)
+        if targetMax == sourceMax {
+            return (sourceWidth, sourceHeight)
+        }
+        let scale = Double(targetMax) / Double(sourceMax)
+        return (
+            max(1, Int((Double(sourceWidth) * scale).rounded())),
+            max(1, Int((Double(sourceHeight) * scale).rounded()))
+        )
+    }
+
+    static func renderVariants(asset: LibraryAsset, sourceURL: URL, variants: [PlannedDeliveryVariant],
+                               transform: ProjectSyncTransform) throws -> [String: RenderedSyncPayload] {
+        guard !variants.isEmpty else { return [:] }
+        if variants.count == 1 {
+            let only = variants[0]
+            return [only.variantKey: try render(asset: asset, sourceURL: sourceURL, variant: only, transform: transform)]
+        }
+        let clean = transform.normalized()
+        let mime = asset.mimeType.lowercased()
+        let spec = outputFormatSpec(for: mime, requested: clean.imageFormat)
+        guard supportedDestinationTypes.contains(spec.uti) else {
+            throw SyncTransformError.unsupportedEncoder(spec.extensionName ?? clean.imageFormat.rawValue)
+        }
+        if mime == "image/svg+xml" {
+            var results: [String: RenderedSyncPayload] = [:]
+            results.reserveCapacity(variants.count)
+            for variant in variants {
+                results[variant.variantKey] = try render(asset: asset, sourceURL: sourceURL, variant: variant, transform: clean)
+            }
+            return results
+        }
+
+        // Single decode for multi-scale raster variants (@2x/@1x, @3x/@2x/@1x):
+        // decode once at the largest requested variant dimension, then downsample in memory.
+        return try autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let rawWidth = properties[kCGImagePropertyPixelWidth] as? Int, rawWidth > 0,
+                  let rawHeight = properties[kCGImagePropertyPixelHeight] as? Int, rawHeight > 0 else {
+                throw SyncTransformError.decodeFailed
+            }
+            let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+            let rotated = (5...8).contains(orientation)
+            let sourceWidth = rotated ? rawHeight : rawWidth
+            let sourceHeight = rotated ? rawWidth : rawHeight
+            let sourceMax = max(sourceWidth, sourceHeight)
+
+            let variantTargets = variants.map { variant in
+                (variant: variant, targetMax: computeTargetMaxDimension(baseMax: sourceMax, transform: clean, factor: variant.factor))
+            }
+            let maxTargetMax = variantTargets.map(\.targetMax).max() ?? sourceMax
+            let baseImage = try decodeRasterImage(from: source, sourceMax: sourceMax, targetMax: maxTargetMax)
+            let baseMax = max(baseImage.width, baseImage.height)
+
+            var results: [String: RenderedSyncPayload] = [:]
+            results.reserveCapacity(variants.count)
+            for (variant, targetMax) in variantTargets {
+                try autoreleasepool {
+                    let resized: CGImage
+                    if targetMax == maxTargetMax || targetMax == baseMax {
+                        resized = baseImage
+                    } else {
+                        let scale = Double(targetMax) / Double(baseMax)
+                        let targetW = max(1, Int((Double(baseImage.width) * scale).rounded()))
+                        let targetH = max(1, Int((Double(baseImage.height) * scale).rounded()))
+                        resized = try resample(baseImage, width: targetW, height: targetH)
+                    }
+                    let finalImage: CGImage
+                    if spec.supportsAlpha || isOpaqueSRGB(resized) {
+                        finalImage = resized
+                    } else {
+                        finalImage = try flattenAlpha(resized, background: clean.alphaBackground)
+                    }
+                    let data = try encode(finalImage, uti: spec.uti, lossy: spec.lossy, quality: clean.quality)
+                    let digest = hexDigest(SHA256.hash(data: data))
+                    results[variant.variantKey] = RenderedSyncPayload(
+                        data: data,
+                        sha256: digest,
+                        mimeType: spec.mimeType,
+                        width: finalImage.width,
+                        height: finalImage.height
+                    )
+                }
+            }
+            return results
+        }
+    }
+
     static func render(asset: LibraryAsset, sourceURL: URL, variant: PlannedDeliveryVariant,
                        transform: ProjectSyncTransform) throws -> RenderedSyncPayload {
         try autoreleasepool {
@@ -247,14 +365,14 @@ enum SyncImageTransformer {
             }
 
             let finalImage: CGImage
-            if spec.supportsAlpha {
+            if spec.supportsAlpha || isOpaqueSRGB(decoded) {
                 finalImage = decoded
             } else {
                 finalImage = try flattenAlpha(decoded, background: clean.alphaBackground)
             }
 
             let data = try encode(finalImage, uti: spec.uti, lossy: spec.lossy, quality: clean.quality)
-            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let digest = hexDigest(SHA256.hash(data: data))
             return RenderedSyncPayload(
                 data: data,
                 sha256: digest,
@@ -325,20 +443,16 @@ enum SyncImageTransformer {
         return max(1, Int((Double(clampedBase) * factor).rounded()))
     }
 
-    private static func decodeRasterImage(from url: URL, transform: ProjectSyncTransform, factor: Double) throws -> CGImage {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let rawWidth = properties[kCGImagePropertyPixelWidth] as? Int, rawWidth > 0,
-              let rawHeight = properties[kCGImagePropertyPixelHeight] as? Int, rawHeight > 0 else {
-            throw SyncTransformError.decodeFailed
+    private static func isOpaqueSRGB(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipLast, .noneSkipFirst:
+            return image.colorSpace?.name == CGColorSpace.sRGB
+        default:
+            return false
         }
-        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
-        let rotated = (5...8).contains(orientation)
-        let width = rotated ? rawHeight : rawWidth
-        let height = rotated ? rawWidth : rawHeight
-        let sourceMax = max(width, height)
-        let targetMax = computeTargetMaxDimension(baseMax: sourceMax, transform: transform, factor: factor)
+    }
 
+    private static func decodeRasterImage(from source: CGImageSource, sourceMax: Int, targetMax: Int) throws -> CGImage {
         if targetMax <= sourceMax {
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -366,6 +480,22 @@ enum SyncImageTransformer {
         let targetWidth = max(1, Int((Double(base.width) * scale).rounded()))
         let targetHeight = max(1, Int((Double(base.height) * scale).rounded()))
         return try resample(base, width: targetWidth, height: targetHeight)
+    }
+
+    private static func decodeRasterImage(from url: URL, transform: ProjectSyncTransform, factor: Double) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let rawWidth = properties[kCGImagePropertyPixelWidth] as? Int, rawWidth > 0,
+              let rawHeight = properties[kCGImagePropertyPixelHeight] as? Int, rawHeight > 0 else {
+            throw SyncTransformError.decodeFailed
+        }
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        let rotated = (5...8).contains(orientation)
+        let width = rotated ? rawHeight : rawWidth
+        let height = rotated ? rawWidth : rawHeight
+        let sourceMax = max(width, height)
+        let targetMax = computeTargetMaxDimension(baseMax: sourceMax, transform: transform, factor: factor)
+        return try decodeRasterImage(from: source, sourceMax: sourceMax, targetMax: targetMax)
     }
 
     private static func resample(_ image: CGImage, width: Int, height: Int) throws -> CGImage {

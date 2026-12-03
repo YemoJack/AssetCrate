@@ -11,11 +11,12 @@ struct AssetCrateApp: App {
     @State private var showingAgentReview = false
 
     private var filteredAssets: [LibraryAsset] {
-        presentation.filteredAssets(in: workspace.scope, workspace: workspace)
+        presentation.derived(for: workspace).filteredAssets
     }
 
     private var selectedAssets: [LibraryAsset] {
-        filteredAssets.filter { workspace.selection.contains($0.id) }
+        guard !workspace.selection.isEmpty else { return [] }
+        return filteredAssets.filter { workspace.selection.contains($0.id) }
     }
 
     private var selectedIDs: Set<String> {
@@ -286,8 +287,8 @@ final class Workspace: ObservableObject {
 
     var matchingAssets: [LibraryAsset] { snapshot?.matching(scope, query: query) ?? [] }
     var singleSelectedAsset: LibraryAsset? {
-        guard selection.count == 1 else { return nil }
-        return snapshot?.assets.first { selection.contains($0.id) }
+        guard selection.count == 1, let id = selection.first else { return nil }
+        return snapshot?.asset(withID: id)
     }
     var canImport: Bool { !loading && acceptsImport(into: scope) }
     var canSyncCurrentScope: Bool {
@@ -608,11 +609,19 @@ final class Workspace: ObservableObject {
         pendingEdits = Task {
             await previousEdit?.value
             do {
-                let result = try await Task.detached(priority: .userInitiated) {
+                let updated = try await Task.detached(priority: .userInitiated) {
                     try LibraryStore.changeAssets(changes, ids: ids, in: index)
-                    return try LibraryStore.open(index)
+                    return try LibraryStore.fetchAssets(ids: ids, in: index)
                 }.value
-                applySnapshot(result)
+                if let current = snapshot, current.indexURL == index, updated.count == ids.count,
+                   let patched = current.patching(updatedAssets: updated) {
+                    applySnapshot(patched)
+                } else {
+                    let result = try await Task.detached(priority: .userInitiated) {
+                        try LibraryStore.open(index)
+                    }.value
+                    applySnapshot(result)
+                }
                 completed()
             } catch {
                 feedback = Feedback(title: "无法保存素材", message: error.localizedDescription)
@@ -941,7 +950,7 @@ final class Workspace: ObservableObject {
         case .unchanged:
             self[keyPath: feedbackPath] = .init(title: "原件无变化", message: "文件内容和索引已经一致。")
         case .duplicate(let id):
-            let name = snapshot?.assets.first { $0.id == id }?.name ?? id
+            let name = snapshot?.asset(withID: id)?.name ?? id
             self[keyPath: feedbackPath] = .init(title: "相同内容已入库", message: "该文件与「\(name)」的原件内容一致。", locateAsset: id)
         case .updated(let backup):
             if let backup {
@@ -957,11 +966,19 @@ final class Workspace: ObservableObject {
         loading = true
         defer { loading = false }
         await pendingEdits?.value
-        let result = try await Task.detached(priority: .userInitiated) {
+        let updated = try await Task.detached(priority: .userInitiated) {
             try LibraryStore.renameAsset(asset.id, to: name, in: index)
-            return try LibraryStore.open(index)
+            return try LibraryStore.fetchAssets(ids: [asset.id], in: index)
         }.value
-        applySnapshot(result)
+        if let current = snapshot, current.indexURL == index, updated.count == 1,
+           let patched = current.patching(updatedAssets: updated) {
+            applySnapshot(patched)
+        } else {
+            let result = try await Task.detached(priority: .userInitiated) {
+                try LibraryStore.open(index)
+            }.value
+            applySnapshot(result)
+        }
     }
 
     func openFile(_ asset: LibraryAsset, in snapshot: LibrarySnapshot, using strategy: AssetPreviewStrategy) async {
@@ -1023,8 +1040,8 @@ final class Workspace: ObservableObject {
 
     func delete(_ ids: Set<String>) {
         guard !ids.isEmpty, !loading, let snapshot else { return }
-        let projects = Set(snapshot.memberships.filter { ids.contains($0.assetID) }.map(\.projectID))
-        let names = snapshot.projects.filter { projects.contains($0.id) }.map(\.name)
+        let projects = Set(ids.flatMap { snapshot.memberships(forAsset: $0) }.map(\.projectID))
+        let names = projects.compactMap { snapshot.project(withID: $0)?.name }
         let confirmation = NSAlert()
         confirmation.messageText = "删除 \(ids.count) 项素材？"
         confirmation.informativeText = "托管原件将移到废纸篓，版本历史随素材移除。旧外链将移除索引。"
@@ -1101,7 +1118,7 @@ final class Workspace: ObservableObject {
             query = ""
             selection.removeAll()
         } else if !selection.isEmpty {
-            let remaining = selection.intersection(result.assets.lazy.map(\.id))
+            let remaining = selection.filter { result.asset(withID: $0) != nil }
             if remaining != selection { selection = remaining }
         }
         if switching || refreshImages || snapshot?.vaultURL != result.vaultURL { loader = ImageLoader() }
@@ -1145,85 +1162,219 @@ extension Workspace {
         let clock = ContinuousClock()
         var pending: [String: PendingOriginal] = [:]
         var shouldRefresh = false
-        while !Task.isCancelled,
-              let current = snapshot, current.indexURL == library.indexURL, current.vaultURL == library.vaultURL {
-            if !loading {
-                let observations = await Task.detached(priority: .utility) {
-                    current.assets.filter { $0.storageMode == "managed" }.map {
-                        ($0, LibraryStore.observeManagedOriginal($0, in: current))
+
+        enum MonitorSignal: Sendable {
+            case fsEvent(VaultDirectoryEvent)
+            case debounceWakeup
+        }
+
+        let monitor = VaultDirectoryMonitor(assetsURL: library.assetsURL)
+        defer { monitor.stop() }
+
+        var signalContinuation: AsyncStream<MonitorSignal>.Continuation!
+        let signals = AsyncStream<MonitorSignal>(bufferingPolicy: .bufferingNewest(64)) { continuation in
+            signalContinuation = continuation
+        }
+        let forwarder = Task(priority: .utility) {
+            for await event in monitor.events {
+                signalContinuation.yield(.fsEvent(event))
+            }
+            signalContinuation.finish()
+        }
+        var debounceTask: Task<Void, Never>?
+        defer {
+            debounceTask?.cancel()
+            forwarder.cancel()
+            signalContinuation.finish()
+        }
+
+        func scheduleDebounceIfNeeded(hasDeferredWork: Bool) {
+            debounceTask?.cancel()
+            debounceTask = nil
+            if hasDeferredWork {
+                debounceTask = Task {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if !Task.isCancelled { signalContinuation.yield(.debounceWakeup) }
+                }
+                return
+            }
+            var earliest: ContinuousClock.Instant?
+            for item in pending.values where !item.finished {
+                let target = item.firstSeen + .seconds(2)
+                if let current = earliest {
+                    if target < current { earliest = target }
+                } else {
+                    earliest = target
+                }
+            }
+            guard let earliest else { return }
+            let remaining = earliest - clock.now
+            let delay: Duration = remaining > .zero ? remaining : .milliseconds(50)
+            debounceTask = Task {
+                try? await Task.sleep(for: delay)
+                if !Task.isCancelled { signalContinuation.yield(.debounceWakeup) }
+            }
+        }
+
+        func processScan(targetIDs: Set<String>?) async -> Bool {
+            guard !Task.isCancelled,
+                  let current = snapshot, current.indexURL == library.indexURL, current.vaultURL == library.vaultURL else {
+                return false
+            }
+            if loading { return true }
+
+            let candidates: [LibraryAsset]
+            if let targetIDs {
+                var list: [LibraryAsset] = []
+                var seen = Set<String>()
+                for id in targetIDs where seen.insert(id).inserted {
+                    if let asset = current.asset(withID: id), asset.storageMode == "managed" {
+                        list.append(asset)
+                    } else {
+                        pending.removeValue(forKey: id)
                     }
-                }.value
-                guard !Task.isCancelled else { return }
-                if !loading, snapshot?.indexURL == current.indexURL, snapshot?.vaultURL == current.vaultURL {
-                    let ids = Set(observations.map { $0.0.id })
-                    pending = pending.filter { ids.contains($0.key) }
-                    for (asset, observed) in observations {
-                        guard observed.requiresConfirmation || asset.currentVersion == nil else {
-                            pending.removeValue(forKey: asset.id)
-                            continue
+                }
+                for id in pending.keys where seen.insert(id).inserted {
+                    if let asset = current.asset(withID: id), asset.storageMode == "managed" {
+                        list.append(asset)
+                    } else {
+                        pending.removeValue(forKey: id)
+                    }
+                }
+                candidates = list
+            } else {
+                candidates = current.assets.filter { $0.storageMode == "managed" }
+            }
+
+            let observations = await Task.detached(priority: .utility) {
+                candidates.map { ($0, LibraryStore.observeManagedOriginal($0, in: current)) }
+            }.value
+            guard !Task.isCancelled else { return false }
+            guard !loading, snapshot?.indexURL == current.indexURL, snapshot?.vaultURL == current.vaultURL else {
+                return true
+            }
+
+            if targetIDs == nil {
+                let validIDs = Set(observations.map { $0.0.id })
+                pending = pending.filter { validIDs.contains($0.key) }
+            }
+            for (asset, observed) in observations {
+                guard observed.requiresConfirmation || asset.currentVersion == nil else {
+                    pending.removeValue(forKey: asset.id)
+                    continue
+                }
+                let previous = pending[asset.id]
+                if previous?.observation != observed || previous?.asset != asset {
+                    pending[asset.id] = PendingOriginal(
+                        asset: asset,
+                        observation: observed,
+                        firstSeen: clock.now,
+                        status: observed.requiresConfirmation ? .waiting : nil
+                    )
+                }
+            }
+            publishOriginalStatuses(pending)
+
+            let ready = observations.compactMap { asset, _ -> PendingOriginal? in
+                guard let candidate = pending[asset.id], !candidate.finished,
+                      clock.now - candidate.firstSeen >= .seconds(2) else { return nil }
+                return candidate
+            }
+            for item in ready.prefix(4) {
+                guard !Task.isCancelled, !loading, snapshot?.indexURL == current.indexURL,
+                      snapshot?.vaultURL == current.vaultURL else { break }
+                let id = item.asset.id
+                if item.observation.requiresConfirmation {
+                    pending[id]?.status = .checking
+                    publishOriginalStatuses(pending)
+                }
+                let task = Task.detached(priority: .utility) { () throws -> String? in
+                    if let problem = item.observation.problem { return problem }
+                    if item.asset.currentVersion == nil {
+                        _ = try await LibraryStore.ensureVersionBaseline(for: id, in: current.indexURL)
+                    } else {
+                        let result = try await LibraryStore.confirmExternalOriginal(id, observed: item.observation,
+                                                                                    in: current.indexURL)
+                        if case .duplicate(let existing) = result {
+                            let name = current.asset(withID: existing)?.name ?? existing
+                            return "内容已由「\(name)」托管。"
                         }
-                        let previous = pending[asset.id]
-                        if previous?.observation != observed || previous?.asset != asset {
-                            pending[asset.id] = PendingOriginal(asset: asset, observation: observed, firstSeen: clock.now,
-                                status: observed.requiresConfirmation ? .waiting : nil)
+                    }
+                    return nil
+                }
+                do {
+                    let problem = try await withTaskCancellationHandler {
+                        try await task.value
+                    } onCancel: { task.cancel() }
+                    pending[id]?.status = problem.map(ManagedOriginalStatus.failed)
+                    pending[id]?.finished = true
+                    shouldRefresh = shouldRefresh || problem == nil
+                } catch is CancellationError {
+                    return false
+                } catch {
+                    pending[id]?.status = .failed(error.localizedDescription)
+                    pending[id]?.finished = !LibraryStore.shouldRetryOriginalCheck(after: error)
+                }
+                publishOriginalStatuses(pending)
+            }
+            if shouldRefresh, !loading, !Task.isCancelled,
+               snapshot?.indexURL == current.indexURL, snapshot?.vaultURL == current.vaultURL {
+                let fresh = await Task.detached(priority: .utility) { try? LibraryStore.open(current.indexURL) }.value
+                if let fresh, !loading, !Task.isCancelled, snapshot?.indexURL == current.indexURL,
+                   snapshot?.vaultURL == current.vaultURL {
+                    applySnapshot(fresh)
+                    shouldRefresh = false
+                    // Re-evaluate remaining pending items against the fresh snapshot.
+                    for id in Array(pending.keys) {
+                        if let asset = fresh.asset(withID: id), asset.currentVersion != nil, !asset.hasUnconfirmedOriginal,
+                           pending[id]?.finished == true, case .none = pending[id]?.status {
+                            pending.removeValue(forKey: id)
                         }
                     }
                     publishOriginalStatuses(pending)
-                    let ready = observations.compactMap { asset, _ -> PendingOriginal? in
-                        guard let candidate = pending[asset.id], !candidate.finished,
-                              clock.now - candidate.firstSeen >= .seconds(2) else { return nil }
-                        return candidate
-                    }
-                    for item in ready.prefix(4) {
-                        guard !Task.isCancelled, !loading, snapshot?.indexURL == current.indexURL,
-                              snapshot?.vaultURL == current.vaultURL else { break }
-                        let id = item.asset.id
-                        if item.observation.requiresConfirmation {
-                            pending[id]?.status = .checking
-                            publishOriginalStatuses(pending)
-                        }
-                        let task = Task.detached(priority: .utility) { () throws -> String? in
-                            if let problem = item.observation.problem { return problem }
-                            if item.asset.currentVersion == nil {
-                                _ = try await LibraryStore.ensureVersionBaseline(for: id, in: current.indexURL)
-                            } else {
-                                let result = try await LibraryStore.confirmExternalOriginal(id, observed: item.observation,
-                                                                                            in: current.indexURL)
-                                if case .duplicate(let existing) = result {
-                                    let name = current.assets.first { $0.id == existing }?.name ?? existing
-                                    return "内容已由「\(name)」托管。"
-                                }
-                            }
-                            return nil
-                        }
-                        do {
-                            let problem = try await withTaskCancellationHandler {
-                                try await task.value
-                            } onCancel: { task.cancel() }
-                            pending[id]?.status = problem.map(ManagedOriginalStatus.failed)
-                            pending[id]?.finished = true
-                            shouldRefresh = shouldRefresh || problem == nil
-                        } catch is CancellationError {
-                            return
-                        } catch {
-                            pending[id]?.status = .failed(error.localizedDescription)
-                            pending[id]?.finished = !LibraryStore.shouldRetryOriginalCheck(after: error)
-                        }
-                        publishOriginalStatuses(pending)
-                    }
-                    if shouldRefresh, !loading, !Task.isCancelled,
-                       snapshot?.indexURL == current.indexURL, snapshot?.vaultURL == current.vaultURL {
-                        let fresh = await Task.detached(priority: .utility) { try? LibraryStore.open(current.indexURL) }.value
-                        if let fresh, !loading, !Task.isCancelled, snapshot?.indexURL == current.indexURL,
-                           snapshot?.vaultURL == current.vaultURL {
-                            applySnapshot(fresh)
-                            shouldRefresh = false
-                        }
-                    }
                 }
             }
-            do { try await Task.sleep(for: .seconds(1)) }
-            catch { return }
+            return ready.count > 4
+        }
+
+        // Initial one-time sweep on library open to catch offline edits or unbaselined managed assets.
+        var deferredFullRescan = false
+        var deferredIDs = Set<String>()
+        let hasMoreInitial = await processScan(targetIDs: nil)
+        if hasMoreInitial { deferredFullRescan = true }
+        scheduleDebounceIfNeeded(hasDeferredWork: deferredFullRescan)
+
+        // Event-driven loop: 0% CPU when idle; wakes immediately on FSEvents or pending debounce timers.
+        for await signal in signals {
+            guard !Task.isCancelled,
+                  let current = snapshot, current.indexURL == library.indexURL, current.vaultURL == library.vaultURL else {
+                return
+            }
+            switch signal {
+            case .fsEvent(.fullRescan):
+                deferredFullRescan = true
+                deferredIDs.removeAll()
+            case .fsEvent(.changedAssetIDs(let ids)):
+                if !deferredFullRescan { deferredIDs.formUnion(ids) }
+            case .debounceWakeup:
+                break
+            }
+
+            if loading {
+                scheduleDebounceIfNeeded(hasDeferredWork: true)
+                continue
+            }
+
+            let targetIDs: Set<String>? = deferredFullRescan ? nil : deferredIDs
+            deferredFullRescan = false
+            deferredIDs.removeAll()
+
+            let needsRetry = await processScan(targetIDs: targetIDs)
+            if needsRetry {
+                if targetIDs == nil { deferredFullRescan = true }
+                else if let targetIDs { deferredIDs.formUnion(targetIDs) }
+            }
+            scheduleDebounceIfNeeded(hasDeferredWork: deferredFullRescan || !deferredIDs.isEmpty)
         }
     }
 

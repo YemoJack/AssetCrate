@@ -1,8 +1,8 @@
 import { extname } from 'node:path';
 
-type Comparison = '=' | '>' | '>=' | '<' | '<=';
+export type Comparison = '=' | '>' | '>=' | '<' | '<=';
 
-type Predicate =
+export type SearchPredicate =
   | { type: 'text'; value: string }
   | { type: 'tag'; value: string }
   | { type: 'mediaKind'; value: string }
@@ -19,7 +19,7 @@ type Predicate =
 
 export type SearchClause = {
   negated: boolean;
-  predicate: Predicate;
+  predicate: SearchPredicate;
 };
 
 export type SearchCandidate = {
@@ -27,6 +27,7 @@ export type SearchCandidate = {
   notes: string;
   tags: string[];
   generation: Record<string, string> | null;
+  getGeneration?: () => Record<string, string> | null;
   mimeType: string;
   mediaKind: string;
   width: number;
@@ -38,8 +39,10 @@ export type SearchCandidate = {
   assigned: boolean;
 };
 
+const nonAsciiPattern = /[^\x00-\x7f]/;
+
 function folded(value: string) {
-  return value.normalize('NFC').toLowerCase();
+  return nonAsciiPattern.test(value) ? value.normalize('NFC').toLowerCase() : value.toLowerCase();
 }
 
 function canonicalFormat(raw: string) {
@@ -234,14 +237,32 @@ export function parseSearchQuery(raw: string): SearchClause[] {
 
 export function matchesSearchClauses(clauses: SearchClause[], candidate: SearchCandidate): boolean {
   if (!clauses.length) return true;
-  let searchable: string | null = null;
+  let baseSearchable: string | null = null;
+  let fullSearchable: string | null = null;
   let tagSet: Set<string> | null = null;
-  const getSearchable = () => {
-    if (searchable === null) {
-      const gen = candidate.generation ? Object.values(candidate.generation) : [];
-      searchable = folded([candidate.name, candidate.notes, ...candidate.tags, ...gen].join(' '));
+  let resolvedGeneration: Record<string, string> | null | undefined;
+  const getGen = () => {
+    if (resolvedGeneration === undefined) {
+      resolvedGeneration = candidate.getGeneration ? candidate.getGeneration() : candidate.generation;
     }
-    return searchable;
+    return resolvedGeneration;
+  };
+  const getBaseSearchable = () => {
+    if (baseSearchable === null) {
+      baseSearchable = folded([candidate.name, candidate.notes, ...candidate.tags].join(' '));
+    }
+    return baseSearchable;
+  };
+  const getFullSearchable = () => {
+    if (fullSearchable === null) {
+      const gen = getGen();
+      if (!gen) {
+        fullSearchable = getBaseSearchable();
+      } else {
+        fullSearchable = `${getBaseSearchable()} ${folded(Object.values(gen).join(' '))}`;
+      }
+    }
+    return fullSearchable;
   };
   const getTagSet = () => {
     if (tagSet === null) tagSet = new Set(candidate.tags.map(folded));
@@ -252,7 +273,8 @@ export function matchesSearchClauses(clauses: SearchClause[], candidate: SearchC
     let matched = false;
     switch (predicate.type) {
       case 'text':
-        matched = getSearchable().includes(predicate.value);
+        // Fast check name/notes/tags before lazily parsing generation_json.
+        matched = getBaseSearchable().includes(predicate.value) || getFullSearchable().includes(predicate.value);
         break;
       case 'tag':
         matched = getTagSet().has(predicate.value);
@@ -287,12 +309,14 @@ export function matchesSearchClauses(clauses: SearchClause[], candidate: SearchC
         matched = (!candidate.assigned) === predicate.value;
         break;
       case 'prompt': {
-        const hay = folded([candidate.generation?.prompt ?? '', candidate.generation?.negativePrompt ?? ''].join(' '));
+        const gen = getGen();
+        const hay = gen ? folded([gen.prompt ?? '', gen.negativePrompt ?? ''].join(' ')) : '';
         matched = Boolean(hay.trim()) && hay.includes(predicate.value);
         break;
       }
       case 'model': {
-        const hay = folded(candidate.generation?.model ?? '');
+        const gen = getGen();
+        const hay = gen?.model ? folded(gen.model) : '';
         matched = Boolean(hay) && hay.includes(predicate.value);
         break;
       }

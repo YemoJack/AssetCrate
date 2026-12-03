@@ -72,6 +72,14 @@ private enum AssetRenameError: LocalizedError {
 }
 
 extension LibraryStore {
+    // Encodes (schemaEpoch << 20) | (PRAGMA schema_version & 0xFFFFF) in PRAGMA user_version.
+    // Any external DDL change bumps SQLite's schema_version, automatically invalidating the stamp.
+    static let schemaEpoch = 3
+
+    static func schemaStamp(schemaVersion: Int) -> Int {
+        (schemaEpoch << 20) | (schemaVersion & 0xF_FFFF)
+    }
+
     static func withWritableIndex<T>(_ location: URL, mirror: Bool = true,
                                      perform: (URL, DatabaseQueue) throws -> T) throws -> T {
         let index = try existingIndex(location)
@@ -81,25 +89,46 @@ extension LibraryStore {
             let queue = try DatabaseQueue(path: index.path, configuration: config)
             defer { try? queue.close() }
             let profile = index.deletingLastPathComponent()
-            let (vault, assets) = try queue.read { db in
-                guard try db.tableExists("assets") else { throw LibraryError.invalidIndex }
-                return try vaultLocation(db: db, profile: profile)
+            let state = try queue.read { db -> (vault: URL, assets: URL, journalMode: String, needsDDL: Bool,
+                                                needsOriginalRecovery: Bool, needsVersionRecovery: Bool) in
+                let tables = try existingTables(in: db)
+                guard tables.contains("assets") else { throw LibraryError.invalidIndex }
+                let (vault, assets) = try vaultLocation(db: db, profile: profile, hasVaultTable: tables.contains("vault_location"))
+                let journalMode = (try String.fetchOne(db, sql: "PRAGMA journal_mode") ?? "").lowercased()
+                let userVersion = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+                let schemaVersion = try Int.fetchOne(db, sql: "PRAGMA schema_version") ?? 0
+                let needsDDL = userVersion != schemaStamp(schemaVersion: schemaVersion)
+                let needsOriginal = try tables.contains("assetcrate_original_updates")
+                    && Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM assetcrate_original_updates WHERE phase < 2)") == true
+                let needsVersion = try tables.contains("assetcrate_version_dirty")
+                    && Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM assetcrate_version_dirty)") == true
+                return (vault, assets, journalMode, needsDDL, needsOriginal, needsVersion)
             }
             try queue.writeWithoutTransaction { db in
-                guard try String.fetchOne(db, sql: "PRAGMA journal_mode = WAL") == "wal" else {
-                    throw LibraryError.invalidIndex
+                if state.journalMode != "wal" {
+                    guard try String.fetchOne(db, sql: "PRAGMA journal_mode = WAL") == "wal" else {
+                        throw LibraryError.invalidIndex
+                    }
                 }
                 try db.execute(sql: "PRAGMA synchronous = FULL")
             }
-            try queue.write { db in
-                try prepareImportSchema(db, vault: vault, assets: assets)
-                try prepareProjects(db)
-                try preparePortableMetadata(db)
-                try OriginalUpdate.createSchema(in: db)
-                try VersionStorage.createSchema(db)
+            if state.needsDDL {
+                try queue.write { db in
+                    try prepareImportSchema(db, vault: state.vault, assets: state.assets)
+                    try prepareProjects(db)
+                    try preparePortableMetadata(db)
+                    try OriginalUpdate.createSchema(in: db)
+                    try VersionStorage.createSchema(db)
+                    let currentSV = try Int.fetchOne(db, sql: "PRAGMA schema_version") ?? 0
+                    try db.execute(sql: "PRAGMA user_version = \(schemaStamp(schemaVersion: currentSV))")
+                }
             }
-            try OriginalUpdate.recover(in: queue, index: index)
-            try VersionStorage.recover(in: queue, index: index)
+            if state.needsOriginalRecovery {
+                try OriginalUpdate.recover(in: queue, index: index)
+            }
+            if state.needsVersionRecovery {
+                try VersionStorage.recover(in: queue, index: index)
+            }
             defer {
                 if mirror { _ = try? flushPortableMetadata(in: index, queue: queue) }
             }
@@ -265,12 +294,13 @@ private func encodeAssetTags(_ tags: [String]) throws -> String {
 }
 
 private func modifyAssetTags(_ ids: Set<String>, db: Database, transform: ([String]) -> [String]) throws {
+    let encoder = JSONEncoder()
     for id in ids {
         let json = try String.fetchOne(db, sql: "SELECT tags_json FROM assets WHERE id = ?", arguments: [id]) ?? "[]"
-        let current = (try? JSONDecoder().decode([String].self, from: Data(json.utf8))) ?? []
+        let current = FastJSON.decodeStringArray(json)
         let updated = normalizedAssetTags(transform(current))
         if current != updated {
-            let encoded = String(decoding: try JSONEncoder().encode(updated), as: UTF8.self)
+            let encoded = String(decoding: try encoder.encode(updated), as: UTF8.self)
             try db.execute(sql: "UPDATE assets SET tags_json = ? WHERE id = ?", arguments: [encoded, id])
         }
     }
