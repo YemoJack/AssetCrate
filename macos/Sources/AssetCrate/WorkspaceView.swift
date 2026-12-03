@@ -75,7 +75,7 @@ struct WorkspaceView: View {
                 inspector: {
                     inspectorColumn(assets)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(nsColor: .underPageBackgroundColor))
+                        .background(DesignTokens.inspectorBackground(colorScheme: colorScheme, contrast: contrast))
                 }
             )
             .navigationTitle("")
@@ -993,7 +993,7 @@ struct WorkspaceView: View {
                         subtleBorder: subtleBorder
                     ) { target in
                         let scope: LibraryScope = target.categoryId.map { .category(projectID, $0) } ?? .project(projectID)
-                        workspace.syncProjectAssets(scope, initialTargetID: target.id)
+                        workspace.syncProjectAssets(scope, initialTargetID: target.id, initialTarget: target)
                     }
                 }
 
@@ -1193,6 +1193,12 @@ private struct ProjectSyncTargetsSection: View {
 
     @State private var targets: [ProjectSyncTarget] = []
     @State private var status = "正在读取…"
+    @State private var loadedScope: ScopeKey?
+
+    private struct ScopeKey: Equatable {
+        let index: URL
+        let projectID: String
+    }
 
     private struct Request: Hashable {
         let index: URL
@@ -1259,18 +1265,27 @@ private struct ProjectSyncTargetsSection: View {
             }
         }
         .task(id: Request(index: index, projectID: projectID, revision: revision)) {
-            targets = []
-            status = "正在读取…"
+            let currentScope = ScopeKey(index: index, projectID: projectID)
+            let isScopeChange = loadedScope != currentScope
+            if isScopeChange {
+                targets = []
+                status = "正在读取…"
+            }
             do {
                 let loaded = try await Task.detached {
                     try LibraryStore.allProjectSyncTargets(projectId: projectID, in: index)
                 }.value
                 guard !Task.isCancelled else { return }
-                targets = loaded
+                loadedScope = currentScope
+                if targets != loaded {
+                    targets = loaded
+                }
                 status = "尚未设置"
             } catch {
                 guard !Task.isCancelled else { return }
-                status = "暂时无法读取"
+                if isScopeChange {
+                    status = "暂时无法读取"
+                }
             }
         }
     }
@@ -1796,7 +1811,7 @@ private struct DetailInspectorSplit<Content: View, Inspector: View>: NSViewContr
     @ViewBuilder let inspector: () -> Inspector
 
     func makeNSViewController(context: Context) -> Controller {
-        let controller = Controller(content: content(), inspector: inspector())
+        let controller = Controller(content: content(), inspector: inspector(), initiallyVisible: showsInspector)
         controller.onVisibilityChange = { visible in
             if showsInspector != visible { showsInspector = visible }
         }
@@ -1830,7 +1845,7 @@ private struct DetailInspectorSplit<Content: View, Inspector: View>: NSViewContr
         private var changingVisibility = false
         private var requestedVisibility: (visible: Bool, animated: Bool)?
 
-        init(content: Content, inspector: Inspector) {
+        init(content: Content, inspector: Inspector, initiallyVisible: Bool) {
             contentHost = NSHostingController(rootView: content)
             inspectorHost = NSHostingController(rootView: inspector)
             contentHost.sizingOptions = []
@@ -1843,6 +1858,7 @@ private struct DetailInspectorSplit<Content: View, Inspector: View>: NSViewContr
 
             inspectorItem = NSSplitViewItem(viewController: inspectorHost)
             inspectorItem.canCollapse = true
+            inspectorItem.isCollapsed = !initiallyVisible
             inspectorItem.minimumThickness = 250
             inspectorItem.maximumThickness = 380
             inspectorItem.holdingPriority = NSLayoutConstraint.Priority(260)
@@ -1864,7 +1880,7 @@ private struct DetailInspectorSplit<Content: View, Inspector: View>: NSViewContr
 
         override func viewDidLayout() {
             super.viewDidLayout()
-            if !didApplyInitialWidth, splitView.bounds.width >= 500 {
+            if !didApplyInitialWidth, !inspectorItem.isCollapsed, splitView.bounds.width >= 500 {
                 didApplyInitialWidth = true
                 let total = splitView.bounds.width
                 splitView.setPosition(max(360, total - 286), ofDividerAt: 0)

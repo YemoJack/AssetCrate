@@ -30,11 +30,41 @@ final class WorkspacePresentation: ObservableObject {
     static let defaultZoom: CGFloat = 210
     static let maxZoom: CGFloat = 320
 
-    @Published var columnVisibility: NavigationSplitViewVisibility = .all
-    @Published var showsInspector = true
-    @Published var mode: GridMode = .grid
-    @Published var zoom: CGFloat = WorkspacePresentation.defaultZoom
-    @Published var sorting: AssetSort = .recent
+    private enum DefaultsKey {
+        static let mode = "workspaceGridMode"
+        static let zoom = "workspaceGridZoom"
+        static let sorting = "workspaceAssetSort"
+        static let showsSidebar = "workspaceShowsSidebar"
+        static let showsInspector = "workspaceShowsInspector"
+    }
+
+    private let defaults: UserDefaults
+
+    @Published var columnVisibility: NavigationSplitViewVisibility {
+        didSet {
+            defaults.set(columnVisibility != .detailOnly, forKey: DefaultsKey.showsSidebar)
+        }
+    }
+    @Published var showsInspector: Bool {
+        didSet {
+            defaults.set(showsInspector, forKey: DefaultsKey.showsInspector)
+        }
+    }
+    @Published var mode: GridMode {
+        didSet {
+            defaults.set(mode.rawValue, forKey: DefaultsKey.mode)
+        }
+    }
+    @Published var zoom: CGFloat {
+        didSet {
+            defaults.set(Double(zoom), forKey: DefaultsKey.zoom)
+        }
+    }
+    @Published var sorting: AssetSort {
+        didSet {
+            defaults.set(sorting.rawValue, forKey: DefaultsKey.sorting)
+        }
+    }
     @Published var format: String?
     @Published var mediaKind: AssetMediaKind?
     @Published var tag: String?
@@ -47,6 +77,30 @@ final class WorkspacePresentation: ObservableObject {
     @Published var assignment: AssignmentDraft?
     @Published var smartViewDraft: SmartViewDraft?
     @Published var versionHistoryAssetID: String?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let savedShowsSidebar = defaults.object(forKey: DefaultsKey.showsSidebar) as? Bool ?? true
+        self.columnVisibility = savedShowsSidebar ? .all : .detailOnly
+        self.showsInspector = defaults.object(forKey: DefaultsKey.showsInspector) as? Bool ?? true
+        if let rawMode = defaults.string(forKey: DefaultsKey.mode),
+           let savedMode = GridMode(rawValue: rawMode) {
+            self.mode = savedMode
+        } else {
+            self.mode = .grid
+        }
+        if let savedZoom = defaults.object(forKey: DefaultsKey.zoom) as? Double {
+            self.zoom = min(Self.maxZoom, max(Self.minZoom, CGFloat(savedZoom)))
+        } else {
+            self.zoom = Self.defaultZoom
+        }
+        if let rawSort = defaults.string(forKey: DefaultsKey.sorting),
+           let savedSort = AssetSort(rawValue: rawSort) {
+            self.sorting = savedSort
+        } else {
+            self.sorting = .recent
+        }
+    }
 
     var showsSidebar: Bool {
         columnVisibility != .detailOnly

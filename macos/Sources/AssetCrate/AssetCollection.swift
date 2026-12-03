@@ -630,7 +630,7 @@ private final class AssetItem: NSCollectionViewItem {
             let badgeAlpha: CGFloat = (reduceTransparency || increaseContrast) ? 0.98 : (isDark ? 0.85 : 0.88)
             overlayCard.layer?.backgroundColor = NSColor(white: 0.06, alpha: overlayAlpha).cgColor
             badgePill.layer?.backgroundColor = (isDark ? NSColor(white: 0.14, alpha: badgeAlpha) : NSColor(white: 1.0, alpha: badgeAlpha)).cgColor
-            let stageFill = isDark ? NSColor.controlBackgroundColor : NSColor.underPageBackgroundColor
+            let stageFill = NSColor.controlBackgroundColor
             let restingBorderAlpha: CGFloat = increaseContrast ? 0.34 : 0.07
             let hoverBorderAlpha: CGFloat = increaseContrast ? 0.55 : 0.18
             if mode == .list {

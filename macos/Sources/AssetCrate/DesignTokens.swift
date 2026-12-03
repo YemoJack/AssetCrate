@@ -37,9 +37,16 @@ enum DesignTokens {
         return colorScheme == .dark ? Color.white.opacity(0.055) : Color(nsColor: .controlBackgroundColor)
     }
 
+    static func inspectorBackground(colorScheme: ColorScheme, contrast: ColorSchemeContrast) -> Color {
+        if colorScheme == .dark {
+            return Color(nsColor: .underPageBackgroundColor)
+        }
+        return Color(nsColor: .windowBackgroundColor)
+    }
+
     static func previewStageFill(colorScheme: ColorScheme, contrast: ColorSchemeContrast) -> Color {
         if contrast == .increased {
-            return Color(nsColor: .underPageBackgroundColor)
+            return colorScheme == .dark ? Color(nsColor: .underPageBackgroundColor) : Color(nsColor: .controlBackgroundColor)
         }
         return colorScheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.035)
     }

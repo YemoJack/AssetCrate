@@ -630,7 +630,7 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func syncProjectAssets(_ scope: LibraryScope, initialTargetID: String? = nil) {
+    func syncProjectAssets(_ scope: LibraryScope, initialTargetID: String? = nil, initialTarget: ProjectSyncTarget? = nil) {
         guard !loading, let snapshot, let projectID = scope.projectID,
               let project = snapshot.projects.first(where: { $0.id == projectID }) else { return }
         let category: LibraryCategory?
@@ -641,9 +641,17 @@ final class Workspace: ObservableObject {
             category = target
         default: return
         }
+        let preloadedTargets = (try? LibraryStore.projectSyncTargets(projectId: project.id,
+                                                                     categoryId: category?.id,
+                                                                     in: snapshot.indexURL)) ?? []
+        let resolvedInitialTarget = initialTarget
+            ?? initialTargetID.flatMap { id in preloadedTargets.first(where: { $0.id == id }) }
+            ?? preloadedTargets.first
         projectSyncDraft = ProjectSyncDraft(index: snapshot.indexURL, projectId: project.id, categoryId: category?.id,
                                             title: category.map { "\(project.name) / \($0.name)" } ?? project.name,
-                                            initialTargetID: initialTargetID)
+                                            initialTargetID: initialTargetID ?? resolvedInitialTarget?.id,
+                                            initialTarget: resolvedInitialTarget,
+                                            initialTargets: preloadedTargets)
     }
 
     func relocateVault() {
